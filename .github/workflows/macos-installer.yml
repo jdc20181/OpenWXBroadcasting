@@ -16,7 +16,7 @@ jobs:
     runs-on: macos-15 # standard runner (Apple Silicon); larger, paid runners are never used
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           lfs: true
 
@@ -27,7 +27,11 @@ jobs:
         run: cargo install cargo-packager --locked
 
       - name: Use only the PNG icon (the Windows .ico can't go into a Mac icon - "No matching IconType")
-        run: sed -i '' 's#"../brand/openwx.ico", ##' app/Cargo.toml && grep -n '^icons' app/Cargo.toml
+        # perl, not sed: the runner's sed may be GNU or BSD, and they take -i differently.
+        run: |
+          perl -pi -e 's#"\.\./brand/openwx\.ico", ##' app/Cargo.toml
+          grep -n '^icons' app/Cargo.toml
+          if grep -q 'openwx\.ico' app/Cargo.toml; then echo "::error::The .ico is still in app/Cargo.toml icons"; exit 1; fi
 
       - name: Build the app
         run: cargo packager --release -p openwx-broadcaster --formats app
