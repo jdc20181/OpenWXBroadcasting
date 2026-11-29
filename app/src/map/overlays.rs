@@ -1336,7 +1336,7 @@ fn draw_overlay(
             if let Some(day) = scene.ero_day {
                 let areas = &data.ero[(day.clamp(1, 3) - 1) as usize];
                 draw_spc(pm, vp, areas);
-                if !scene.radar.enabled && scene.data.field.is_none() && data.ero.iter().any(|d| !d.is_empty()) && !areas.iter().any(|a| area_in_view(vp, &a.rings)) {
+                if !scene.radar.enabled && scene.data.field.is_none() && data.ero[..3].iter().any(|d| !d.is_empty()) && !areas.iter().any(|a| area_in_view(vp, &a.rings)) {
                     let when = match day { 1 => "today", 2 => "tomorrow", _ => "that day" };
                     draw_empty_note(pm, glyphs, brand, &format!("No flooding rain risk in this area {when}"));
                 }
@@ -1648,7 +1648,7 @@ pub fn draw_onair(
             let noaa = field == crate::map::scene::DataField::Futurecast || crate::grid::grid_from_noaa(scene.data.grid_model, scene.view);
             sources.push(if noaa { "NOAA" } else { "Open-Meteo" });
             if noaa && field.needs_air() {
-                sources.push("Air quality: Open-Meteo");
+                sources.push("Air quality: NOAA forecast guidance");
             }
         }
         if scene.satellite.enabled {
@@ -1661,7 +1661,7 @@ pub fn draw_onair(
             sources.push("Lightning: NOAA GOES GLM");
         }
         if scene.roads {
-            sources.push("INDOT");
+            sources.push("Road reports");
         }
         sources.push("Map: Esri");
         let credit = format!("Data: {}", sources.join(" • "));
@@ -1751,6 +1751,12 @@ pub fn draw_onair(
         }
         draw_line(pm, glyphs, &label, bx + 30.0, by + 66.0, &st, 1.0, None);
     }
+
+    if scene.show_locator {
+        let (dx, dy) = off("locator");
+        let (x, y) = super::locator::origin(w, h);
+        super::locator::draw(pm, &Viewport::new(scene.view, w as u32, h as u32), brand, x + dx, y + dy);
+    }
 }
 
 /// Approximate boxes of the draggable on-air elements (frame px, including their offsets), for
@@ -1791,6 +1797,11 @@ pub fn onair_boxes(scene: &MapScene, w: f32, h: f32, has_logo: bool, has_sponsor
     if scene.show_clock {
         let (dx, dy) = off("clock");
         boxes.push(("clock", (w - 280.0 + dx, h - 136.0 + dy, 240.0, 96.0)));
+    }
+    if scene.show_locator {
+        let (dx, dy) = off("locator");
+        let (x, y) = super::locator::origin(w, h);
+        boxes.push(("locator", (x + dx, y + dy, super::locator::W, super::locator::H)));
     }
     boxes
 }

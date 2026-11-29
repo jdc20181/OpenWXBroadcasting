@@ -214,12 +214,34 @@ pub fn polygon_sq_mi(points: &[(f64, f64)]) -> f64 {
     (twice.abs() / 2.0) / 2.589_988
 }
 
-/// Ground elevation in feet at each point (Open-Meteo elevation API, 90 m DEM).
+/// Ground elevation in feet at each point, from the USGS Elevation Point Query Service (3D
+/// Elevation Program, US only). One request per point; the map ruler asks for two.
 pub async fn elevations_ft(points: Vec<(f64, f64)>) -> anyhow::Result<Vec<f64>> {
-    let lats = points.iter().map(|p| format!("{:.4}", p.0)).collect::<Vec<_>>().join(",");
-    let lons = points.iter().map(|p| format!("{:.4}", p.1)).collect::<Vec<_>>().join(",");
-    let url = format!("https://api.open-meteo.com/v1/elevation?latitude={lats}&longitude={lons}");
-    let v: serde_json::Value = crate::net::get_logged(&url, std::time::Duration::from_secs(10)).await?.json().await?;
-    let list = v.get("elevation").and_then(|e| e.as_array()).ok_or_else(|| anyhow::anyhow!("no elevation in the answer"))?;
-    Ok(list.iter().filter_map(|x| x.as_f64()).map(|m| m * 3.280_84).collect())
+    let mut out = Vec::with_capacity(points.len());
+    for (lat, lon) in points.into_iter().take(20) {
+        let url = format!("https://epqs.nationalmap.gov/v1/json?x={lon:.5}&y={lat:.5}&units=Feet&wkid=4326&includeDate=false");
+        let v: serde_json::Value = crate::net::get_logged(&url, std::time::Duration::from_secs(10)).await?.json().await?;
+        out.push(epqs_feet(&v).ok_or_else(|| anyhow::anyhow!("no USGS elevation at this point (outside the US?)"))?);
+    }
+    Ok(out)
+}
+
+/// The elevation in an EPQS answer; USGS answers -1000000 outside its coverage.
+fn epqs_feet(v: &serde_json::Value) -> Option<f64> {
+    let value = v.get("value")?;
+    let feet = value.as_f64().or_else(|| value.as_str()?.parse().ok())?;
+    (feet > -1000.).then_some(feet)
+}
+
+#[cfg(test)]
+mod epqs_tests {
+    #[test]
+    fn reads_usgs_answers() {
+        let ok: serde_json::Value = serde_json::from_str(r#"{"location":{"x":-86.93,"y":38.39},"value":467.25,"resolution":1}"#).unwrap();
+        assert_eq!(super::epqs_feet(&ok), Some(467.25));
+        let text: serde_json::Value = serde_json::from_str(r#"{"value":"512.5"}"#).unwrap();
+        assert_eq!(super::epqs_feet(&text), Some(512.5));
+        let outside: serde_json::Value = serde_json::from_str(r#"{"value":-1000000}"#).unwrap();
+        assert_eq!(super::epqs_feet(&outside), None);
+    }
 }

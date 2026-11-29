@@ -34,6 +34,9 @@ pub struct PublishingView {
     condition: &'static str,
     key: Entity<InputState>,
     allowed: Entity<InputState>,
+    cap_category: Entity<InputState>,
+    cap_text: Entity<InputState>,
+    hashtags: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -55,6 +58,9 @@ impl PublishingView {
         let graphic = input(window, cx, "Graphic name (as in the library), e.g. 7-Day Forecast", String::new());
         let key = input(window, cx, "Access key for public endpoints (empty = open to everyone)", s.public_key.clone());
         let allowed = input(window, cx, "Library graphics allowed on /public/graphic.png, separated by ;", s.public_graphics.join("; "));
+        let cap_category = input(window, cx, "Kind of graphic (its category, e.g. Forecast, Alerts); empty = every graphic", String::new());
+        let cap_text = input(window, cx, "Caption, e.g. Now {{temp}} and {{condition}}. {name} from {station} {hashtags}", String::new());
+        let hashtags = input(window, cx, "Your usual hashtags, e.g. #wx #weather", s.caption_hashtags.clone());
         Self {
             app: app.clone(),
             t_name,
@@ -72,6 +78,9 @@ impl PublishingView {
             condition: "always",
             key,
             allowed,
+            cap_category,
+            cap_text,
+            hashtags,
             _subscriptions: vec![cx.observe(&app, |_, _, cx| cx.notify())],
         }
     }
@@ -324,6 +333,40 @@ impl Render for PublishingView {
                     cx.notify();
                 }))
             }).collect::<Vec<_>>()).child(div().flex_1()).child(button_small("t-add", "Add target").on_click(cx.listener(|this, _, _, cx| this.add_target(cx)))))
+            .child(heading("Captions"))
+            .child(muted("Saved captions for each kind of graphic, used for Facebook, Discord and Slack posts. {name} = graphic name, {station} = station name, {hashtags} = your hashtags, and {{key}} puts in a live value (the same keys graphics use). A target with its own caption keeps it."))
+            .child(row().gap(px(6.)).child(div().flex_1().child(Input::new(&self.hashtags))).child(button_small("cap-tags", "Save hashtags").on_click(cx.listener(|this, _, _, cx| {
+                let tags = this.hashtags.read(cx).value().trim().to_string();
+                this.update(cx, move |s| s.caption_hashtags = tags);
+            }))))
+            .children(settings.caption_templates.iter().enumerate().map(|(i, t)| {
+                row()
+                    .gap(px(8.))
+                    .py(px(4.))
+                    .border_b_1()
+                    .border_color(c(BORDER))
+                    .child(badge(if t.category.trim().is_empty() { "EVERY GRAPHIC".to_string() } else { t.category.to_uppercase() }, 0x4F8FD6))
+                    .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(c(TEXT)).truncate().child(t.text.clone()))
+                    .child(button_small(("cap-del", i), "Remove").on_click(cx.listener(move |this, _, _, cx| {
+                        this.update(cx, move |s| {
+                            if i < s.caption_templates.len() {
+                                s.caption_templates.remove(i);
+                            }
+                        });
+                    })))
+            }).collect::<Vec<_>>())
+            .child(row().gap(px(6.)).child(div().w(px(260.)).child(Input::new(&self.cap_category))).child(div().flex_1().child(Input::new(&self.cap_text))).child(button_small("cap-add", "Add caption").on_click(cx.listener(|this, _, _, cx| {
+                let category = this.cap_category.read(cx).value().trim().to_string();
+                let text = this.cap_text.read(cx).value().trim().to_string();
+                if text.is_empty() {
+                    this.toast(cx, ToastKind::Error, "Type the caption first".into());
+                    return;
+                }
+                this.update(cx, move |s| {
+                    s.caption_templates.retain(|t| !t.category.eq_ignore_ascii_case(&category));
+                    s.caption_templates.push(publish::CaptionTemplate { category, text });
+                });
+            }))))
             .child(heading("Publish"))
             .child(row().gap(px(6.)).child(div().flex_1().child(Input::new(&self.graphic))).child(button_small("pub-now", "Publish now").on_click(cx.listener(|this, _, _, cx| this.publish_now(cx)))))
             .when(settings.require_approval, |d| d.child(muted("Approval is on: only graphics approved in Graphics Studio can be published.")))

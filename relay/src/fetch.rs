@@ -102,6 +102,9 @@ pub struct Fetcher {
     cache: Mutex<Cache>,
     inflight: Mutex<HashMap<String, Pending>>,
     max_inflight: usize,
+    /// Upstream calls running at once. Extra requests wait their turn (a burst at app start used
+    /// to get "The relay is busy" and fall back to slower direct reads).
+    slots: Arc<tokio::sync::Semaphore>,
 }
 
 struct Cache {
@@ -165,6 +168,7 @@ impl Fetcher {
             cache: Mutex::new(Cache { map: HashMap::new(), order: VecDeque::new(), bytes: 0, limit: (cache_mb.max(4) as usize) * 1024 * 1024 }),
             inflight: Mutex::new(HashMap::new()),
             max_inflight: max_inflight.max(4),
+            slots: Arc::new(tokio::sync::Semaphore::new(max_inflight.max(4))),
         }))
     }
 
@@ -180,11 +184,20 @@ impl Fetcher {
             if let Some(pending) = inflight.get(&key) {
                 pending.clone()
             } else {
-                if inflight.len() >= self.max_inflight {
+                // Queue instead of refusing: only a runaway backlog (8x the upstream limit) is
+                // turned away. Each request waits up to 20 s for a free upstream slot.
+                if inflight.len() >= self.max_inflight * 8 {
                     return Err(ApiError::new(503, "The relay is busy").retry(5));
                 }
                 let this = Arc::clone(self);
-                let job: BoxFuture<'static, ApiResult<Entry>> = Box::pin(async move { this.fetch(url, ttl, options).await });
+                let slots = Arc::clone(&self.slots);
+                let job: BoxFuture<'static, ApiResult<Entry>> = Box::pin(async move {
+                    let _slot = match tokio::time::timeout(Duration::from_secs(20), slots.acquire_owned()).await {
+                        Ok(Ok(slot)) => slot,
+                        _ => return Err(ApiError::new(503, "The relay is busy").retry(5)),
+                    };
+                    this.fetch(url, ttl, options).await
+                });
                 let shared = job.shared();
                 inflight.insert(key.clone(), shared.clone());
                 shared

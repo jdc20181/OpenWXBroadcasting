@@ -1,6 +1,12 @@
 # OpenWX brand
 
 Source artwork from the owner (2026-11-16): `source/owner-logo.png`, `source/owner-icon.png`.
+
+**App icon (2026-11-27):** `source/owner-icon-2026-repaired.png`, the owner's round OPEN/WX tower badge
+(transparent). Repaired by Claude: the radio tower hid the W's last stroke, so the W was completed
+(mirror of its first stroke) and the tower now stands, smaller, between the W and the X; a thin navy
+outline keeps the white OPEN readable on light backgrounds. It makes `openwx.ico` (16-256),
+`openwx.icns` and `png/openwx-icon-{16..1024}.png`. The wordmark files below are unchanged.
 Everything else here was rebuilt from it by `tools/openwx_brand.py` (text set in Barlow, SIL OFL,
 `fonts/OFL.txt`, converted to outlines so the SVGs need no installed font).
 

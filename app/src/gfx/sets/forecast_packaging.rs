@@ -79,7 +79,6 @@ pub(super) fn bind(b: &mut crate::gfx::bind::Bindings) {
     b.set("set.packaging.sponsor", MISSING);
 }
 
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let Some(key) = doc.template.as_deref() else {
         return;

@@ -355,7 +355,7 @@ impl Render for EocView {
                 cx.notify();
             }))))
             .child(heading("Road closures"))
-            .child(muted(format!("{closures_indot} INDOT closures within {coverage:.0} miles of home are counted and on the map automatically. Add local ones here.")))
+            .child(muted(format!("Add local road closures here. They are counted and shown on the map (coverage {coverage:.0} miles from home).{}", if closures_indot > 0 { format!(" {closures_indot} from a traffic feed are included.") } else { String::new() })))
             .children(closures)
             .child(row().gap(px(6.)).child(div().flex_1().child(Input::new(&self.i.cl_road))).child(div().flex_1().child(Input::new(&self.i.cl_where))).child(div().flex_1().child(Input::new(&self.i.cl_reason))).child(button_small("cl-add", "Close road").on_click(cx.listener(|this, _, window, cx| {
                 let road = this.val(&this.i.cl_road, cx);

@@ -686,7 +686,7 @@ impl GraphicsRenderer {
                         let secs = if layer.reveal_secs > 0.05 { layer.reveal_secs } else { 2.0 };
                         ((ctx.time - layer.anim_in.delay) / secs).clamp(0.0, 1.0)
                     },
-                    highlight: highlight.clone(),
+                    highlight: ctx.bindings.apply(highlight),
                     note: ctx.bindings.apply(note),
                     members: match kind {
                         crate::gfx::chart::ChartKind::Spaghetti => ctx.bindings.series_with_prefix(&format!("{}.m", series.trim())),

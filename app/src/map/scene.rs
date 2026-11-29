@@ -1196,6 +1196,9 @@ pub struct MapScene {
     #[serde(default)]
     pub sponsor_size: Option<u8>,
     pub show_clock: bool,
+    /// Locator inset: the state with a box where the zoomed-in view is (CWXB-164).
+    #[serde(default)]
+    pub show_locator: bool,
     /// Graphic (by id) composited on top of the map, e.g. a lower third.
     pub overlay_graphic: Option<String>,
     pub overlay_slots: [Option<String>; 2],
@@ -1555,6 +1558,7 @@ impl MapScene {
             show_sponsor: false,
             sponsor_size: None,
             show_clock: settings.show_clock_bug,
+            show_locator: false,
             overlay_graphic: None,
             overlay_slots: [None, None],
             layout: PanelLayout::Single,

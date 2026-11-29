@@ -289,7 +289,6 @@ pub(super) fn bind(b: &mut Bindings, settings: &Settings) {
         b.set(&format!("set.{p}.note"),"Discussion areas describe short-term weather concerns. Check current NWS watches and warnings separately.");
     }
 }
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let Some((key, coverage)) = SPECS.iter().find(|s| Some(s.0) == doc.template.as_deref()) else {
         return;

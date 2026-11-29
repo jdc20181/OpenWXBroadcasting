@@ -1143,7 +1143,6 @@ pub(super) fn build(key: &str) -> Option<GraphicDoc> {
         _ => super::comparison::template("NWS HeatRisk", "Heat", &p, Layout::Single),
     })
 }
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let Some(s) = SPECS
         .iter()

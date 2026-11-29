@@ -322,7 +322,6 @@ pub(super) fn bind(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
     }
 }
 
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     if !doc.template.as_deref().is_some_and(|k| k.starts_with("set_quake_")) {
         return;

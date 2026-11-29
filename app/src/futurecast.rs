@@ -25,7 +25,7 @@ impl Source {
     }
 
     fn max_lead(self) -> i64 {
-        match self { Self::Gfs => i64::from(MAX_LEAD), Self::Hrrr => 48, Self::Nbm => 72 }
+        match self { Self::Gfs => i64::from(MAX_LEAD), Self::Hrrr => 48, Self::Nbm => 264 }
     }
 }
 
@@ -132,7 +132,7 @@ impl Product {
         match self.source() {
             Source::Gfs => &SPANS,
             Source::Hrrr => &[3, 6, 12, 24, 48],
-            Source::Nbm => &[12, 24, 48, 72],
+            Source::Nbm => &[12, 24, 48, 72, 120, 168, 264],
         }
     }
 

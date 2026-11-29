@@ -454,7 +454,6 @@ pub(super) fn build(key: &str) -> Option<GraphicDoc> {
     }
     Some(d)
 }
-#[cfg(test)]
 pub(super) fn sample(d: &mut GraphicDoc) {
     let Some(s) = SPECS.iter().find(|s| Some(s.key) == d.template.as_deref()) else {
         return;

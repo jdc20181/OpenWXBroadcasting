@@ -758,7 +758,6 @@ pub(super) fn draw_map(
     true
 }
 
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let Some(spec) = SPECS
         .iter()

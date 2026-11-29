@@ -1219,7 +1219,6 @@ fn cold_scene(data: &WxSnapshot, mut scene: Scene) -> Scene {
     scene
 }
 
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let Some((_, _, _, prefix, layout)) =
         SPECS.iter().find(|s| Some(s.0) == doc.template.as_deref())

@@ -784,7 +784,6 @@ pub(super) fn build(key: &str) -> Option<GraphicDoc> {
     Some(d)
 }
 
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     if let Some(spec) = LOOP_SPECS
         .iter()

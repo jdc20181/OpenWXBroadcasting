@@ -542,7 +542,7 @@ impl SevereCenter {
         let log = state.event_log.clone();
         let lightning_on = state.live.lightning;
         let reports_on = state.live.reports;
-        let roads_on = state.live.roads;
+        let _roads_on = state.live.roads;
 
         let report_rows = reports
             .into_iter()
@@ -649,8 +649,7 @@ impl SevereCenter {
             .child(
                 section("Layers")
                     .child(toggle("sc-lightning", "Lightning", lightning_on).on_click(cx.listener(|this, _, _, cx| this.act(cx, |s, _| s.update_live(|l| l.lightning = !l.lightning)))))
-                    .child(toggle("sc-reports", "Storm reports", reports_on).on_click(cx.listener(|this, _, _, cx| this.act(cx, |s, _| s.update_live(|l| l.reports = !l.reports)))))
-                    .child(toggle("sc-roads", "INDOT road closures & incidents", roads_on).on_click(cx.listener(|this, _, _, cx| this.act(cx, |s, _| s.update_live(|l| l.roads = !l.roads))))),
+                    .child(toggle("sc-reports", "Storm reports", reports_on).on_click(cx.listener(|this, _, _, cx| this.act(cx, |s, _| s.update_live(|l| l.reports = !l.reports))))),
             )
             .child(section("Safety cards (full screen)").child(row().flex_wrap().gap(px(6.)).children(safety)))
             .child(
@@ -691,6 +690,16 @@ impl SevereCenter {
                                 this.act(cx, |s, _| {
                                     s.ext.paint = None;
                                     s.modal = crate::app::Modal::ForecastEditor;
+                                });
+                            })))
+                            // CWXB-137: one printable page before the morning show.
+                            .child(button_small("prep-sheet", "Morning prep sheet").on_click(cx.listener(|this, _, _, cx| {
+                                this.act(cx, |s, _| match crate::prep_sheet::write(&s.data, &s.settings) {
+                                    Ok(path) => {
+                                        let _ = open::that(&path);
+                                        s.toast(crate::app::ToastKind::Info, "Morning prep sheet saved to Exports and opened (print it from the browser)");
+                                    }
+                                    Err(e) => s.toast(crate::app::ToastKind::Error, format!("Could not write the prep sheet: {e}")),
                                 });
                             }))),
                     )

@@ -508,11 +508,43 @@ fn prepare_map_geometry(
                 [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
             })
     });
+    // One county alone reads as a bare shape (a square for many Plains counties): frame it with
+    // its neighbours, drawn quieter, so viewers see where it is.
+    let single = scope.county.is_some() && scope.bbox.is_none();
+    let bbox = if single {
+        let (dx, dy) = ((bbox[2] - bbox[0]) * 0.75, (bbox[3] - bbox[1]) * 0.75);
+        [bbox[0] - dx, bbox[1] - dy, bbox[2] + dx, bbox[3] + dy]
+    } else {
+        bbox
+    };
     let map_h = (height as f32 - if reserve { 52. * u } else { 0. }).max(1.);
     let fit = Fit::new(bbox, width as f32, map_h);
     let paths: Vec<_> = counties.iter().map(|c| path(&c.rings, fit)).collect();
     let mut base = Pixmap::new(width, height)?;
     base.fill(color("#10243A"));
+    if single {
+        let line = Stroke { width: 1.5 * u, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
+        let state_line = Stroke { width: 3. * u, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
+        let home_state = counties.first().map(|c| c.state.clone()).unwrap_or_default();
+        for (index, c) in all.iter().enumerate() {
+            if county_indices.contains(&index) {
+                continue;
+            }
+            let near = c.rings.iter().flatten().any(|&(x, y)| x >= bbox[0] && x <= bbox[2] && y >= bbox[1] && y <= bbox[3]);
+            if !near {
+                continue;
+            }
+            if let Some(p) = path(&c.rings, fit) {
+                let fill = if c.state == home_state { "#1A3149" } else { "#142638" };
+                base.fill_path(&p, &paint(fill), FillRule::EvenOdd, Transform::identity(), None);
+                base.stroke_path(&p, &paint("#4A6480"), &line, Transform::identity(), None);
+                if c.state != home_state {
+                    // Neighbouring states a shade darker with a firmer edge.
+                    base.stroke_path(&p, &paint("#5E7896"), &state_line, Transform::identity(), None);
+                }
+            }
+        }
+    }
     let rim = Stroke {
         width: 3. * u,
         line_join: tiny_skia::LineJoin::Round,

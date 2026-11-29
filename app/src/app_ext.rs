@@ -349,7 +349,7 @@ impl AppState {
         if self.ext.workflow_at.elapsed() >= Duration::from_secs(2) {
             self.ext.workflow_at = Instant::now();
             if crate::workflow::busy() {
-                let b = crate::gfx::bind::Bindings::build(&self.data, &self.settings, None, &self.settings.radar_palette);
+                let b = crate::gfx::bind::Bindings::shared(&self.data, &self.settings, None, &self.settings.radar_palette);
                 let ctx = crate::workflow::Ctx {
                     values: b.values().clone(),
                     warnings: self.coverage_warnings().into_iter().map(|a| (a.id, a.event)).collect(),
@@ -1008,7 +1008,7 @@ impl AppState {
                 log::warn!("scheduled export skipped \"{}\": uses {src}, which is not cleared for redistribution", doc.name);
                 continue;
             }
-            let pm = crate::program::render_graphic(&doc, &self.settings, &self.data, 30.0, crate::config::FRAME_W, crate::config::FRAME_H, None);
+            let pm = crate::program::render_graphic_shared(&doc, &self.settings, &self.data, 30.0, crate::config::FRAME_W, crate::config::FRAME_H);
             if let Some(png) = ops::pixmap_png(&pm) {
                 let safe: String = doc.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
                 if std::fs::write(dir.join(format!("{}.png", safe.trim())), png).is_ok() {
@@ -1317,9 +1317,10 @@ impl AppState {
                     crate::gfx::history_set::refresh(sets_home).await;
                 });
                 let task = crate::net::spawn(async move {
-                    let (tropical, fire, wild, drought, month, season) = futures_util::join!(
+                    let (tropical, fire, fire_days, wild, drought, month, season) = futures_util::join!(
                         crate::hazards::tropical(),
                         crate::hazards::fire_outlook(),
+                        crate::hazards::fire_outlook_days(),
                         crate::hazards::wildfires(home.lat - d, home.lat + d, home.lon - d * 1.3, home.lon + d * 1.3),
                         crate::hazards::drought(),
                         crate::hazards::drought_outlook(1),
@@ -1342,14 +1343,18 @@ impl AppState {
                             }
                         }
                     }
-                    (tropical, fire, wild, drought, outlooks, models)
+                    let fire_days = fire_days.inspect_err(|e| log::warn!("{e:#}")).ok();
+                    (tropical, fire, fire_days, wild, drought, outlooks, models)
                 });
-                let Ok((mut tropical, fire, wild, drought, outlooks, models)) = task.await else { return };
+                let Ok((mut tropical, fire, fire_days, wild, drought, outlooks, models)) = task.await else { return };
                 tropical.models = models;
                 let _ = this.update(cx, |s, cx| {
                     let mut data = (*s.data).clone();
                     data.hazards.tropical = tropical;
                     data.hazards.fire_outlook = fire;
+                    if let Some(days) = fire_days {
+                        data.hazards.fire_days = days;
+                    }
                     data.hazards.wildfires = wild;
                     if let Ok(drought) = drought {
                         data.hazards.drought = drought;
@@ -1521,7 +1526,7 @@ impl AppState {
         let now = Instant::now();
         // Ticker with current conditions and the warnings in effect.
         if self.settings.autocast_ticker {
-            let b = crate::gfx::bind::Bindings::build(&self.data, &self.settings, None, &self.settings.radar_palette);
+            let b = crate::gfx::bind::Bindings::shared(&self.data, &self.settings, None, &self.settings.radar_palette);
             let warnings: Vec<String> = self.coverage_warnings().iter().map(|a| a.event.clone()).collect();
             let text = format!(
                 "{}  •  Now {} {}  •  Today {} / {}  •  {}{}",
@@ -1749,7 +1754,12 @@ impl AppState {
             let e1 = crate::net::spawn(excessive_rain(1));
             let e2 = crate::net::spawn(excessive_rain(2));
             let e3 = crate::net::spawn(excessive_rain(3));
+            let e4 = crate::net::spawn(excessive_rain(4));
+            let e5 = crate::net::spawn(excessive_rain(5));
             let (r, q1, q3, q7, e1, e2, e3) = futures_util::join!(r, q1, q3, q7, e1, e2, e3);
+            let wp = crate::net::spawn(crate::feeds::winter_probabilities());
+            let ws = crate::net::spawn(crate::feeds::wssi());
+            let (e4, e5, wp, ws) = futures_util::join!(e4, e5, wp, ws);
             let community = crate::community::load();
             let worst = match &r {
                 Ok(Ok(g)) => g.first().map(|g| g.lid.clone()),
@@ -1774,6 +1784,21 @@ impl AppState {
                 take("excessive rain day 1", e1, &mut data.ero[0]);
                 take("excessive rain day 2", e2, &mut data.ero[1]);
                 take("excessive rain day 3", e3, &mut data.ero[2]);
+                take("excessive rain day 4", e4, &mut data.ero[3]);
+                take("excessive rain day 5", e5, &mut data.ero[4]);
+                match ws {
+                    Ok(Ok((areas, valid))) => {
+                        data.wssi = areas;
+                        data.wssi_valid = valid;
+                    }
+                    Ok(Err(e)) => problems.push(format!("winter storm severity: {e}")),
+                    Err(e) => problems.push(format!("winter storm severity: {e}")),
+                }
+                match wp {
+                    Ok(Ok(v)) => data.winter_prob = v,
+                    Ok(Err(e)) => problems.push(format!("winter probabilities: {e}")),
+                    Err(e) => problems.push(format!("winter probabilities: {e}")),
+                }
                 match r {
                     Ok(Ok(g)) => data.rivers = g,
                     Ok(Err(e)) => problems.push(format!("rivers: {e}")),

@@ -276,24 +276,19 @@ impl AppState {
             return;
         }
         self.ops2.schedule_at = Instant::now();
-        let now = chrono::Local::now();
-        let hm = now.format("%H:%M").to_string();
-        let hms = now.format("%H:%M:%S").to_string();
-        let today = now.format("%Y-%m-%d").to_string();
+        let now = chrono::Local::now().naive_local();
         let mut due = Vec::new();
         let mut settings = self.settings.clone();
         for item in settings.schedule.iter_mut() {
-            // "HH:MM:SS" fires on that second (time-synchronized playback); "HH:MM" within the minute.
-            let hit = if item.at.len() == 8 { item.at <= hms && item.at[..5] == hms[..5] } else { item.at == hm };
-            if hit && item.last_run != today {
-                item.last_run = today.clone();
+            if let Some(slot) = item.due_slot(now) {
+                item.last_run = slot;
                 due.push(item.clone());
             }
         }
         if due.is_empty() {
             return;
         }
-        settings.schedule.retain(|i| i.daily || i.last_run.is_empty());
+        settings.schedule.retain(|i| i.repeats() || i.last_run.is_empty());
         self.settings = settings;
         let _ = self.settings.save();
         for item in due {

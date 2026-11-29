@@ -117,6 +117,11 @@ pub fn value(s: &str) -> f32 {
     }
 }
 
+/// Raw StnData request (year comparisons build their own element lists).
+pub async fn query(params: serde_json::Value) -> Result<serde_json::Value> {
+    get("StnData", params).await
+}
+
 /// Daily max temp, min temp, precipitation and snowfall for `sid`, `start..=end`.
 pub async fn daily(sid: &str, start: NaiveDate, end: NaiveDate) -> Result<Vec<(NaiveDate, [f32; 4])>> {
     let v = get("StnData", serde_json::json!({ "sid": sid, "sdate": start.to_string(), "edate": end.to_string(), "elems": ELEMS })).await?;

@@ -360,7 +360,6 @@ pub(super) fn build(key: &str) -> Option<GraphicDoc> {
         ),
     })
 }
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let Some(s) = SPECS
         .iter()

@@ -68,7 +68,7 @@ pub const SOURCES: &[SourceInfo] = &[
     SourceInfo {
         name: "Open-Meteo",
         host: "open-meteo.com",
-        feeds: &["Model grids other than GFS (HRRR, NBM, ECMWF, ICON, GEM)", "Air quality", "Climate history and records", "16-day outlook", "Model comparison", "Place search"],
+        feeds: &["Model grids other than GFS (HRRR, NBM, ECMWF, ICON, GEM)", "Climate history and records", "16-day outlook", "Model comparison", "Place search"],
         license: "CC BY 4.0 data; free API tier is non-commercial",
         redistribution: "Commercial broadcast needs an Open-Meteo subscription (API key). Credit required",
         credit: "Weather data by Open-Meteo.com",

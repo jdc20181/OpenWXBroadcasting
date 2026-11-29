@@ -23,12 +23,13 @@ fn long_range(first: i64) -> bool {
 /// Days an issued product stays current: 6–10/8–14 day outlooks are daily, the monthly and
 /// 3-month outlooks are issued once a month (third Thursday).
 fn max_age_days(first: i64) -> i64 {
-    if long_range(first) { 45 } else { 2 }
+    if long_range(first) { 45 } else if first == WEEK34 { 9 } else { 2 }
 }
 fn period_label(first: i64) -> &'static str {
     match first {
         6 => "6–10 day",
         8 => "8–14 day",
+        WEEK34 => "Week 3–4",
         MONTH => "monthly",
         _ => "3-month",
     }
@@ -1001,6 +1002,24 @@ async fn fetch(h: GeoView) -> Option<Snapshot> {
             });
         }
     }
+    // Week 3-4 comes as zipped shapefiles straight from CPC (not on the NOAA map services).
+    for precip in [false, true] {
+        let sites = Arc::clone(&sites);
+        tasks.spawn(async move {
+            let Some(bytes) = super::report_feed::get_bytes(week34_url(precip), std::time::Duration::from_secs(45)).await else { return ((precip, WEEK34), None) };
+            let result = tokio::task::spawn_blocking(move || {
+                parse_week34(&bytes, chrono::Utc::now().timestamp()).map(|mut product| {
+                    sample_sites(&mut product, &sites);
+                    product.areas.clear();
+                    product
+                })
+            })
+            .await
+            .ok()
+            .flatten();
+            ((precip, WEEK34), result)
+        });
+    }
     let mut products = BTreeMap::new();
     while let Some(result) = tasks.join_next().await {
         let (key, value) = result.ok()?;
@@ -1188,7 +1207,6 @@ pub(super) fn build(key: &str) -> Option<GraphicDoc> {
         _ => super::comparison::template(title, "Climate", &p, Layout::Single),
     })
 }
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let Some(s) = SPECS
         .iter()
@@ -1369,3 +1387,18 @@ mod tests {
         }
     }
 }
+
+/// The current CPC product as (issued, valid text, county FIPS -> (category index, label)) for the
+/// catalog graphics. Categories: 0 below, 1 near, 2 above, 3 equal chances.
+pub(super) fn live_values(settings: &Settings, precip: bool, period: &str) -> Option<(String, String, BTreeMap<String, (usize, String)>)> {
+    let first = match period { "6-10 day" => 6, "8-14 day" => 8, "Week 3-4" => WEEK34, "Next month" => MONTH, "Next 3 months" => SEASON, _ => return None };
+    let now = chrono::Utc::now().timestamp();
+    let today = chrono::Utc::now().date_naive();
+    let snap = store().lock().ok()?.current.clone()?;
+    if snap.home != home_key(settings.home) || !(0..=3 * 3600).contains(&(now - snap.checked)) { return None; }
+    let p = snap.products.get(&(precip, first))?;
+    if !(0..=max_age_days(first)).contains(&(today - p.issued).num_days()) { return None; }
+    Some((p.issued.format("%b %-d, %Y").to_string(), format!("{} to {}", p.start.format("%b %-d"), p.end.format("%b %-d, %Y")), p.values.iter().map(|(k, v)| (k.clone(), (v.kind, v.label()))).collect()))
+}
+
+include!("cpc_week34.rs");

@@ -32,6 +32,24 @@ use crate::{
 
 pub const FPS: u32 = 30;
 
+/// The frame rates offered for Program (CWXB-204). Broadcast rates are 30000/1001 and 60000/1001.
+pub const OUTPUT_RATES: [(f32, &str); 4] = [(29.97, "29.97"), (30.0, "30"), (59.94, "59.94"), (60.0, "60")];
+
+/// A settings frame rate made safe: anything odd falls back to 30.
+pub fn output_fps(setting: f32) -> f64 {
+    match setting {
+        f if (f - 29.97).abs() < 0.01 => 30000.0 / 1001.0,
+        f if (f - 59.94).abs() < 0.01 => 60000.0 / 1001.0,
+        f if (f - 60.0).abs() < 0.01 => 60.0,
+        _ => 30.0,
+    }
+}
+
+/// Whole frames per second for encoders and once-a-second checks (59.94 -> 60).
+pub fn output_fps_whole(setting: f32) -> u32 {
+    output_fps(setting).round() as u32
+}
+
 #[derive(Clone)]
 pub enum ProgramSource {
     /// Program follows the live map (Map Studio).
@@ -400,7 +418,8 @@ impl Compositor {
         // costs the encoder nothing and the compositor keeps its frame rate.
         let mut last_recorded: [Option<Arc<Pixmap>>; 2] = [None, None];
         let mut clip_cache: Option<(Arc<crate::clip::Clip>, usize, Arc<Pixmap>)> = None;
-        let frame_time = Duration::from_secs_f64(1.0 / FPS as f64);
+        let mut frame_time = Duration::from_secs_f64(1.0 / FPS as f64);
+        let mut whole_fps = FPS as u64;
         let mut window_start = Instant::now();
         let mut window_frames = 0u32;
         let mut window_ms = 0f32;
@@ -420,13 +439,12 @@ impl Compositor {
                 continue;
             };
 
+            // CWXB-204: the chosen output frame rate, read every frame so a change applies at once.
+            frame_time = Duration::from_secs_f64(1.0 / output_fps(state.settings.output_fps));
+            whole_fps = output_fps_whole(state.settings.output_fps) as u64;
             crate::gfx::set_text_scale(state.settings.onair_text_scale);
-            let bindings = Bindings::build(
-                &state.data,
-                &state.settings,
-                state.radar_time,
-                &state.live_map.radar.palette,
-            );
+            // Shared per data snapshot and minute: building it costs more than a whole frame.
+            let bindings = Bindings::shared(&state.data, &state.settings, state.radar_time, &state.live_map.radar.palette);
 
             // Station logo (media library) for the on-air bug.
             let logo_name = state.settings.brand.logo_media.clone();
@@ -541,10 +559,10 @@ impl Compositor {
                     };
                     // A graphic made for another location gets its own bindings.
                     let placed = doc.place.as_ref().map(|p| {
-                        Bindings::build(&state.data, &p.apply(&state.settings), state.radar_time, &state.live_map.radar.palette)
+                        Bindings::shared(&state.data, &p.apply(&state.settings), state.radar_time, &state.live_map.radar.palette)
                     });
                     let ctx = RenderCtx {
-                        bindings: placed.as_ref().unwrap_or(&bindings),
+                        bindings: placed.as_deref().unwrap_or(&bindings),
                         brand: &state.settings.brand,
                         time: state.paused_at.unwrap_or_else(|| state.source_started.elapsed().as_secs_f32()),
                         out_time: None,
@@ -644,7 +662,7 @@ impl Compositor {
                 }
                 let unchanged = last_recorded[n].as_ref().is_some_and(|last| Arc::ptr_eq(last, image))
                     // Re-send a still picture once a second so the encoder never waits long.
-                    && frame_no % (FPS as u64) != 0;
+                    && frame_no % whole_fps != 0;
                 if unchanged {
                     continue;
                 }
@@ -1207,12 +1225,102 @@ pub fn render_graphic(
     render_graphic_mode(doc, settings, data, time, width, height, background, crate::gfx::check::PreviewData::Live)
 }
 
+/// Demo-text place names swapped for neutral ones in OpenWX previews (longest first).
+const NEUTRAL_PLACES: &[(&str, &str)] = &[
+    ("Dubois County, IN", "Sample County"), ("Dubois County", "Sample County"), ("Dubois, IN", "Sample County"),
+    ("Jeffersonville, Indiana", "Example City"), ("Jeffersonville, IN", "Example City"), ("Jeffersonville", "Example City"),
+    ("Jasper, IN", "Riverton"), ("Jasper", "Riverton"), ("Huntingburg, IN", "Oakdale"), ("Huntingburg", "Oakdale"),
+    ("Ferdinand", "Millbrook"), ("Dubois", "Sample"), ("Indiana", "Your State"),
+];
+
+/// Preview tile for the Graphics Studio library: the graphic with its set's sample payload over a
+/// fixed demo snapshot ("Example City"), so tiles appear at once and no tile triggers a live
+/// download. One shared data table serves every tile. Shows and air always use live data.
+pub fn render_preview(doc: &GraphicDoc, settings: &Settings, width: u32, height: u32, background: Option<&Pixmap>) -> Pixmap {
+    static DEMO: std::sync::OnceLock<Arc<WxSnapshot>> = std::sync::OnceLock::new();
+    let demo = DEMO.get_or_init(|| Arc::new(WxSnapshot::default()));
+    let mut doc = doc.clone();
+    crate::gfx::sets::sample(&mut doc);
+    // The sample text names a real Indiana county and towns; previews use neutral places.
+    for (_, value) in doc.data_overrides.iter_mut() {
+        for (from, to) in NEUTRAL_PLACES {
+            if value.contains(from) {
+                *value = value.replace(from, to);
+            }
+        }
+    }
+    let mut settings = settings.clone();
+    settings.home_label = "Example City".into();
+    render_graphic_impl(&doc, &settings, demo, Some(demo), crate::gfx::render::SETTLED, width, height, background, crate::gfx::check::PreviewData::Sample)
+}
+
+/// The live data table for one-off renders (editor preview, exports, PDF pages). Building it
+/// costs tens of milliseconds, so renders of the same data snapshot in the same minute share
+/// one table instead of each rebuilding it (the data is read once, not once per graphic).
+fn recent_bindings(data: &WxSnapshot, settings: &Settings, radar_time: Option<i64>) -> Arc<Bindings> {
+    use std::sync::Mutex;
+    struct Entry {
+        ptr: usize,
+        updated: Option<chrono::DateTime<chrono::Local>>,
+        minute: i64,
+        radar_time: Option<i64>,
+        settings: Settings,
+        bindings: Arc<Bindings>,
+    }
+    static RECENT: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    let ptr = data as *const WxSnapshot as usize;
+    let minute = chrono::Local::now().timestamp().div_euclid(60);
+    let hit = |e: &Entry| e.ptr == ptr && e.updated == data.updated_at && e.minute == minute && e.radar_time == radar_time && e.settings == *settings;
+    if let Some(found) = RECENT.lock().ok().and_then(|cache| cache.iter().find(|e| hit(e)).map(|e| e.bindings.clone())) {
+        return found;
+    }
+    let bindings = Arc::new(Bindings::build(data, settings, radar_time, &settings.radar_palette));
+    if let Ok(mut cache) = RECENT.lock() {
+        cache.retain(|e| e.minute == minute);
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push(Entry { ptr, updated: data.updated_at, minute, radar_time, settings: settings.clone(), bindings: bindings.clone() });
+    }
+    bindings
+}
+
+/// Where rendered preview tiles are kept between runs (one folder per app build, so a new build
+/// with changed graphics redraws them).
+pub fn preview_cache_path(look: &str, key: &str) -> std::path::PathBuf {
+    crate::config::config_dir()
+        .join("preview-cache")
+        .join(crate::config::APP_BUILD.to_string())
+        .join(format!("{look}-{}.png", key.replace(['/', '\\', '.', ':'], "_")))
+}
+
 /// [`render_graphic`] with test data (Graphics Studio > Preview with).
 #[allow(clippy::too_many_arguments)]
 pub fn render_graphic_mode(
     doc: &GraphicDoc,
     settings: &Settings,
     data: &WxSnapshot,
+    time: f32,
+    width: u32,
+    height: u32,
+    background: Option<&Pixmap>,
+    mode: crate::gfx::check::PreviewData,
+) -> Pixmap {
+    render_graphic_impl(doc, settings, data, None, time, width, height, background, mode)
+}
+
+/// [`render_graphic`] for callers that render every frame (output channels, the control
+/// server): the live data table is shared instead of rebuilt for each frame.
+pub fn render_graphic_shared(doc: &GraphicDoc, settings: &Settings, data: &Arc<WxSnapshot>, time: f32, width: u32, height: u32) -> Pixmap {
+    render_graphic_impl(doc, settings, data, Some(data), time, width, height, None, crate::gfx::check::PreviewData::Live)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_graphic_impl(
+    doc: &GraphicDoc,
+    settings: &Settings,
+    data: &WxSnapshot,
+    shared: Option<&Arc<WxSnapshot>>,
     time: f32,
     width: u32,
     height: u32,
@@ -1232,7 +1340,11 @@ pub fn render_graphic_mode(
     } else {
         doc
     };
-    let live = Bindings::build(data, settings, data.radar.as_ref().and_then(|r| r.latest_past()).map(|f| f.time), &settings.radar_palette);
+    let radar_time = data.radar.as_ref().and_then(|r| r.latest_past()).map(|f| f.time);
+    let live = match shared {
+        Some(data) => Bindings::shared(data, settings, radar_time, &settings.radar_palette),
+        None => recent_bindings(data, settings, radar_time),
+    };
     let mut bindings = crate::gfx::check::preview_bindings(&live, mode);
     // Template data source configuration.
     for (key, value) in &doc.data_overrides {
@@ -1276,4 +1388,20 @@ pub fn checkerboard(width: u32, height: u32) -> Pixmap {
         }
     }
     pm
+}
+
+#[cfg(test)]
+mod output_rate_tests {
+    use super::*;
+
+    #[test]
+    fn output_frame_rates_map_to_exact_broadcast_rates() {
+        assert!((output_fps(29.97) - 30000.0 / 1001.0).abs() < 1e-9);
+        assert!((output_fps(59.94) - 60000.0 / 1001.0).abs() < 1e-9);
+        assert_eq!(output_fps(60.0), 60.0);
+        assert_eq!(output_fps(0.0), 30.0);
+        assert_eq!(output_fps(144.0), 30.0);
+        assert_eq!(output_fps_whole(59.94), 60);
+        assert_eq!(output_fps_whole(29.97), 30);
+    }
 }

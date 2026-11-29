@@ -86,7 +86,8 @@ pub struct ShowBuilder {
     sched_time: Entity<InputState>,
     sched_arg: Entity<InputState>,
     sched_action: &'static str,
-    sched_daily: bool,
+    /// Repeat for new schedule items: once, daily, weekdays or hourly.
+    sched_repeat: &'static str,
     /// OBS scenes used as camera buttons (loaded on demand).
     cameras: Vec<String>,
     focus: FocusHandle,
@@ -156,7 +157,7 @@ impl ShowBuilder {
             rehearsal: None,
             rehearsal_report: None,
             sched_action: "take",
-            sched_daily: true,
+            sched_repeat: "daily",
             cameras: Vec::new(),
             focus: cx.focus_handle(),
             preview_h: 360.0,
@@ -380,12 +381,32 @@ impl ShowBuilder {
         {
             return;
         }
+        // Reassignable next / previous keys (Settings > Shortcuts); clicker keys always work.
+        let chord = crate::shortcuts::chord(&event.keystroke);
+        match crate::shortcuts::action_for(&self.app.read(cx).settings.shortcuts, &chord) {
+            Some("next") => {
+                self.app.update(cx, |s, cx| {
+                    s.next_scene();
+                    cx.notify();
+                });
+                return;
+            }
+            Some("prev") => {
+                self.app.update(cx, |s, cx| {
+                    s.prev_scene();
+                    cx.notify();
+                });
+                return;
+            }
+            Some(_) => return,
+            None => {}
+        }
         match event.keystroke.key.as_str() {
-            "space" | "right" | "pagedown" => self.app.update(cx, |s, cx| {
+            "right" | "pagedown" => self.app.update(cx, |s, cx| {
                 s.next_scene();
                 cx.notify();
             }),
-            "left" | "pageup" => self.app.update(cx, |s, cx| {
+            "pageup" => self.app.update(cx, |s, cx| {
                 s.prev_scene();
                 cx.notify();
             }),
@@ -458,6 +479,20 @@ impl ShowBuilder {
                 section("This show")
                     .child(Input::new(&self.show_name))
                     .child(muted(format!("Runtime {}:{:02}", (total as u32) / 60, (total as u32) % 60)))
+                    // CWXB-186: scale the timed scenes to a Shorts / Reels length.
+                    .child(row().gap(px(4.)).flex_wrap().child(muted("Fit to")).children([60.0f32, 90.0, 120.0].into_iter().enumerate().map(|(i, secs)| {
+                        button_small(("fit-len", i), format!("{secs:.0} s")).on_click(cx.listener(move |this, _, _, cx| {
+                            this.app.update(cx, |s, cx| {
+                                if s.show.fit_to(secs) {
+                                    let got = s.show.total_seconds();
+                                    s.toast(ToastKind::Info, format!("Scene times scaled: the show now runs {}:{:02}", (got as u32) / 60, (got as u32) % 60));
+                                } else {
+                                    s.toast(ToastKind::Error, "No timed scenes to scale (scenes that wait for Next keep their place)");
+                                }
+                                cx.notify();
+                            });
+                        }))
+                    }).collect::<Vec<_>>()))
                     .child(toggle("loop-show", "Loop when finished", loop_show).on_click(cx.listener(|this, _, _, cx| {
                         this.app.update(cx, |s, cx| {
                             s.show.loop_show = !s.show.loop_show;
@@ -609,7 +644,7 @@ impl ShowBuilder {
                     .child(
                         row()
                             .gap(px(6.))
-                            .child(button_small("export-file", "Export .cwxshow").on_click(cx.listener(|this, _, _, cx| {
+                            .child(button_small("export-file", "Export .openwxshow").on_click(cx.listener(|this, _, _, cx| {
                                 let dialog = this.app.read(cx).export_show_dialog();
                                 crate::ui::pick_off_thread(cx, move || dialog.save_file(), |this: &mut Self, path, cx| {
                                     this.app.update(cx, |s, cx| {
@@ -619,9 +654,7 @@ impl ShowBuilder {
                                 });
                             })))
                             .child(button_small("import-file", "Import…").on_click(cx.listener(|_this, _, window, cx| {
-                                crate::ui::pick_off_thread_in(window, cx, || rfd::FileDialog::new()
-                                    .set_title("Import show")
-                                    .add_filter("OpenWX show", &["cwxshow", "json"])
+                                crate::ui::pick_off_thread_in(window, cx, || crate::app::AppState::import_show_dialog()
                                     .pick_file(), |this: &mut Self, path, window, cx| {
                                     let show = this.app.update(cx, |s, cx| {
                                         let show = s.import_show_file(path);
@@ -634,6 +667,20 @@ impl ShowBuilder {
                                 });
                             }))),
                     )
+                    .child(button_small("yt-chapters", "Copy YouTube chapters").on_click(cx.listener(|this, _, _, cx| {
+                        // CWXB-199: paste into the video description.
+                        let (chapters, holds) = this.app.read(cx).show.youtube_chapters(10.0);
+                        let msg = if chapters.len() < 3 {
+                            (ToastKind::Error, "YouTube needs at least 3 chapters of 10 seconds or more: add or lengthen scenes".to_string())
+                        } else {
+                            cx.write_to_clipboard(ClipboardItem::new_string(chapters.join("\n")));
+                            (ToastKind::Info, if holds > 0 { format!("{} chapters copied. {holds} scene(s) wait for Next, counted as 10 s: check the times after them", chapters.len()) } else { format!("{} chapters copied: paste them into the video description", chapters.len()) })
+                        };
+                        this.app.update(cx, |s, cx| {
+                            s.toast(msg.0, msg.1);
+                            cx.notify();
+                        });
+                    })))
                     .child(button_small("open-exports", "Open Exports folder").on_click(|_, _, _| {
                         let _ = open::that(crate::config::LibraryPaths::get().exports);
                     })),
@@ -1412,7 +1459,12 @@ impl ShowBuilder {
                                     )
                             })
                             .when(matches!(scene.kind, SceneKind::Map { .. }), |d| {
-                                d.child(button_small("preview-move", "Preview the camera move").on_click(cx.listener(|this, _, _, cx| {
+                                let still = scene.map_still;
+                                d.child(row().gap(px(6.)).items_center()
+                                    .child(div().text_size(px(12.)).text_color(c(crate::ui::MUTED)).child("On air"))
+                                    .child(chip("map-loop", "Play radar loop", !still).on_click(cx.listener(|this, _, _, cx| this.edit_scene(cx, |s| s.map_still = false))))
+                                    .child(chip("map-still", "Still (latest frame)", still).on_click(cx.listener(|this, _, _, cx| this.edit_scene(cx, |s| s.map_still = true)))))
+                                .child(button_small("preview-move", "Preview the camera move").on_click(cx.listener(|this, _, _, cx| {
                                     let Some(i) = this.selected else { return };
                                     this.app.update(cx, |s, cx| {
                                         if matches!(s.on_air, OnAir::LiveMap) && !s.black {
@@ -1726,9 +1778,9 @@ impl ShowBuilder {
         ];
         let items = self.app.read(cx).settings.schedule.clone();
         let action = self.sched_action;
-        let daily = self.sched_daily;
+        let repeat = self.sched_repeat;
         section("Schedule")
-            .child(muted("Run a command at a clock time, e.g. take scene 1 at 5:58 PM every day."))
+            .child(muted("Run a command at a clock time, e.g. take scene 1 at 5:58 PM every day, or a sponsor graphic every hour at :00."))
             .children(items.iter().enumerate().map(|(i, item)| {
                 let label = ACTIONS.iter().find(|(k, _)| *k == item.action).map(|(_, l)| *l).unwrap_or(item.action.as_str());
                 row()
@@ -1739,7 +1791,7 @@ impl ShowBuilder {
                             .min_w_0()
                             .text_size(px(13.))
                             .text_color(c(TEXT))
-                            .child(format!("{}  {label}{}{}", item.at, if item.arg.is_empty() { String::new() } else { format!(" {}", item.arg) }, if item.daily { " • daily" } else { " • once" })),
+                            .child(format!("{}  {label}{}{}", item.at, if item.arg.is_empty() { String::new() } else { format!(" {}", item.arg) }, format!(" • {}", item.repeat_label()))),
                     )
                     .child(button_small(("sched-del", i), "Remove").on_click(cx.listener(move |this, _, _, cx| {
                         this.app.update(cx, |s, cx| {
@@ -1760,10 +1812,12 @@ impl ShowBuilder {
                 }))
             }).collect::<Vec<_>>()))
             .child(row().gap(px(6.)).child(div().w(px(120.)).child(Input::new(&self.sched_time))).child(div().flex_1().child(Input::new(&self.sched_arg))))
-            .child(toggle("sched-daily", "Every day", daily).on_click(cx.listener(|this, _, _, cx| {
-                this.sched_daily = !this.sched_daily;
-                cx.notify();
-            })))
+            .child(row().flex_wrap().gap(px(4.)).children([("once", "Once"), ("daily", "Every day"), ("weekdays", "Weekdays"), ("hourly", "Every hour")].into_iter().enumerate().map(|(i, (key, text))| {
+                chip(("sched-rep", i), text, repeat == key).on_click(cx.listener(move |this, _, _, cx| {
+                    this.sched_repeat = key;
+                    cx.notify();
+                }))
+            }).collect::<Vec<_>>()))
             .child(button_small("sched-add", "Add to schedule").on_click(cx.listener(|this, _, window, cx| {
                 let raw = this.sched_time.read(cx).value().trim().to_string();
                 let arg = this.sched_arg.read(cx).value().trim().to_string();
@@ -1778,8 +1832,9 @@ impl ShowBuilder {
                     at,
                     action: this.sched_action.to_string(),
                     arg,
-                    daily: this.sched_daily,
+                    daily: this.sched_repeat == "daily",
                     last_run: String::new(),
+                    repeat: if matches!(this.sched_repeat, "weekdays" | "hourly") { this.sched_repeat.to_string() } else { String::new() },
                 };
                 this.sched_time.update(cx, |s, cx| s.set_value(String::new(), window, cx));
                 this.sched_arg.update(cx, |s, cx| s.set_value(String::new(), window, cx));

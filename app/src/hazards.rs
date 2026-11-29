@@ -49,6 +49,8 @@ pub struct Tropical {
 pub struct Hazards {
     pub tropical: Tropical,
     pub fire_outlook: Vec<Shape>,
+    /// SPC fire weather Days 3-8 probability areas, by day (see `fire_outlook_days`).
+    pub fire_days: Vec<(u8, Vec<Shape>)>,
     pub wildfires: Vec<Shape>,
     pub drought: Vec<Shape>,
     /// NOAA CPC drought outlooks: next month and the season ahead. Shape value = `DroughtTrend`
@@ -312,6 +314,31 @@ pub async fn fire_outlook() -> Result<Vec<Shape>> {
     Ok(shapes(&query_named(SPC_FIRE, "day 1").await, &["label", "LABEL", "dn"], &["dn", "DN"]))
 }
 
+/// SPC fire weather Days 3-8: each day's probability areas. Labels are "Wind / RH 40%" (critical
+/// wind and low humidity) or "Dry thunderstorms 10%"; `value` is the percent. A day SPC leaves
+/// blank keeps a shape with value 0 whose label is SPC's note ("Probability Too Low"); SPC sends
+/// it as a large polygon, so readers must skip value-0 shapes.
+pub async fn fire_outlook_days() -> Result<Vec<(u8, Vec<Shape>)>> {
+    let mut out = Vec::new();
+    for day in 3u8..=8 {
+        let mut all = Vec::new();
+        for (needle, what) in [("winds and low humidity", "Wind / RH"), ("dry thunderstorm", "Dry thunderstorms")] {
+            let found = query_named(SPC_FIRE, &format!("day {day} {needle}")).await;
+            for mut sh in shapes(&found, &["label", "LABEL"], &["dn", "DN"]) {
+                if !sh.rings.is_empty() && sh.value > 0.0 {
+                    sh.label = format!("{what} {:.0}%", sh.value);
+                }
+                all.push(sh);
+            }
+        }
+        out.push((day, all));
+    }
+    if out.iter().all(|(_, v)| v.is_empty()) {
+        anyhow::bail!("SPC fire weather Days 3-8: no layers answered");
+    }
+    Ok(out)
+}
+
 pub async fn wildfires(south: f64, north: f64, west: f64, east: f64) -> Result<Vec<Shape>> {
     let url = format!(
         "https://services3.arcgis.com/T4QMspbfLg3qTGWY/arcgis/rest/services/WFIGS_Interagency_Perimeters_Current/FeatureServer/0/query?where=1%3D1&outFields=poly_IncidentName,attr_IncidentSize,attr_PercentContained&geometry={west},{south},{east},{north}&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&outSR=4326&f=geojson"
@@ -407,4 +434,18 @@ pub async fn history(lat: f64, lon: f64, normals: Option<crate::climate::DayNorm
     days.sort_by(|a, b| (b.3 * 20.0 + (b.1 - 75.0).abs()).total_cmp(&(a.3 * 20.0 + (a.1 - 75.0).abs())));
     h.this_day = days;
     Ok(h)
+}
+
+#[cfg(test)]
+mod fire_day_tests {
+    #[test]
+    #[ignore = "downloads SPC fire weather layers"]
+    fn spc_fire_days_3_to_8_answer() {
+        let days = crate::net::runtime().block_on(super::fire_outlook_days()).expect("SPC answered");
+        for (d, shapes) in &days {
+            eprintln!("day {d}: {:?}", shapes.iter().map(|s| (s.label.clone(), s.rings.len(), s.value)).collect::<Vec<_>>());
+        }
+        assert_eq!(days.iter().map(|d| d.0).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8]);
+        assert!(days.iter().all(|(_, s)| !s.is_empty()), "each day has an area or SPC's note");
+    }
 }

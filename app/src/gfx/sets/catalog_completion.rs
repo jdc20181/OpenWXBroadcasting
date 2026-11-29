@@ -30,7 +30,7 @@ struct Frame {
     values: Vec<Datum>, columns: Vec<String>, rows: Vec<Vec<String>>, bullets: Vec<String>,
     scene: Option<Scene>, media: String, credit: String, series: Vec<Series>,
     days: Vec<MoonDay>, first_weekday: u8,
-    page: usize, first_hour: usize, total_hours: usize, amount_axis_max: f32, track: Vec<[f64;2]>, ahead: Vec<board::ReportPoint>,
+    snow_threshold_in: u8, page: usize, first_hour: usize, total_hours: usize, amount_axis_max: f32, track: Vec<[f64;2]>, ahead: Vec<board::ReportPoint>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -41,6 +41,7 @@ struct Input {
 include!("catalog_reference_tables.rs");
 include!("catalog_purpose_repairs.rs");
 include!("catalog_closeout_repairs.rs");
+include!("catalog_live.rs");
 fn prefix(s: Spec) -> String { format!("set.catalog.{}",s.id) }
 fn token(s: Spec,field:&str) -> String { format!("{{{{{}.{field}}}}}",prefix(s)) }
 fn short(value:&str,n:usize) -> bool { value.chars().count()<=n }
@@ -114,10 +115,15 @@ fn default_scope(s:Spec,settings:&Settings)->board::Scope {
         "Multi-state"=>super::observed::Coverage::Multi,_=>super::observed::Coverage::Region,
     })
 }
-pub(super) fn bind(b:&mut Bindings) {
-    // Only pure unavailable strings are retained. Producer payloads are never cached.
-    static DEFAULTS:std::sync::OnceLock<Vec<(String,String)>>=std::sync::OnceLock::new();
-    for (key,value) in DEFAULTS.get_or_init(||SPECS.iter().flat_map(|s|[
+pub(super) fn bind(b:&mut Bindings,data:&crate::data::WxSnapshot,settings:&Settings) {
+    live_bind(b,data,settings);
+}
+/// The unavailable defaults for every catalog entry, looked up only when nothing set the key
+/// (kept out of the per-build table: copying 66,000 of them into it cost about 50 ms a build).
+pub(super) fn default_binding(key:&str)->Option<&'static str> {
+    if !key.starts_with("set.catalog."){return None;}
+    static DEFAULTS:std::sync::OnceLock<std::collections::HashMap<String,String>>=std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(||SPECS.iter().flat_map(|s|[
         (format!("{}.subtitle",prefix(*s)),if s.kind==Kind::Matrix{"Educational reference • °F".into()}else{purpose_subtitle(*s)}),
         (format!("{}.source",prefix(*s)),if s.kind==Kind::Matrix{reference_input(*s).source}else{"Data not available yet".into()}),
         (format!("{}.note",prefix(*s)),if s.kind==Kind::Matrix{reference_input(*s).frames[0].note.clone()}else{"Data not available yet".into()}),
@@ -126,7 +132,7 @@ pub(super) fn bind(b:&mut Bindings) {
         (format!("{}.payload_0",prefix(*s)),"{}".into()),(format!("{}.payload_1",prefix(*s)),"{}".into()),
         (format!("{}.payload_2",prefix(*s)),"{}".into()),(format!("{}.payload_3",prefix(*s)),"{}".into()),
         (format!("{}.payload_4",prefix(*s)),"{}".into()),(format!("{}.payload_5",prefix(*s)),"{}".into()),
-    ]).collect()) {if b.get(key).is_none(){b.set(key,value);}}
+    ]).collect()).get(key).map(String::as_str)
 }
 fn keys(rect:(f32,f32,f32,f32),frame:usize,count:usize)->Vec<Keyframe> {
     let key=|t,active|Keyframe{t,x:rect.0,y:rect.1,scale:1.,rotation:0.,opacity:if active{1.}else{0.},easing:"linear".into()};
@@ -146,10 +152,23 @@ pub(super) fn build(key:&str)->Option<GraphicDoc> {
     };
     let rect=match s.format {
         Format::Portrait=>(54.,242.,972.,1400.),Format::Square=>(54.,205.,972.,700.),
-        Format::Lower|Format::Ticker=>(80.,870.,1760.,118.),Format::Overlay=>(82.,698.,1132.,240.),
+        Format::Lower|Format::Ticker=>(80.,870.,1760.,118.),
+        Format::Overlay if radar_rain(s)=>(82.,428.,1132.,510.),
+        Format::Overlay if observed_point_product(s)=>(82.,638.,1132.,300.),
+        Format::Overlay=>(82.,698.,1132.,240.),
         Format::Bug=>(1400.,155.,440.,130.),Format::Wide=>(70.,205.,1780.,715.),
     };
-    if s.format==Format::Overlay { d.layers.retain(|l|!matches!(l.kind,LayerKind::RiskMap{..})); }
+    if s.format==Format::Overlay {
+        d.layers.retain(|l|!matches!(l.kind,LayerKind::RiskMap{..}));
+        if observed_point_product(s){for layer in &mut d.layers {match layer.name.as_str(){
+            "Product overlay card"|"Product overlay accent"=>{layer.y=615.;layer.h=414.;},
+            "Product overlay station"=>layer.y=622.,_=>{}
+        }}}
+        if radar_rain(s){for layer in &mut d.layers {match layer.name.as_str(){
+            "Product overlay card"|"Product overlay accent"=>{layer.y=405.;layer.h=624.;},
+            "Product overlay station"=>layer.y=412.,_=>{}
+        }}}
+    }
     if s.format==Format::Bug {
         d.background=None;d.layers.clear();
         d.layers.push(Layer::rect("Corner information panel",1390.,65.,460.,230.,crate::gfx::model::Fill::solid("$panel"),12.));
@@ -187,12 +206,15 @@ fn text(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,value:&str,r:(f32,f32,f32,f32
     draw_text_box(pm,g,value,scaled_rect(r),&TextStyle{family:font.into(),weight:Weight::SemiBold,size:size*draw_scale(),color:color(c),letter_spacing:0.},Align::Left,true,true,true,false,1.);
 }
 fn image(pm:&mut Pixmap,f:&Frame,r:(f32,f32,f32,f32))->bool {
-    let Some(root)=crate::config::portable_root()else{return false;};
-    let path=root.join("Library").join("Media").join(&f.media);
-    let Some(img)=crate::gfx::render::load_image_pixmap(&path)else{return false;};
+    let img=if let Some(live)=live_image(&f.media){live}else{
+        let Some(root)=crate::config::portable_root()else{return false;};
+        let path=root.join("Library").join("Media").join(&f.media);
+        let Some(img)=crate::gfx::render::load_image_pixmap(&path)else{return false;};
+        std::sync::Arc::new(img)
+    };
     let scale=(r.2/img.width() as f32).min(r.3/img.height() as f32);
     let t=Transform::from_translate((r.0+(r.2-img.width() as f32*scale)*0.5)*draw_scale(),(r.1+(r.3-img.height() as f32*scale)*0.5)*draw_scale()).pre_scale(scale*draw_scale(),scale*draw_scale());
-    pm.draw_pixmap(0,0,img.as_ref(),&PixmapPaint::default(),t,None);true
+    pm.draw_pixmap(0,0,(*img).as_ref(),&PixmapPaint::default(),t,None);true
 }
 fn chart(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,f:&Frame,bars:bool,r:(f32,f32,f32,f32)) {
     use tiny_skia::{PathBuilder, Stroke};
@@ -230,6 +252,8 @@ fn calendar(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,f:&Frame,r:(f32,f32,f32,f
 }
 fn content(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,s:Spec,f:&Frame,r:(f32,f32,f32,f32),compact:bool) {
     if snow_range(s){snow_range_draw(pm,g,font,f,r,compact);return;}
+    if tornado_tally(s){tally_draw(pm,g,font,f,r);return;}
+    if radar_rain(s)&&s.format==Format::Overlay {rain_overlay_draw(pm,g,font,f,r);return;}
     if compact && s.kind==Kind::Tornado {tornado_callout(pm,g,font,f,r);return;}
     if compact && s.kind==Kind::Daily {daily_strip(pm,g,font,f,r);return;}
     if compact && hourly_count(s).is_some() {hourly_strip(pm,g,font,f,r);return;}
@@ -258,7 +282,7 @@ fn content(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,s:Spec,f:&Frame,r:(f32,f32
             for (i,row) in f.rows.iter().enumerate(){let y=r.1+(i+1) as f32*rh;panel(pm,(r.0,y,r.2,rh-5.),if i%2==0{"#19334E"}else{"#142B43"});hourly_bars(pm,s,f,row,(r.0,y,r.2,rh-5.));for (j,c) in row.iter().enumerate(){text(pm,g,font,if c.trim().is_empty(){reference::MISSING}else{c},(r.0+j as f32*cw+8.,y+3.,cw-16.,rh-10.),24.,"#FFFFFF");}}
         },
         Kind::Cards=>{let portrait=r.3>r.2;let count=f.values.len();let cols=if portrait{1}else{2};let rows=count.div_ceil(cols).max(1);let value_h=if f.bullets.is_empty(){r.3}else{r.3*0.55};let cw=r.2/cols as f32;let ch=value_h/rows as f32;
-            for(i,d)in f.values.iter().enumerate(){let x=r.0+(i%cols) as f32*cw;let y=r.1+(i/cols) as f32*ch;panel(pm,(x+3.,y+3.,cw-6.,ch-6.),"#19334E");text(pm,g,font,&d.label,(x+18.,y+8.,cw-36.,ch*0.30),22.,"#70D5EF");text(pm,g,font,&if d.value.trim().is_empty(){reference::MISSING.into()}else{d.value.clone()},(x+18.,y+ch*0.34,cw-36.,ch*0.58),if portrait{40.}else{45.},"#FFFFFF");}
+            for(i,d)in f.values.iter().enumerate(){let x=r.0+(i%cols) as f32*cw;let y=r.1+(i/cols) as f32*ch;panel(pm,(x+3.,y+3.,cw-6.,ch-6.),"#19334E");text(pm,g,font,&d.label,(x+18.,y+if heat_alert(s){ch*0.04}else{8.},cw-36.,ch*if heat_alert(s){0.26}else{0.30}),22.,"#70D5EF");text(pm,g,font,&if d.value.trim().is_empty(){reference::MISSING.into()}else{d.value.clone()},(x+18.,y+ch*if heat_alert(s){0.36}else{0.34},cw-36.,ch*0.58),if portrait{40.}else{45.},"#FFFFFF");}
             let start=if count==0{r.1}else{r.1+value_h+8.};let bh=(r.1+r.3-start)/f.bullets.len().max(1) as f32;
             for(i,b)in f.bullets.iter().enumerate(){text(pm,g,font,b,(r.0+15.,start+i as f32*bh,r.2-30.,bh-6.),30.,"#FFFFFF");}
         },
@@ -267,9 +291,11 @@ fn content(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,s:Spec,f:&Frame,r:(f32,f32
 pub(super) fn draw(pm:&mut Pixmap,g:&mut GlyphCache,local:Transform,mask:Option<&Mask>,w:f32,h:f32,spec:&str,opacity:f32,font:&str)->bool {
     let Some(rest)=spec.strip_prefix("set:catalogpresentation:")else{return false;};let Some((key,raw))=rest.split_once(':')else{return true;};let Some(&s)=SPECS.iter().find(|s|s.key==key)else{return true;};
     let dw=(w*local.sx.abs()).round().clamp(1.,4096.) as u32;let dh=(h*local.sy.abs()).round().clamp(1.,4096.) as u32;let Some(mut out)=Pixmap::new(dw,dh)else{return true;};
-    out.fill(Color::from_rgba8(16,36,58,255));
+    // Wide day forecasts sit straight on the graphic's background, like the 7-Day Forecast template.
+    let open_days=s.kind==Kind::Daily && !matches!(s.format,Format::Lower|Format::Ticker|Format::Bug|Format::Overlay) && w/h.max(1.)>1.6;
+    if !open_days {out.fill(Color::from_rgba8(16,36,58,255));}
     let _scale_guard=CanvasScale::new(dw as f32/w);let lw=w;let lh=dh as f32/draw_scale();
-    if let Some(p)=checked(s,raw) {
+    if let Some(p)=if raw.starts_with("live:"){live_resolve(s,raw)}else{checked(s,raw)} {
         if s.kind==Kind::Compare {
             let mut sc=p.frames[0].scene.as_ref().unwrap().clone();
             sc.panels=vec![p.frames[0].scene.as_ref().unwrap().panels[0].clone(),p.frames[1].scene.as_ref().unwrap().panels[0].clone()];
@@ -279,7 +305,8 @@ pub(super) fn draw(pm:&mut Pixmap,g:&mut GlyphCache,local:Transform,mask:Option<
         }
         let compact=matches!(s.format,Format::Lower|Format::Ticker|Format::Bug);let count=p.frames.len();let cols=if count==4 || (count==2 && lw>lh){2}else{1};let rows=count/cols;let cw=lw/cols as f32;let ch=lh/rows as f32;
         for(i,f)in p.frames.iter().enumerate(){let x=(i%cols) as f32*cw;let y=(i/cols) as f32*ch;
-            if s.format==Format::Overlay {content(&mut out,g,font,s,f,(x,y,cw,ch),false);}
+            if open_days {content(&mut out,g,font,s,f,(x,y,cw,ch-34.),false);text(&mut out,g,font,&format!("{} • {}",p.source,p.issued),(x+14.,y+ch-30.,cw-28.,26.),17.,"#9FB3C8");}
+            else if s.format==Format::Overlay {content(&mut out,g,font,s,f,(x,y,cw,ch),false);}
             else if compact{content(&mut out,g,font,s,f,(x+8.,y+5.,cw-16.,ch-10.),true);}else{
                 text(&mut out,g,font,&format!("{} • {}",f.heading,f.valid),(x+12.,y+4.,cw-if s.title.starts_with("Futurecast 4-panel"){112.}else{24.},42.),22.,"#D2DFEA");
                 if s.title.starts_with("Futurecast 4-panel") {text(&mut out,g,font,&if i<3{format!("{} > {}",i+1,i+2)}else{"4".into()},(x+cw-88.,y+8.,76.,30.),22.,"#70D5EF");}
@@ -291,7 +318,6 @@ pub(super) fn draw(pm:&mut Pixmap,g:&mut GlyphCache,local:Transform,mask:Option<
     }else{text(&mut out,g,font,reference::MISSING,(20.,lh*0.35,lw-40.,lh*0.30),if lh<200.{28.}else{36.},"#FFFFFF");}
     pm.draw_pixmap(0,0,out.as_ref(),&PixmapPaint{opacity:opacity.clamp(0.,1.),..Default::default()},Transform::from_translate(local.tx,local.ty),mask);true
 }
-#[cfg(test)]
 pub(super) fn sample(d:&mut GraphicDoc) {
     let Some(&s)=SPECS.iter().find(|s|Some(s.key)==d.template.as_deref())else{return;};
     if s.kind==Kind::Matrix {
@@ -407,3 +433,4 @@ mod reference_contract_tests {
         let mut wrong=valid;wrong.frames[1].scene.as_mut().unwrap().scope.bbox=Some([-88.,37.,-86.,39.]);assert!(checked(s,&serde_json::to_string(&wrong).unwrap()).is_none());
     }
 }
+include!("catalog_live_tests.rs");

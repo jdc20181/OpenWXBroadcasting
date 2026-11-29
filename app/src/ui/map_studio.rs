@@ -2156,14 +2156,6 @@ impl MapStudio {
                                 .when(!top.is_empty(), |d| d.child(muted(format!("Most reports: {top}"))))
                         })
                     })
-                    .child(toggle("roads", "INDOT closures & incidents", live.roads).on_click(cx.listener(|this, _, _, cx| {
-                        this.app.update(cx, |s, _| s.update_live(|l| l.roads = !l.roads));
-                    })))
-                    .when(live.roads, |d| {
-                        d.child(toggle("roads-all", "Include roadwork & restrictions", live.roads_all).on_click(cx.listener(|this, _, _, cx| {
-                            this.app.update(cx, |s, _| s.update_live(|l| l.roads_all = !l.roads_all));
-                        })))
-                    })
                     .child(toggle("cells", "Storm icons", live.storm_cells).on_click(cx.listener(|this, _, _, cx| {
                         this.app.update(cx, |s, _| s.update_live(|l| l.storm_cells = !l.storm_cells));
                     })))
@@ -2416,6 +2408,9 @@ impl MapStudio {
                     })))
                     .child(toggle("show-clock", "Clock", live.show_clock).on_click(cx.listener(|this, _, _, cx| {
                         this.app.update(cx, |s, _| s.update_live(|l| l.show_clock = !l.show_clock));
+                    })))
+                    .child(toggle("show-locator", "Locator map (when zoomed in)", live.show_locator).on_click(cx.listener(|this, _, _, cx| {
+                        this.app.update(cx, |s, _| s.update_live(|l| l.show_locator = !l.show_locator));
                     })))
                     .child(muted("Colors and fonts follow Settings → General → Brand & on-air theme."))
                     .child(
@@ -3876,7 +3871,7 @@ impl MapStudio {
                 let padded = format!(" {} ", hay.chars().map(|ch| if ch.is_alphanumeric() { ch } else { ' ' }).collect::<String>());
                 let whole = padded.contains(&format!(" {query} "));
                 let template = matches!(action, FindAction::Template(_));
-                let rank = if t.starts_with(&query) { 0 } else if whole && !template { 1 } else if t.contains(&query) { 2 } else { 3 };
+                let rank = if whole && !template { 0 } else if t.starts_with(&query) { 1 } else if t.contains(&query) { 2 } else { 3 };
                 (rank, title, place, action)
             })
         }).collect();
@@ -4157,6 +4152,7 @@ impl MapStudio {
             clean.show_logo = live.show_logo;
             clean.watermark_visible = live.watermark_visible;
             clean.show_clock = live.show_clock;
+            clean.show_locator = live.show_locator;
             clean.show_timestamp = live.show_timestamp;
             clean.show_legend = live.show_legend;
             clean.counties = live.counties;
@@ -4725,6 +4721,30 @@ impl MapStudio {
                 this.app.update(cx, |s, cx| { s.set_data_hour(h); cx.notify(); });
             })))
         }).collect::<Vec<_>>();
+        // "Range ▾" opens these choices under the timeline header.
+        let range_chips: Vec<_> = if self.open_dd == Some(Dd::Range) && fixed.is_none() {
+            let options: Vec<u32> = if model_mode {
+                product.spans().to_vec()
+            } else {
+                crate::grid::FORECAST_SPANS.iter().copied().filter(|h| *h <= state.live.data.grid_model.max_hours()).collect()
+            };
+            let last = options.last().copied();
+            let current_span = state.live.data.loop_hours;
+            options.into_iter().map(|h| {
+                let name = if model_mode && Some(h) == last { "Full run".to_string() } else if h >= 72 { format!("{} days", h / 24) } else { format!("{h} hours") };
+                chip(("forecast-range-opt", h as usize), name, current_span == h).on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_dd = None;
+                    this.app.update(cx, |s, cx| {
+                        s.set_data_hour(0.0);
+                        s.update_live(|m| m.data.loop_hours = h);
+                        cx.notify();
+                    });
+                    cx.notify();
+                }))
+            }).collect()
+        } else {
+            Vec::new()
+        };
         // Day steps (map grids): the same time of day, one day earlier or later.
         let day_steps = ready && model.is_none() && span > 24;
 
@@ -4748,6 +4768,10 @@ impl MapStudio {
                 .child(button_small("data-off", "Data off").on_click(cx.listener(|this, _, _, cx| {
                     this.app.update(cx, |s, _| { s.data_playing = false; s.update_live(|l| l.data.field = None); });
                 }))))
+            .when(!range_chips.is_empty(), |d| d.child(row().items_center().gap(px(4.)).flex_wrap()
+                .p(px(6.)).rounded(px(6.)).bg(c(PANEL_2)).border_1().border_color(c(BORDER))
+                .child(div().text_size(px(12.)).text_color(c(DIM)).pr(px(4.)).child("Forecast range"))
+                .children(range_chips)))
             .when(ready, |d| d
                 .child(row().items_center().gap(px(8.))
                     .child(div().flex_1().min_w_0().child(slider("forecast-scrub", hour, 0.0, span as f32, cx, |this, value, _, cx| {

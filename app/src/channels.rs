@@ -88,7 +88,7 @@ impl Channel {
                 };
                 let started = Instant::now();
                 let t = s.started.elapsed().as_secs_f32();
-                let pm = crate::program::render_graphic(&doc, &s.settings, &s.data, t, crate::config::FRAME_W, crate::config::FRAME_H, None);
+                let pm = crate::program::render_graphic_shared(&doc, &s.settings, &s.data, t, crate::config::FRAME_W, crate::config::FRAME_H);
                 // Straight-alpha BGRA so keyed outputs keep their transparency.
                 let mut bgra = pm.data().to_vec();
                 for px in bgra.chunks_exact_mut(4) {

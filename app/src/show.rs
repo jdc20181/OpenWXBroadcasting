@@ -55,7 +55,9 @@ pub struct Scene {
     #[serde(default)]
     pub notes: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub soundtrack: Option<String>,
+    pub soundtrack: Option<String>,    /// Map scenes: hold the latest radar frame instead of playing the loop on air.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub map_still: bool,
 }
 
 impl Scene {
@@ -68,6 +70,7 @@ impl Scene {
             transition: Transition::Fly,
             notes: String::new(),
             soundtrack: None,
+            map_still: false,
         }
     }
 
@@ -83,6 +86,7 @@ impl Scene {
             transition: Transition::Fade,
             notes: String::new(),
             soundtrack: None,
+            map_still: false,
         }
     }
 
@@ -91,6 +95,7 @@ impl Scene {
             id: new_id(), title: media.clone(), kind: SceneKind::Clip { media },
             duration: 0.0, transition: Transition::Fade, notes: String::new(),
             soundtrack: None,
+            map_still: false,
         }
     }
 
@@ -140,5 +145,113 @@ impl Show {
 
     pub fn total_seconds(&self) -> f32 {
         self.scenes.iter().map(|s| s.duration.max(0.0)).sum()
+    }
+
+    /// Scale the timed scenes so the show runs `target` seconds (CWXB-186, for Shorts and Reels).
+    /// Scenes that wait for Next keep their place and aren't counted; each timed scene keeps at
+    /// least 2 seconds; times round to half seconds and the longest scene takes the remainder.
+    /// False when there is nothing to scale or the scenes can't fit.
+    pub fn fit_to(&mut self, target: f32) -> bool {
+        const MIN: f32 = 2.0;
+        let timed: Vec<usize> = self.scenes.iter().enumerate().filter(|(_, s)| s.duration > 0.0).map(|(i, _)| i).collect();
+        let now: f32 = timed.iter().map(|&i| self.scenes[i].duration).sum();
+        if timed.is_empty() || now <= 0.0 || target < MIN * timed.len() as f32 {
+            return false;
+        }
+        let k = target / now;
+        for &i in &timed {
+            self.scenes[i].duration = ((self.scenes[i].duration * k * 2.0).round() / 2.0).max(MIN);
+        }
+        let got: f32 = timed.iter().map(|&i| self.scenes[i].duration).sum();
+        if let Some(&longest) = timed.iter().max_by(|a, b| self.scenes[**a].duration.total_cmp(&self.scenes[**b].duration)) {
+            self.scenes[longest].duration = (self.scenes[longest].duration + target - got).max(MIN);
+        }
+        true
+    }
+
+    /// YouTube chapters from the rundown (CWXB-199): "0:00 Radar", "1:12 7-Day Forecast"...
+    /// Times add up each scene's planned length. YouTube wants the first chapter at 0:00, at least
+    /// three chapters and each one 10 seconds or longer, so a shorter scene (an open, a bumper)
+    /// folds into the next chapter, which then starts where it did; a short last scene folds into
+    /// the one before. Untitled scenes and repeats of the same title join the chapter before.
+    /// Scenes that hold until Next (or a clip's own length) count as `hold_secs`, and the second
+    /// value says how many there were, since times after them are estimates.
+    pub fn youtube_chapters(&self, hold_secs: f32) -> (Vec<String>, usize) {
+        // (start, title, length)
+        let mut chapters: Vec<(f32, String, f32)> = Vec::new();
+        let mut t = 0.0f32;
+        let mut holds = 0;
+        for s in &self.scenes {
+            let title = s.title.trim();
+            let len = if s.duration > 0.0 { s.duration } else { holds += 1; hold_secs };
+            match chapters.last_mut() {
+                Some(last) if title.is_empty() || last.1 == title => last.2 += len,
+                _ => chapters.push((t, if title.is_empty() { "Show".to_string() } else { title.to_string() }, len)),
+            }
+            t += len;
+        }
+        let mut i = 0;
+        while i < chapters.len() {
+            if chapters[i].2 < 10.0 && chapters.len() > 1 {
+                let cur = chapters.remove(i);
+                if i < chapters.len() {
+                    chapters[i].0 = cur.0;
+                    chapters[i].2 += cur.2;
+                } else {
+                    chapters[i - 1].2 += cur.2;
+                }
+                continue;
+            }
+            i += 1;
+        }
+        let stamp = |secs: f32| {
+            let s = secs.round() as u64;
+            if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+        };
+        (chapters.into_iter().map(|(at, title, _)| format!("{} {title}", stamp(at))).collect(), holds)
+    }
+}
+
+#[cfg(test)]
+mod chapter_tests {
+    use super::*;
+
+    fn scene(title: &str, duration: f32) -> Scene {
+        Scene { id: new_id(), title: title.into(), kind: SceneKind::Clip { media: String::new() }, duration, transition: Transition::Fade, notes: String::new(), soundtrack: None, map_still: false }
+    }
+
+    #[test]
+    fn chapters_start_at_zero_and_fold_short_scenes() {
+        let mut show = Show::new("Test");
+        show.scenes = vec![scene("Open", 5.0), scene("Radar", 30.0), scene("Bumper", 4.0), scene("7-Day Forecast", 72.0), scene("Sign-Off", 12.0)];
+        let (ch, holds) = show.youtube_chapters(10.0);
+        assert_eq!(holds, 0);
+        // "Open" (5 s) folds forward into Radar, which takes 0:00; the bumper folds into the 7-day.
+        assert_eq!(ch, ["0:00 Radar", "0:35 7-Day Forecast", "1:51 Sign-Off"]);
+        show.scenes[2].duration = 0.0;
+        assert_eq!(show.youtube_chapters(10.0).1, 1);
+    }
+
+    #[test]
+    fn fit_to_scales_timed_scenes_to_the_target() {
+        let mut show = Show::new("Test");
+        show.scenes = vec![scene("Open", 5.0), scene("Radar", 30.0), scene("Hold", 0.0), scene("7-Day", 72.0), scene("Sign-Off", 13.0)];
+        assert!(show.fit_to(60.0));
+        assert!((show.total_seconds() - 60.0).abs() < 0.01, "{}", show.total_seconds());
+        assert_eq!(show.scenes[2].duration, 0.0, "hold scenes stay holds");
+        assert!(show.scenes.iter().filter(|s| s.duration > 0.0).all(|s| s.duration >= 2.0));
+        assert!(!show.fit_to(4.0), "four timed scenes can't fit in 4 seconds");
+    }
+
+    /// Older .cwxshow files (saved before map_still existed) still import as .openwxshow shows.
+    #[test]
+    fn legacy_cwxshow_json_still_parses() {
+        let mut show = Show::new("Old show");
+        show.scenes = vec![scene("Radar", 30.0)];
+        let mut json: serde_json::Value = serde_json::to_value(&show).unwrap();
+        json["scenes"][0].as_object_mut().unwrap().remove("map_still");
+        let back: Show = serde_json::from_value(json).unwrap();
+        assert_eq!(back.scenes.len(), 1);
+        assert!(!back.scenes[0].map_still, "old scenes keep playing the radar loop");
     }
 }

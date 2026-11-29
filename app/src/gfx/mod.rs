@@ -3,6 +3,8 @@
 //! while editing is exactly what goes to air.
 
 pub mod bind;
+pub mod test_pattern;
+pub mod data_export;
 pub mod backgrounds;
 pub mod browser;
 pub mod bind_ext;

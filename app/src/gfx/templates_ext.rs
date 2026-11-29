@@ -280,6 +280,42 @@ pub const TEMPLATES_EXT: &[TemplateInfo] = &[
     TemplateInfo { key: "holiday_christmas_eve", name: "Christmas Eve Forecast", category: "Holidays", description: "Themed card with the forecast for Christmas Eve: icon, high, rain chance and conditions." },
     TemplateInfo { key: "holiday_christmas", name: "Christmas Forecast", category: "Holidays", description: "Themed card with the forecast for Christmas: icon, high, rain chance and conditions." },
     TemplateInfo { key: "holiday_new_years_eve", name: "New Year's Eve Forecast", category: "Holidays", description: "Themed card with the forecast for New Year's Eve: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_new_year", name: "New Year's Day Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for New Year's Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_mlk", name: "Martin Luther King Jr. Day Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Martin Luther King Jr. Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_valentines", name: "Valentine's Day Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Valentine's Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_presidents", name: "Presidents' Day Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Presidents' Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_st_patricks", name: "St. Patrick's Day Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for St. Patrick's Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_easter", name: "Easter Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Easter: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_mothers", name: "Mother's Day Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Mother's Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_memorial", name: "Memorial Day Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Memorial Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_fathers", name: "Father's Day Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Father's Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_juneteenth", name: "Juneteenth Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Juneteenth: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_independence", name: "Fourth of July Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Fourth of July: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_labor", name: "Labor Day Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Labor Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_halloween", name: "Halloween Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Halloween: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_veterans", name: "Veterans Day Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Veterans Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_thanksgiving", name: "Thanksgiving Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Thanksgiving: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_christmas_eve", name: "Christmas Eve Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Christmas Eve: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_christmas", name: "Christmas Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for Christmas: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_portrait_new_years_eve", name: "New Year's Eve Forecast (Portrait)", category: "Holidays", description: "Themed 1080x1920 card for stories and reels with the forecast for New Year's Eve: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_new_year", name: "New Year's Day Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for New Year's Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_mlk", name: "Martin Luther King Jr. Day Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Martin Luther King Jr. Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_valentines", name: "Valentine's Day Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Valentine's Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_presidents", name: "Presidents' Day Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Presidents' Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_st_patricks", name: "St. Patrick's Day Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for St. Patrick's Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_easter", name: "Easter Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Easter: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_mothers", name: "Mother's Day Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Mother's Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_memorial", name: "Memorial Day Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Memorial Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_fathers", name: "Father's Day Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Father's Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_juneteenth", name: "Juneteenth Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Juneteenth: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_independence", name: "Fourth of July Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Fourth of July: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_labor", name: "Labor Day Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Labor Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_halloween", name: "Halloween Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Halloween: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_veterans", name: "Veterans Day Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Veterans Day: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_thanksgiving", name: "Thanksgiving Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Thanksgiving: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_christmas_eve", name: "Christmas Eve Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Christmas Eve: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_christmas", name: "Christmas Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for Christmas: icon, high, rain chance and conditions." },
+    TemplateInfo { key: "holiday_square_new_years_eve", name: "New Year's Eve Forecast (Square)", category: "Holidays", description: "Themed 1080x1080 card for feed posts with the forecast for New Year's Eve: icon, high, rain chance and conditions." },
     TemplateInfo { key: "winter_enso_status", name: "El Niño / La Niña Status", category: "Climate", description: "The NOAA Climate Prediction Center's ENSO status and synopsis (El Niño, La Niña or neutral), for winter and seasonal outlooks." },
     TemplateInfo { key: "winter_outlook_card", name: "Our Winter Outlook", category: "Climate", description: "Your station's own winter call: temperatures, snowfall and confidence. Edit the text to match your outlook." },
 ];
@@ -606,6 +642,8 @@ pub fn build(key: &str) -> Option<GraphicDoc> {
         "risks_overview_tomorrow" => super::more::risks_overview(2),
         "risk_map" => super::more::risk_map_big(1),
         "risk_map_tomorrow" => super::more::risk_map_big(2),
+        k if k.starts_with("holiday_portrait_") => super::more::holiday_shaped(&k["holiday_portrait_".len()..], true)?,
+        k if k.starts_with("holiday_square_") => super::more::holiday_shaped(&k["holiday_square_".len()..], false)?,
         k if k.starts_with("holiday_") => super::more::holiday(&k["holiday_".len()..])?,
         _ => return None,
     };
@@ -1089,7 +1127,7 @@ fn travel() -> GraphicDoc {
     doc.layers.push(panel("PM", 980.0, 720.0, 860.0, 240.0).with_anim(AnimKind::SlideUp, 0.65, 0.45));
     doc.layers.push(caps(text("PM label", (1010.0, 735.0, 800.0, 50.0), "Evening drive", BODY, 30.0, Weight::Bold, "$primary", Align::Left), 1.0).with_anim(AnimKind::Fade, 0.7, 0.4));
     doc.layers.push(wrapped(text("PM text", (1010.0, 790.0, 800.0, 150.0), "{{commute.pm}}", BODY, 36.0, Weight::SemiBold, "$text", Align::Left)).with_anim(AnimKind::Fade, 0.75, 0.4));
-    footer(&mut doc, "{{station}}", "INDOT • model guidance");
+    footer(&mut doc, "{{station}}", "Road reports • model guidance");
     doc
 }
 
@@ -1796,7 +1834,7 @@ fn travel_times() -> GraphicDoc {
         doc.layers.push(text(&format!("Route {k} time"), (1150.0, y + 14.0, 660.0, 70.0), &format!("{{{{travel{k}.time}}}}"), DISPLAY, 60.0, Weight::Black, "$text", Align::Right).with_anim(AnimKind::Pop, d + 0.2, 0.45));
         doc.layers.push(text(&format!("Route {k} delay"), (1150.0, y + 90.0, 660.0, 50.0), &format!("{{{{travel{k}.delay}}}}"), BODY, 36.0, Weight::Bold, "$warning", Align::Right).with_anim(AnimKind::Fade, d + 0.3, 0.4));
     }
-    footer(&mut doc, "Estimates from distance, weather and INDOT incidents", "{{station}}");
+    footer(&mut doc, "Estimates from distance and weather", "{{station}}");
     doc
 }
 
@@ -1806,7 +1844,7 @@ fn traffic_report() -> GraphicDoc {
     for i in 0..6 {
         row_line(&mut doc, i, 200.0 + i as f32 * 125.0, 110.0, &format!("{{{{traffic{}.text}}}}", i + 1), "", 0.2 + i as f32 * 0.1);
     }
-    footer(&mut doc, "Source: INDOT TrafficWise", "{{station}}");
+    footer(&mut doc, "Source: local road reports", "{{station}}");
     doc
 }
 

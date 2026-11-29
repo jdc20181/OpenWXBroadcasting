@@ -396,7 +396,6 @@ pub(super) fn bind(bindings: &mut Bindings, _settings: &Settings) {
     }
 }
 
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let Some(spec) = doc
         .template

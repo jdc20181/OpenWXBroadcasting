@@ -575,7 +575,6 @@ pub(super) fn bind(b: &mut Bindings) {
     }
 }
 
-#[cfg(test)]
 pub(super) fn sample(d: &mut GraphicDoc) {
     let Some(spec) = SPECS.iter().find(|s| Some(s.key) == d.template.as_deref()) else {
         return;

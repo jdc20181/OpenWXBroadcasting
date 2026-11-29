@@ -715,7 +715,6 @@ pub(super) fn bind(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
         b.set(&format!("set.{prefix}.note"),if metric==Metric::MorningLow {"Forecast midnight–noon minimum • Complete model coverage required • Forecast values do not replace observed morning lows."}else if metric==Metric::HeatIndex {"Shade / light wind • Supported heat index 80–140°F from air temperatures 80–112°F • Other values withheld."}else{"Defined only at 50°F or colder with wind above 3 mph • Unfilled areas are unavailable or outside that range."});
     }
 }
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let Some(&(key, day, coverage)) = SPECS.iter().find(|s| Some(s.0) == doc.template.as_deref())
     else {

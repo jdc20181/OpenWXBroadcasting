@@ -3,7 +3,7 @@
 # repositories), signs the Windows installer for the in-app updater, writes latest.json, and creates a
 # DRAFT release with everything attached. Nobody sees the draft until the owner presses Publish.
 #
-# Start it by pushing a version tag that matches Cargo.toml (e.g. `0.1.3`), or from the Actions tab
+# Start it by pushing a version tag that matches Cargo.toml (e.g. `0.1.4`), or from the Actions tab
 # with "Run workflow". Needs the repository secret OPENWX_UPDATE_KEY: the contents of
 # openwx-broadcaster.key (installer/README.md says how).
 name: Release

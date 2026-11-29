@@ -653,7 +653,6 @@ pub(super) fn build(key: &str) -> Option<GraphicDoc> {
     let s = spec(key)?;
     Some(template(s))
 }
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let Some(s) = doc.template.as_deref().and_then(spec) else {
         return;

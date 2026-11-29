@@ -303,6 +303,74 @@ async fn query_areas(service: &str, layer: u32, fields: &str) -> Result<Vec<serd
     Ok(v.get("features").and_then(|f| f.as_array()).cloned().unwrap_or_default())
 }
 
+/// WPC Winter Storm Severity Index, overall impact, Days 1-3 (mapservices outlooks/wpc_wssi
+/// layers 1-3). Each area's rank: 1 winter weather area, 2 minor, 3 moderate, 4 major, 5 extreme,
+/// lowest first. Also returns each day's valid window as WPC writes it ("12Z 11/28/26 - 12Z ...").
+pub async fn wssi() -> Result<([Vec<SpcArea>; 3], [String; 3])> {
+    let mut areas: [Vec<SpcArea>; 3] = Default::default();
+    let mut valid: [String; 3] = Default::default();
+    let mut answered = 0;
+    for day in 0..3usize {
+        let Ok(features) = query_areas("outlooks/wpc_wssi", day as u32 + 1, "impact,valid_time").await else { continue };
+        answered += 1;
+        let mut list: Vec<SpcArea> = features
+            .iter()
+            .filter_map(|f| {
+                let p = f.get("properties")?;
+                let impact = text(p.get("impact")).to_ascii_uppercase();
+                if valid[day].is_empty() {
+                    valid[day] = text(p.get("valid_time"));
+                }
+                let (rank, label) = match impact.as_str() {
+                    "EXTREME" => (5, "Extreme"),
+                    "MAJOR" => (4, "Major"),
+                    "MODERATE" => (3, "Moderate"),
+                    "MINOR" => (2, "Minor"),
+                    "WINTER WEATHER AREA" => (1, "Winter weather area"),
+                    _ => return None,
+                };
+                let mut rings = Vec::new();
+                collect_rings(f.get("geometry")?, &mut rings);
+                (!rings.is_empty()).then(|| SpcArea { label: label.into(), rank, rings, ..Default::default() })
+            })
+            .collect();
+        list.sort_by_key(|a| a.rank);
+        areas[day] = list;
+    }
+    anyhow::ensure!(answered > 0, "WPC WSSI unavailable");
+    Ok((areas, valid))
+}
+
+/// WPC winter weather probabilities (PWPF) for Days 1-3: [day][kind], kind 0 = snow >= 4 in,
+/// 1 = >= 8 in, 2 = >= 12 in, 3 = ice >= 0.25 in. Each area's `rank` is WPC's class (1 = 10-39%,
+/// 2 = 40-69%, 3 = 70% or more), lowest first. A layer that fails stays empty; all failing is an error.
+pub async fn winter_probabilities() -> Result<[[Vec<SpcArea>; 4]; 3]> {
+    let mut out: [[Vec<SpcArea>; 4]; 3] = Default::default();
+    let mut answered = 0;
+    for day in 0..3u32 {
+        for kind in 0..4u32 {
+            let Ok(features) = query_areas("precip/wpc_prob_winter_precip", day * 5 + kind + 1, "outlook,dn").await else { continue };
+            answered += 1;
+            let mut areas: Vec<SpcArea> = features
+                .iter()
+                .filter_map(|f| {
+                    let p = f.get("properties")?;
+                    let dn = num(p.get("dn")).unwrap_or(1.0) as i32;
+                    let mut rings = Vec::new();
+                    collect_rings(f.get("geometry")?, &mut rings);
+                    (!rings.is_empty() && (1..=3).contains(&dn)).then(|| SpcArea { label: text(p.get("outlook")), rank: dn, rings, ..Default::default() })
+                })
+                .collect();
+            areas.sort_by_key(|a| a.rank);
+            out[day as usize][kind as usize] = areas;
+        }
+    }
+    if answered == 0 {
+        anyhow::bail!("WPC winter probabilities: no layer answered");
+    }
+    Ok(out)
+}
+
 /// WPC rainfall forecast contours for a period, lightest first.
 pub async fn qpf(period: QpfPeriod) -> Result<Vec<SpcArea>> {
     let days = match period {
@@ -335,9 +403,9 @@ pub async fn qpf(period: QpfPeriod) -> Result<Vec<SpcArea>> {
     Ok(areas)
 }
 
-/// Excessive Rainfall Outlook areas for Day 1-3, lowest risk first.
+/// Excessive Rainfall Outlook areas for Day 1-5, lowest risk first.
 pub async fn excessive_rain(day: u8) -> Result<Vec<SpcArea>> {
-    let layer = day.clamp(1, 3) as u32 - 1;
+    let layer = day.clamp(1, 5) as u32 - 1;
     let mut areas: Vec<SpcArea> = query_areas("hazards/wpc_precip_hazards", layer, "outlook,dn")
         .await?
         .iter()
@@ -403,6 +471,21 @@ mod recovery_tests {
             assert!(rapid_rises_at(&[gauge.clone()], 0, &mut history).is_empty());
             gauge.observed = Some(11.);
             assert!(rapid_rises_at(&[gauge], 900, &mut history).is_empty(), "action {action:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod winter_prob_tests {
+    #[test]
+    #[ignore = "downloads WPC winter probabilities"]
+    fn wpc_winter_probabilities_answer() {
+        let v = crate::net::runtime().block_on(super::winter_probabilities()).expect("WPC answered");
+        for (d, day) in v.iter().enumerate() {
+            eprintln!("day {}: {:?}", d + 1, day.iter().map(|k| k.len()).collect::<Vec<_>>());
+            for k in day {
+                assert!(k.iter().all(|a| (1..=3).contains(&a.rank) && !a.rings.is_empty()));
+            }
         }
     }
 }

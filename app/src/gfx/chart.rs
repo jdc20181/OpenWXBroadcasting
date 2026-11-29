@@ -226,6 +226,29 @@ pub fn draw_chart(
                     draw_line(pm, glyphs, &t, sx(i) - tw / 2.0, top - 8.0, &st.text, 1.0, None);
                 }
             }
+            // A second series on bars is drawn as a line with dots over the bar centres
+            // (e.g. this year's months over the monthly averages).
+            if !b.is_empty() {
+                let mut pb = PathBuilder::new();
+                for (i, (_, v)) in b_shown.iter().enumerate().take(n) {
+                    let (lx, ly) = (sx(i), sy(*v, lo, hi));
+                    if i == 0 {
+                        pb.move_to(lx, ly);
+                    } else {
+                        pb.line_to(lx, ly);
+                    }
+                }
+                if let Some(path) = pb.finish() {
+                    pm.stroke_path(&path, &paint(st.color2), &stroke(5.0), Transform::identity(), None);
+                }
+                for (i, (_, v)) in b_shown.iter().enumerate().take(n) {
+                    let mut pb = PathBuilder::new();
+                    pb.push_circle(sx(i), sy(*v, lo, hi), 7.0);
+                    if let Some(path) = pb.finish() {
+                        pm.fill_path(&path, &paint(st.color2), FillRule::Winding, Transform::identity(), None);
+                    }
+                }
+            }
         }
         _ => {
             let line = |pm: &mut Pixmap, pts: &[(String, f32)], lo: f32, hi: f32, color: Color, area: bool| {
@@ -294,7 +317,17 @@ pub fn draw_chart(
             "last" => Some(n - 1),
             label => a.iter().position(|(l, _)| l.eq_ignore_ascii_case(label)),
         };
-        if let Some(i) = pick {
+        // On bars the highlighted bar is filled in the second colour instead of circled (the
+        // circle would sit on the bar's value).
+        if let (Some(i), ChartKind::Bar) = (pick, kind) {
+            let v = a[i].1;
+            let bw = pw / n as f32 * 0.66;
+            let top = sy(v.max(lo), lo, hi);
+            let base = sy(lo.max(0.0).min(hi), lo, hi);
+            if let Some(r) = Rect::from_xywh(sx(i) - bw / 2.0, top.min(base), bw, (base - top).abs().max(1.0)) {
+                pm.fill_rect(r, &paint(st.color2), Transform::identity(), None);
+            }
+        } else if let Some(i) = pick {
             let v = a[i].1;
             let (hx, hy) = (sx(i), sy(v, lo, hi));
             let mut pb = PathBuilder::new();
@@ -315,14 +348,25 @@ pub fn draw_chart(
         }
     }
 
-    // Category labels along the bottom (thinned to fit).
-    let every = ((n as f32 * st.text.size * 3.2) / pw).ceil().max(1.0) as usize;
+    // Category labels along the bottom (thinned to fit). A dozen bars or fewer keep every
+    // label (each bar is a category, e.g. a year), in smaller type when they would touch.
+    let mut label_style = st.text.clone();
+    let every = if kind == ChartKind::Bar && n <= 12 {
+        let widest = a_full.iter().map(|(l, _)| measure(l, &st.text)).fold(0.0f32, f32::max);
+        let room = pw / n as f32 * 0.92;
+        if widest > room && widest > 0.0 {
+            label_style.size = (st.text.size * room / widest).max(st.text.size * 0.55);
+        }
+        1
+    } else {
+        ((n as f32 * st.text.size * 3.2) / pw).ceil().max(1.0) as usize
+    };
     for (i, (label, _)) in a_full.iter().enumerate() {
         if label.is_empty() || i % every != 0 {
             continue;
         }
-        let tw = measure(label, &st.text);
-        draw_line(pm, glyphs, label, sx(i) - tw / 2.0, py + ph + st.text.size * 1.3, &st.text, 0.9, None);
+        let tw = measure(label, &label_style);
+        draw_line(pm, glyphs, label, sx(i) - tw / 2.0, py + ph + st.text.size * 1.3, &label_style, 0.9, None);
     }
 }
 

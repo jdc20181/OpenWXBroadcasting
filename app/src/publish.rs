@@ -35,6 +35,43 @@ pub struct Target {
     pub sponsor_id: String,
 }
 
+/// A saved caption pattern for one kind of graphic (CWXB-194). `category` matches the graphic's
+/// category (any part of it, any case; empty = every graphic). `text` takes {name}, {station},
+/// {hashtags} and any live value as {{key}}, the same keys graphics use.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CaptionTemplate {
+    pub category: String,
+    pub text: String,
+}
+
+/// The caption for a post: the target's own caption when it has one (anything other than the
+/// default "{name}"), otherwise the first caption template that matches the graphic's category,
+/// otherwise a catch-all template, otherwise the graphic's name.
+pub fn caption(doc: &GraphicDoc, settings: &Settings, bindings: &crate::gfx::bind::Bindings, target_caption: &str) -> String {
+    let own = target_caption.trim();
+    let category = doc.category.to_lowercase();
+    let pattern = if !own.is_empty() && own != "{name}" {
+        own.to_string()
+    } else {
+        settings
+            .caption_templates
+            .iter()
+            .filter(|t| !t.text.trim().is_empty())
+            .find(|t| !t.category.trim().is_empty() && category.contains(&t.category.trim().to_lowercase()))
+            .or_else(|| settings.caption_templates.iter().find(|t| t.category.trim().is_empty() && !t.text.trim().is_empty()))
+            .map(|t| t.text.clone())
+            .unwrap_or_else(|| "{name}".to_string())
+    };
+    let text = pattern
+        .replace("{name}", &doc.name)
+        .replace("{station}", &settings.station_name)
+        .replace("{hashtags}", settings.caption_hashtags.trim());
+    let text = bindings.apply(&text);
+    // Tidy the gaps an empty {hashtags} or value leaves behind, line by line.
+    text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Schedule {
@@ -162,6 +199,9 @@ pub async fn work(settings: Arc<Settings>, data: Arc<WxSnapshot>, graphics: Arc<
         let target = target.ok_or_else(|| anyhow!("target \"{}\" no longer exists", job.target))?;
         let doc = doc.ok_or_else(|| anyhow!("graphic was deleted"))?;
         let bytes = render(&doc, &settings, &data, &target)?;
+        // Alt text for screen readers, built from what the graphic shows.
+        let bindings = crate::gfx::bind::Bindings::shared(&data, &settings, None, &settings.radar_palette);
+        let alt = crate::gfx::data_export::alt_text(&doc, &bindings);
         let h = hash(&bytes);
         let clean: String = doc.name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
         let shape = if target.format.is_empty() { "landscape" } else { target.format.as_str() };
@@ -171,6 +211,7 @@ pub async fn work(settings: Arc<Settings>, data: Arc<WxSnapshot>, graphics: Arc<
             "folder" => {
                 std::fs::create_dir_all(&target.address)?;
                 std::fs::write(std::path::Path::new(&target.address).join(&file), &bytes)?;
+                std::fs::write(std::path::Path::new(&target.address).join(format!("{file}.alt.txt")), &alt)?;
             }
             "http" => {
                 let url = target.address.replace("{file}", &file);
@@ -193,7 +234,7 @@ pub async fn work(settings: Arc<Settings>, data: Arc<WxSnapshot>, graphics: Arc<
             }
             "discord" | "slack" => {
                 let part = reqwest::multipart::Part::bytes(bytes.clone()).file_name(file.clone());
-                let form = reqwest::multipart::Form::new().text("content", format!("{} • {}", doc.name, settings.station_name)).part("file", part);
+                let form = reqwest::multipart::Form::new().text("content", format!("{}\nAlt text: {alt}", if settings.caption_templates.is_empty() { format!("{} • {}", doc.name, settings.station_name) } else { caption(&doc, &settings, &bindings, "") })).part("file", part);
                 let resp = client.post(&target.address).multipart(form).timeout(Duration::from_secs(60)).send().await?;
                 if !resp.status().is_success() {
                     return Err(anyhow!("webhook answered {}", resp.status()));
@@ -202,10 +243,10 @@ pub async fn work(settings: Arc<Settings>, data: Arc<WxSnapshot>, graphics: Arc<
             // The DCWeather site's Facebook page, through the studio bridge (signed-in token).
             // The address is the caption: {name} = graphic name, {station} = station name.
             "dcweather" => {
-                let caption = if target.address.trim().is_empty() { "{name}".to_string() } else { target.address.clone() };
-                let message = caption.replace("{name}", &doc.name).replace("{station}", &settings.station_name);
+                // A caption template fills in when the target keeps the default "{name}".
+                let message = caption(&doc, &settings, &bindings, &target.address);
                 let sponsor = Some(target.sponsor_id.clone()).filter(|s| !s.is_empty());
-                crate::dcweather::post_image(settings.api_base.clone(), bytes.clone(), file.clone(), message, sponsor).await?;
+                crate::dcweather::post_image_alt(settings.api_base.clone(), bytes.clone(), file.clone(), message, sponsor, Some(alt.clone())).await?;
             }
             other => return Err(anyhow!("unknown target type {other}")),
         }
@@ -363,4 +404,32 @@ pub fn public_image(key: &str) -> Option<Vec<u8>> {
     let bytes = render(&doc, &p.settings, &p.data, &target).ok()?;
     image_cache().lock().ok()?.insert(key.to_string(), (p.version, now, bytes.clone()));
     Some(bytes)
+}
+
+#[cfg(test)]
+mod caption_tests {
+    use super::*;
+    use crate::gfx::bind::Bindings;
+
+    #[test]
+    fn caption_templates_pick_by_category_and_fill_values() {
+        let mut settings = Settings::default();
+        settings.station_name = "Test Weather".into();
+        settings.caption_hashtags = "#wx #test".into();
+        settings.caption_templates = vec![
+            CaptionTemplate { category: String::new(), text: "{name} from {station}".into() },
+            CaptionTemplate { category: "forecast".into(), text: "Now {{temp}}. {name} {hashtags}".into() },
+        ];
+        let mut b = Bindings::default();
+        b.set("temp", "41°");
+        let forecast = GraphicDoc::new("7-Day Forecast", "Forecast", None);
+        let other = GraphicDoc::new("Radar", "Maps", None);
+        assert_eq!(caption(&forecast, &settings, &b, "{name}"), "Now 41°. 7-Day Forecast #wx #test");
+        assert_eq!(caption(&other, &settings, &b, ""), "Radar from Test Weather");
+        // A target's own caption wins.
+        assert_eq!(caption(&forecast, &settings, &b, "Posted: {name}"), "Posted: 7-Day Forecast");
+        // No templates and no hashtags: just the name, no stray spaces.
+        settings.caption_templates.clear();
+        assert_eq!(caption(&other, &settings, &b, ""), "Radar");
+    }
 }

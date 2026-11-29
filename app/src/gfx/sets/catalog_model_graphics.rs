@@ -42,6 +42,7 @@ include!("catalog_model_graphics_fields.rs");
 include!("catalog_model_graphics_diagnostics.rs");
 include!("catalog_model_graphics_additional.rs");
 include!("catalog_model_graphics_ensemble.rs");
+include!("catalog_model_graphics_live.rs");
 
 #[derive(Serialize, Deserialize)]
 struct Input {
@@ -727,6 +728,8 @@ pub(super) fn draw(
         return true;
     };
     if ensemble_metric(s.metric) { return ensemble_draw(pm,g,local,mask,w,h,raw,s,opacity,font); }
+    let produced = if raw.starts_with("live:") { live_payload(s, raw) } else { None };
+    let raw = produced.as_deref().unwrap_or(raw);
     let valid = if raw.len() <= 1_000_000 {
         serde_json::from_str::<Input>(raw).ok()
     } else {
@@ -745,8 +748,7 @@ pub(super) fn draw(
     if additional_model_style(s.metric).is_some() {
         // These definitions vary by approved product. Keep the supplied legend;
         // require it explicitly instead of inventing severe/aviation thresholds.
-        if sc.reviewed && (sc.palette != Palette::Category || sc.legend.is_empty()
-            || !sc.legend_title.contains(&title)) {
+        if sc.reviewed && !additional_scene_valid(s, &sc) {
             sc = empty_input(s, &Settings::default(), 0).scene;
         }
     } else {
@@ -761,12 +763,18 @@ pub(super) fn draw(
     );
     board::draw(pm, g, local, mask, w, h, &board_spec, opacity, font)
 }
+fn additional_scene_valid(s: Spec, scene: &Scene) -> bool {
+    // Identity is checked on the Input separately. A supplied field definition
+    // replaces the placeholder "Supplied ..." suffix in the default heading.
+    let title=style(s.metric).0;
+    let field=title.split('•').next().unwrap_or("").trim().to_lowercase();
+    scene.palette==Palette::Category && !scene.legend.is_empty()
+        && !field.is_empty() && scene.legend_title.to_lowercase().contains(&field)
+}
 
-#[cfg(test)]
 pub(super) fn sample(d: &mut GraphicDoc) {
     sample_with_settings(d, &Settings::default());
 }
-#[cfg(test)]
 fn sample_with_settings(d: &mut GraphicDoc, settings: &Settings) {
     let Some(&s) = SPECS.iter().find(|s| Some(s.key) == d.template.as_deref()) else {
         return;
@@ -1115,7 +1123,9 @@ mod tests {
                         let input:EnsembleInput=serde_json::from_str(raw).unwrap();
                         assert!(!input.reviewed && input.frames.is_empty());
                         assert_eq!((input.model.as_str(),input.metric.as_str(),input.scope_name.as_str()),(s.model,s.metric,s.scope));
-                        assert_eq!(serde_json::to_string(&input.scope).unwrap(),serde_json::to_string(&geo_scope(s,&settings)).unwrap());
+                        // Both sides go through one JSON parse: serde_json's default float parsing is not exact for every value.
+                        let fresh:Scope=serde_json::from_str(&serde_json::to_string(&geo_scope(s,&settings)).unwrap()).unwrap();
+                        assert_eq!(serde_json::to_string(&input.scope).unwrap(),serde_json::to_string(&fresh).unwrap());
                         continue;
                     }
                     let expected =
@@ -1176,6 +1186,7 @@ mod additional_input_tests {
             let raw=&d.data_overrides.iter().find(|(k,_)|k==&format!("{}.{}",prefix(s),if is_loop(s){"payload_0"}else{"payload"})).unwrap().1;
             let input:Input=serde_json::from_str(raw).unwrap();
             assert_eq!(input.scene.legend_title,format!("SAMPLE • {title}"));
+            assert!(additional_scene_valid(s,&input.scene),"{} would render unavailable",s.key);
         }
     }
     #[test]
@@ -1188,7 +1199,7 @@ mod additional_input_tests {
                 let key=format!("{}.{field}",prefix(s));let raw=&d.data_overrides.iter().find(|(k,_)|k==&key).unwrap().1;
                 let valid=if ensemble_metric(s.metric) {serde_json::from_str::<EnsembleInput>(raw).ok().is_some_and(|p|ensemble_valid(s,&p))}else{
                     serde_json::from_str::<Input>(raw).ok().is_some_and(|p|p.model==s.model&&p.metric==s.metric&&scope_matches(s,&p.scene.scope)
-                        &&p.scene.reviewed&&!p.scene.legend.is_empty()&&board::parse(&serde_json::to_string(&p.scene).unwrap(),layout(s)).is_some())
+                        &&p.scene.reviewed&&additional_scene_valid(s,&p.scene)&&board::parse(&serde_json::to_string(&p.scene).unwrap(),layout(s)).is_some())
                 };
                 if !valid{failures.push(format!("{} frame{}",s.key,frame));}
             }

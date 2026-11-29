@@ -18,11 +18,14 @@ pub use noaa::{fetch_box, fits as noaa_fits, progress as noaa_progress};
 /// Grid resolution over the view. Keep the number of requested locations at 60.
 pub const NX: usize = 10;
 pub const NY: usize = 6;
-pub const FORECAST_SPANS: [u32; 6] = [12, 24, 48, 72, 120, 168];
-pub const MAX_FORECAST_HOURS: u32 = 168;
-const HOURS: u32 = MAX_FORECAST_HOURS + 2;
-const AIR_HOURS: u32 = 96;
-const CHUNK: usize = 200;
+pub const FORECAST_SPANS: [u32; 8] = [12, 24, 48, 72, 120, 168, 240, 384];
+/// The longest range any model map offers (GFS, 16 days).
+pub const MAX_FORECAST_HOURS: u32 = 384;
+/// Hours downloaded for an ordinary map (7 days); a longer range asks for `LONG_HOURS`.
+const HOURS: u32 = 168 + 2;
+const LONG_HOURS: u32 = MAX_FORECAST_HOURS + 2;
+/// Ranges past this many hours need the long download.
+pub const SHORT_RANGE: u32 = 168;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Var {
@@ -82,15 +85,18 @@ pub enum GridModel {
 }
 
 impl GridModel {
-    /// The models the map offers: the ones read from NOAA's own files. The others stay in the
-    /// enum so older settings still load; they show NOAA GFS.
-    pub const ALL: [GridModel; 2] = [Self::Hrrr, Self::Gfs];
+    /// Every model the map offers. Each is read from its maker's own files: NOAA for GFS, RRFS,
+    /// HRRR and NBM, NOAA's copy of Environment Canada's GEM, ECMWF's open data and DWD's ICON
+    /// (through the relay). Never Open-Meteo.
+    pub const ALL: [GridModel; 8] = [Self::Gfs, Self::Nam, Self::Hrrr, Self::Nbm, Self::Ecmwf, Self::Icon, Self::Gem, Self::Blend];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Blend => "Best blend",
             Self::Gfs => "GFS",
-            Self::Nam => "NAM",
+            // NOAA retired the NAM on November 3, 2026; RRFS is its replacement. The variant
+            // keeps its name so saved settings still load.
+            Self::Nam => "RRFS",
             Self::Hrrr => "HRRR",
             Self::Nbm => "NBM",
             Self::Ecmwf => "ECMWF",
@@ -103,50 +109,46 @@ impl GridModel {
     /// A menu-length description: what it is and where it comes from.
     pub fn short_about(self) -> &'static str {
         match self {
-            Self::Blend => "best model per place · Open-Meteo",
+            Self::Blend => "average of GFS, GEM and NBM · NOAA",
             Self::Gfs => "global, 7 days · NOAA",
-            Self::Nam => "12 km, 2.5 days · Open-Meteo",
+            Self::Nam => "13 km, 3.5 days, replaced the NAM · NOAA",
             Self::Hrrr => "3 km, 48 hours · NOAA",
-            Self::Nbm => "NOAA blend · Open-Meteo",
-            Self::Ecmwf => "European global · Open-Meteo",
-            Self::Icon => "German global · Open-Meteo",
-            Self::Gem => "Canadian global · Open-Meteo",
+            Self::Nbm => "National Blend, 7 days · NOAA",
+            Self::Ecmwf => "European global, 7 days · ECMWF",
+            Self::Icon => "German global, 7 days · DWD",
+            Self::Gem => "Canadian global, 7 days · NOAA",
         }
     }
 
     pub fn about(self) -> &'static str {
         match self {
-            Self::Blend => "Open-Meteo picks the best model for each place and hour (Open-Meteo)",
+            Self::Blend => "The average of NOAA GFS, Environment Canada's GEM and NOAA's National Blend (NBM, inside the continental U.S.), all read from NOAA",
             Self::Gfs => "NOAA global model, read directly from NOAA, 7 days",
-            Self::Nam => "NOAA North American model, 12 km, about 2.5 days (Open-Meteo)",
+            Self::Nam => "NOAA Rapid Refresh Forecast System, 13 km over North America, 84 hours, read directly from NOAA. It replaced the NAM, which NOAA retired in November 2026",
             Self::Hrrr => "NOAA high-resolution rapid refresh, 3 km, 48 hours, read directly from NOAA (state- and region-size views; wider views show NOAA GFS)",
-            Self::Nbm => "NOAA National Blend of Models (Open-Meteo)",
-            Self::Ecmwf => "European global model, IFS 0.25° (Open-Meteo)",
-            Self::Icon => "German global model, DWD (Open-Meteo)",
-            Self::Gem => "Canadian global model (Open-Meteo)",
+            Self::Nbm => "NOAA National Blend of Models, 2.5 km over the continental U.S., read directly from NOAA (views up to about 20° by 15°)",
+            Self::Ecmwf => "European Centre's global model (IFS, 0.25°), read from ECMWF's open data",
+            Self::Icon => "German Weather Service global model (ICON), read from DWD's open data through the relay",
+            Self::Gem => "Environment Canada's global model (GEM, 0.5°), read from NOAA's copy",
         }
     }
 
-    /// Read straight from NOAA's GRIB files (not Open-Meteo).
+    /// Read from NOAA's servers (GEM included: NOAA hosts Environment Canada's run).
     pub fn is_noaa(self) -> bool {
-        matches!(self, Self::Gfs | Self::Hrrr)
+        !matches!(self, Self::Ecmwf | Self::Icon)
     }
 
-    /// Open-Meteo  id (None: best blend).
-    pub fn api_id_pub(self) -> Option<&'static str> {
-        self.api_id()
-    }
-
-    fn api_id(self) -> Option<&'static str> {
+    /// Who made the model and where it was read, for on-air credits.
+    pub fn credit(self) -> &'static str {
         match self {
-            Self::Blend => None,
-            Self::Gfs => Some("gfs_seamless"),
-            Self::Nam => Some("ncep_nam_conus"),
-            Self::Hrrr => Some("ncep_hrrr_conus"),
-            Self::Nbm => Some("ncep_nbm_conus"),
-            Self::Ecmwf => Some("ecmwf_ifs025"),
-            Self::Icon => Some("icon_seamless"),
-            Self::Gem => Some("gem_seamless"),
+            Self::Blend => "NOAA GFS, NBM and Environment Canada GEM (via NOAA)",
+            Self::Gfs => "NOAA GFS",
+            Self::Nam => "NOAA RRFS",
+            Self::Hrrr => "NOAA HRRR",
+            Self::Nbm => "NOAA NBM",
+            Self::Ecmwf => "ECMWF IFS (ECMWF open data)",
+            Self::Icon => "DWD ICON (DWD open data)",
+            Self::Gem => "Environment Canada GEM (via NOAA)",
         }
     }
 
@@ -154,8 +156,11 @@ impl GridModel {
     pub fn max_hours(self) -> u32 {
         match self {
             Self::Hrrr => 48,
-            Self::Nam => 60,
-            _ => MAX_FORECAST_HOURS,
+            Self::Nam => 84,
+            Self::Icon => 180,
+            Self::Ecmwf | Self::Gem => 240,
+            Self::Nbm => 264,
+            Self::Gfs | Self::Blend => MAX_FORECAST_HOURS,
         }
     }
 
@@ -924,9 +929,13 @@ fn fill_node(data: &mut [Vec<f32>], (nt, nx, ny): (usize, usize, usize), (j, i):
 /// The NOAA model a view really gets. HRRR when it covers the view and the field needs no
 /// upper-air data (the NOAA HRRR files are surface-only, so precipitation type and the winter and
 /// severe ingredients come from GFS), and HRRR loaded recently; GFS otherwise.
+/// Generalised for every model: one that doesn't cover the view, or lacks the upper-air fields a
+/// layer needs, shows NOAA GFS.
 pub fn effective_model(model: GridModel, view: crate::config::GeoView, extended: bool) -> GridModel {
-    let hrrr_ok = model == GridModel::Hrrr && !extended && noaa::fits(model, grid_bounds(view)) && noaa::hrrr_available();
-    if hrrr_ok { GridModel::Hrrr } else { GridModel::Gfs }
+    let ok = noaa::fits(model, grid_bounds(view))
+        && (!extended || noaa::has_upper_air(model))
+        && (model != GridModel::Hrrr || noaa::hrrr_available());
+    if ok { model } else { GridModel::Gfs }
 }
 
 /// Whether the map grid for this view and model is read from NOAA (credits and info text).
@@ -952,62 +961,110 @@ fn node_points((north, south, west, east): (f64, f64, f64, f64), nx: usize, ny: 
     points
 }
 
-/// US AQI and PM2.5 (smoke) per point and model hour from Open-Meteo's air-quality API (no
-/// NOAA source covers both). None when the request fails or comes back short.
+/// US AQI and PM2.5 per point and model hour from NOAA's air quality forecast guidance (NWS
+/// NDGD image services: bias-corrected PM2.5 and 8-hour ozone), sampled every 3 hours out to
+/// 48 hours and held for the hours between. The AQI is the EPA index from PM2.5 and ozone, the
+/// higher of the two. None when NOAA answers nothing. (Replaced Open-Meteo, CWXB-212.)
 async fn air_quality(points: &[(f64, f64)], times: &[i64]) -> Option<Vec<[Vec<f32>; 2]>> {
+    const BASE: &str = "https://mapservices.weather.noaa.gov/raster/rest/services/air_quality";
+    let now = chrono::Utc::now().timestamp() / 3600 * 3600;
+    let slices: Vec<i64> = (0..=16).map(|k| now + k * 3 * 3600).collect();
+    let geometry = serde_json::json!({ "points": points.iter().map(|p| [p.1, p.0]).collect::<Vec<_>>(), "spatialReference": { "wkid": 4326 } }).to_string();
+    let sample = |service: &'static str, t: i64| {
+        let geometry = geometry.clone();
+        net::spawn(async move {
+            let url = reqwest::Url::parse_with_params(&format!("{BASE}/{service}/ImageServer/getSamples"), &[("geometry", geometry.as_str()), ("geometryType", "esriGeometryMultipoint"), ("time", &(t * 1000).to_string()), ("returnFirstValueOnly", "true"), ("f", "json")]).ok()?;
+            let v = net::get_json(url.as_str()).await.ok()?;
+            let mut out = vec![f32::NAN; 0];
+            for s in v.get("samples")?.as_array()? {
+                let id = s.get("locationId")?.as_u64()? as usize;
+                let val = s.get("value").and_then(|x| x.as_str()).and_then(|x| x.parse::<f32>().ok()).filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(f32::NAN);
+                if out.len() <= id {
+                    out.resize(id + 1, f32::NAN);
+                }
+                out[id] = val;
+            }
+            Some(out)
+        })
+    };
     let mut tasks = Vec::new();
-    for chunk in points.chunks(CHUNK) {
-        let lats = chunk.iter().map(|p| format!("{:.3}", p.0)).collect::<Vec<_>>().join(",");
-        let lons = chunk.iter().map(|p| format!("{:.3}", p.1)).collect::<Vec<_>>().join(",");
-        let url = format!("https://air-quality-api.open-meteo.com/v1/air-quality?latitude={lats}&longitude={lons}&hourly=us_aqi,pm2_5&forecast_hours={AIR_HOURS}&past_hours=1&timeformat=unixtime&timezone=GMT");
-        tasks.push(net::spawn(async move {
-            let response = net::get_logged(&url, std::time::Duration::from_secs(40)).await?;
-            Ok::<serde_json::Value, anyhow::Error>(response.json().await?)
-        }));
+    for &t in &slices {
+        tasks.push((t, sample("ndgd_apm25_hr01_bc", t), sample("ndgd_ozone_8hr_avg_time_bc", t)));
     }
-    let mut locations: Vec<serde_json::Value> = Vec::new();
-    for task in tasks {
-        match task.await.ok()?.ok()? {
-            serde_json::Value::Array(items) => locations.extend(items),
-            other => locations.push(other),
+    // slice time -> (pm2.5 per point, ozone per point)
+    let mut got: Vec<(i64, Vec<f32>, Vec<f32>)> = Vec::new();
+    for (t, pm, oz) in tasks {
+        let pm = pm.await.ok().flatten().unwrap_or_default();
+        let oz = oz.await.ok().flatten().unwrap_or_default();
+        if !pm.is_empty() || !oz.is_empty() {
+            got.push((t, pm, oz));
         }
     }
-    if locations.len() != points.len() {
+    if got.is_empty() {
         return None;
     }
+    let at = |v: &Vec<f32>, i: usize| v.get(i).copied().unwrap_or(f32::NAN);
     Some(
-        locations
-            .iter()
-            .map(|loc| {
-                let aq_times: Vec<i64> = loc.pointer("/hourly/time").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|v| v.as_i64()).collect()).unwrap_or_default();
-                ["us_aqi", "pm2_5"].map(|key| {
-                    let vals: Vec<f32> = loc.pointer(&format!("/hourly/{key}")).and_then(|a| a.as_array()).map(|a| a.iter().map(|v| v.as_f64().unwrap_or(f64::NAN) as f32).collect()).unwrap_or_default();
-                    // Align by timestamp (the APIs can start on different hours).
-                    times.iter().map(|time| aq_times.iter().position(|x| x == time).and_then(|k| vals.get(k).copied()).unwrap_or(f32::NAN)).collect()
-                })
+        (0..points.len())
+            .map(|i| {
+                let mut aqi = Vec::with_capacity(times.len());
+                let mut pm25 = Vec::with_capacity(times.len());
+                for &time in times {
+                    // The nearest sampled slice within 2 hours, else missing.
+                    let slice = got.iter().filter(|g| (g.0 - time).abs() <= 2 * 3600).min_by_key(|g| (g.0 - time).abs());
+                    let (p, o) = slice.map(|g| (at(&g.1, i), at(&g.2, i))).unwrap_or((f32::NAN, f32::NAN));
+                    let a = [epa_aqi(p, &PM25_BREAKS), epa_aqi(o, &OZONE8_BREAKS)].into_iter().filter(|x| x.is_finite()).fold(f32::NAN, f32::max);
+                    aqi.push(a);
+                    pm25.push(p);
+                }
+                [aqi, pm25]
             })
             .collect(),
     )
 }
 
+/// EPA AQI breakpoints: (concentration low, high, index low, high). PM2.5 24-hour in µg/m³
+/// (2024 revision), ozone 8-hour in ppb.
+pub(crate) const PM25_BREAKS: [(f32, f32, f32, f32); 6] = [(0.0, 9.0, 0., 50.), (9.1, 35.4, 51., 100.), (35.5, 55.4, 101., 150.), (55.5, 125.4, 151., 200.), (125.5, 225.4, 201., 300.), (225.5, 325.4, 301., 500.)];
+pub(crate) const OZONE8_BREAKS: [(f32, f32, f32, f32); 5] = [(0.0, 54.0, 0., 50.), (55.0, 70.0, 51., 100.), (71.0, 85.0, 101., 150.), (86.0, 105.0, 151., 200.), (106.0, 200.0, 201., 300.)];
+
+/// The EPA index for a concentration (linear within its band; NaN stays NaN).
+pub(crate) fn epa_aqi(c: f32, breaks: &[(f32, f32, f32, f32)]) -> f32 {
+    if !c.is_finite() || c < 0.0 {
+        return f32::NAN;
+    }
+    for &(lo, hi, ilo, ihi) in breaks {
+        // Concentrations between two bands (e.g. 9.05) belong to the lower band's top.
+        if c <= hi {
+            let c = c.max(lo);
+            return ((ihi - ilo) / (hi - lo) * (c - lo) + ilo).round();
+        }
+    }
+    breaks.last().map(|b| b.3).unwrap_or(f32::NAN)
+}
+
 /// Fetch a grid covering `view`, read from NOAA's own model files (never Open-Meteo). HRRR covers
 /// state- and region-size views of the continental U.S.; wider views, other models from older
 /// settings, or a missing HRRR file use NOAA GFS, and the grid's `model` says which one it is.
-/// Air quality is the one Open-Meteo layer: there is no NOAA or NWS source for it.
-pub async fn fetch(view: crate::config::GeoView, extended: bool, air: bool, model: GridModel) -> Result<WxGrid> {
+/// Air quality comes from NOAA's air quality forecast guidance (`air_quality`).
+/// `long`: download past 7 days (a range longer than `SHORT_RANGE` was picked).
+pub async fn fetch(view: crate::config::GeoView, extended: bool, air: bool, model: GridModel, long: bool) -> Result<WxGrid> {
     let bounds = grid_bounds(view);
     let wanted = effective_model(model, view, extended);
-    let mut grid = match noaa::fetch(bounds, wanted, view.zoom).await {
+    let hours = if long { LONG_HOURS } else { HOURS };
+    let mut grid = match noaa::fetch(bounds, wanted, view.zoom, hours).await {
         Ok(grid) => {
             if wanted == GridModel::Hrrr {
                 noaa::set_hrrr_from_noaa(true);
             }
             grid
         }
-        Err(e) if wanted == GridModel::Hrrr => {
-            noaa::set_hrrr_from_noaa(false);
-            log::warn!("NOAA HRRR grid: {e:#}; showing NOAA GFS instead");
-            noaa::fetch(bounds, GridModel::Gfs, view.zoom).await?
+        Err(e) if wanted != GridModel::Gfs => {
+            if wanted == GridModel::Hrrr {
+                noaa::set_hrrr_from_noaa(false);
+            }
+            log::warn!("{} grid: {e:#}; showing NOAA GFS instead", wanted.credit());
+            noaa::fetch(bounds, GridModel::Gfs, view.zoom, hours).await?
         }
         Err(e) => return Err(e),
     };
@@ -1477,4 +1534,52 @@ pub fn mix_ramp() -> &'static [(f32, [u8; 3])] {
 }
 pub fn snow_ramp() -> &'static [(f32, [u8; 3])] {
     SNOW_RATE
+}
+
+#[cfg(test)]
+impl WxGrid {
+    /// A synthetic grid for tests: `f(var index, hour index, lat, lon)` fills every node.
+    pub(crate) fn synthetic(bounds: (f64, f64, f64, f64), nx: usize, ny: usize, times: Vec<i64>, f: impl Fn(usize, usize, f64, f64) -> f32) -> WxGrid {
+        let (north, south, west, east) = bounds;
+        let nt = times.len();
+        let mut data = vec![vec![0.0; nt * nx * ny]; VARS];
+        for (v, layer) in data.iter_mut().enumerate() {
+            for t in 0..nt { for j in 0..ny { for i in 0..nx {
+                let lat = north - (north - south) * j as f64 / (ny - 1) as f64;
+                let lon = west + (east - west) * i as f64 / (nx - 1) as f64;
+                layer[(t * ny + j) * nx + i] = f(v, t, lat, lon);
+            } } }
+        }
+        WxGrid { north, south, west, east, nx, ny, times, data, fetched_at: chrono::Utc::now().timestamp(), extended: false, air: false, zoom: 0.0, model: GridModel::Gfs, derived: Default::default(), analysis: Default::default() }
+    }
+}
+
+#[cfg(test)]
+mod air_quality_tests {
+    use super::*;
+
+    #[test]
+    fn epa_aqi_matches_the_breakpoints() {
+        assert_eq!(epa_aqi(0.0, &PM25_BREAKS), 0.);
+        assert_eq!(epa_aqi(9.0, &PM25_BREAKS), 50.);
+        assert_eq!(epa_aqi(35.4, &PM25_BREAKS), 100.);
+        assert_eq!(epa_aqi(55.5, &PM25_BREAKS), 151.);
+        assert_eq!(epa_aqi(70.0, &OZONE8_BREAKS), 100.);
+        assert_eq!(epa_aqi(71.0, &OZONE8_BREAKS), 101.);
+        assert!(epa_aqi(f32::NAN, &PM25_BREAKS).is_nan());
+        assert_eq!(epa_aqi(900.0, &PM25_BREAKS), 500.);
+    }
+
+    #[test]
+    #[ignore = "downloads NOAA air quality guidance"]
+    fn noaa_air_quality_fills_points_and_hours() {
+        let pts = [(38.39, -86.93), (34.05, -118.24)];
+        let now = chrono::Utc::now().timestamp() / 3600 * 3600;
+        let times: Vec<i64> = (0..60).map(|h| now + h * 3600).collect();
+        let v = net::runtime().block_on(air_quality(&pts, &times)).expect("NOAA answered");
+        assert_eq!(v.len(), 2);
+        let filled = v[0][0].iter().filter(|x| x.is_finite()).count();
+        eprintln!("aqi now {:?} pm25 now {:?}; hours with AQI {filled}", v.iter().map(|p| p[0][0]).collect::<Vec<_>>(), v.iter().map(|p| p[1][0]).collect::<Vec<_>>());
+        assert!(filled >= 40, "48 hours of guidance expected");
+    }
 }

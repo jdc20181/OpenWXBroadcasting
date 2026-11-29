@@ -166,9 +166,9 @@ pub struct Brand {
 impl Default for Brand {
     fn default() -> Self {
         Self {
-            primary: "#2ED3F3".into(),
-            secondary: "#222635".into(),
-            panel: "#161A26".into(),
+            primary: "#EE7D14".into(),
+            secondary: "#263142".into(),
+            panel: "#1B232E".into(),
             text: "#F5F7FA".into(),
             muted: "#9AA3B2".into(),
             alert: "#E5383B".into(),
@@ -193,6 +193,7 @@ pub fn brand_themes() -> Vec<(&'static str, Brand)> {
         ..Brand::default()
     };
     vec![
+        ("OpenWX Orange", make("#EE7D14", "#263142", "#1B232E", "#F5F7FA", "#9AA3B2", "#E5383B", "#F5A524")),
         ("OpenWX Cyan", make("#2ED3F3", "#222635", "#161A26", "#F5F7FA", "#9AA3B2", "#E5383B", "#F5A524")),
         ("Storm Red", make("#E5383B", "#2A1215", "#1C0D10", "#FFFFFF", "#C9A3A6", "#FF4D4F", "#F5A524")),
         ("Network Blue", make("#3B82F6", "#0F1D3D", "#0B1530", "#FFFFFF", "#A5B4CF", "#E5383B", "#F59E0B")),
@@ -296,6 +297,16 @@ pub struct Settings {
     pub sponsor_tagline: String,
     /// Sponsor logo (a file in the media library) for {{sponsor_logo}}.
     pub sponsor_logo_media: Option<String>,
+    /// Meet the forecaster (CWXB-133): presenter name, title, short bio and photo (media library).
+    pub presenter_name: String,
+    pub presenter_title: String,
+    pub presenter_bio: String,
+    pub presenter_photo_media: Option<String>,
+    /// NOAA Weather Radio (CWXB-171): an internet stream of the local transmitter (MP3/AAC
+    /// link, e.g. from a community NWR relay or the station's own receiver), and whether it goes
+    /// on air while a warning is active in the coverage area.
+    pub nwr_stream_url: String,
+    pub nwr_on_air_warnings: bool,
     pub home: GeoView,
     pub home_label: String,
     pub brand: Brand,
@@ -337,6 +348,8 @@ pub struct Settings {
     pub output_always_on_top: bool,
     pub record_format: RecordFormat,
     pub record_fps: u32,
+    /// Program frame rate: 29.97, 30, 59.94 or 60. Recordings follow it.
+    pub output_fps: f32,
 
     // Severe weather
     /// Coverage radius around home (miles): warnings inside it trigger sounds and the queue.
@@ -460,6 +473,8 @@ pub struct Settings {
     pub obs_mic_input: String,
     /// Timed command queue (Show > Schedule).
     pub schedule: Vec<crate::broadcast_ops::Scheduled>,
+    /// Shortcut keys the operator changed (action -> chord, "" = off). See `shortcuts::ACTIONS`.
+    pub shortcuts: std::collections::BTreeMap<String, String>,
     /// Live captions on the Program output.
     pub captions_enabled: bool,
     /// "bottom" or "top".
@@ -532,6 +547,10 @@ pub struct Settings {
     pub return_after_warning: bool,
     /// Publishing targets (folders, CDN / storage uploads, Discord, Slack) and schedules.
     pub publish_targets: Vec<crate::publish::Target>,
+    /// Caption patterns per kind of graphic for posts (CWXB-194).
+    pub caption_templates: Vec<crate::publish::CaptionTemplate>,
+    /// Usual hashtags, put where a caption says {hashtags}.
+    pub caption_hashtags: String,
     pub publish_schedules: Vec<crate::publish::Schedule>,
     /// Public image / data / widget endpoints on the viewer portal.
     pub public_endpoints: bool,
@@ -687,6 +706,12 @@ impl Default for Settings {
             sponsor_name: String::new(),
             sponsor_tagline: String::new(),
             sponsor_logo_media: None,
+            presenter_name: String::new(),
+            presenter_title: String::new(),
+            presenter_bio: String::new(),
+            presenter_photo_media: None,
+            nwr_stream_url: String::new(),
+            nwr_on_air_warnings: false,
             // Geographic centre of the contiguous U.S. until the setup wizard sets the station's home.
             home: GeoView {
                 lat: 39.8283,
@@ -722,6 +747,7 @@ impl Default for Settings {
             output_always_on_top: false,
             record_format: RecordFormat::Mp4,
             record_fps: 30,
+            output_fps: 30.0,
             coverage_miles: 75.0,
             alert_sounds: true,
             auto_severe_mode: false,
@@ -784,6 +810,7 @@ impl Default for Settings {
             retention_days: 90,
             obs_mic_input: "Mic/Aux".into(),
             schedule: Vec::new(),
+            shortcuts: std::collections::BTreeMap::new(),
             captions_enabled: false,
             caption_position: "bottom".into(),
             caption_size: 1.0,
@@ -793,6 +820,8 @@ impl Default for Settings {
             callout_lower_third: true,
             return_after_warning: true,
             publish_targets: Vec::new(),
+            caption_templates: Vec::new(),
+            caption_hashtags: String::new(),
             publish_schedules: Vec::new(),
             public_endpoints: false,
             public_key: String::new(),

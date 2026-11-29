@@ -9,6 +9,8 @@ mod audio;
 mod backend;
 mod audio_catalog;
 mod audio_mix;
+mod as_run;
+mod run_change;
 mod astro;
 mod autoshow;
 mod bench;
@@ -52,6 +54,12 @@ mod obs;
 mod outages;
 mod ops;
 mod places;
+mod prep_sheet;
+mod find_replace;
+mod shortcuts;
+mod pdf_export;
+mod perf;
+mod window_places;
 mod quakes;
 mod portal;
 mod program;
@@ -97,6 +105,7 @@ fn init_logging() {
 
 fn main() {
     init_logging();
+    perf::start_watchdog();
     // Start the network runtime before the UI so the first data refresh is immediate.
     let _ = net::runtime();
     // Create the library folders on first run.
@@ -107,20 +116,22 @@ fn main() {
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
             ui::apply_component_theme(cx);
-            app::init(cx);
+            perf::timed("app init", || app::init(cx));
 
             let state = app::app_entity(cx);
             let frames = app::frames_entity(cx);
+            let (bounds, display) = window_places::open_bounds("studio", WindowBounds::Maximized(Bounds::centered(None, size(px(1600.), px(960.)), cx)), cx);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Maximized(Bounds::centered(None, size(px(1600.), px(960.)), cx))),
+                window_bounds: Some(bounds),
+                display_id: display,
                 window_min_size: Some(size(px(960.), px(600.))),
                 app_id: Some("openwx-broadcaster".into()),
                 ..TitleBar::window_options()
             };
-            let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+            let opened = perf::timed("main window", || gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("OpenWX Broadcasting");
                 cx.new(|cx| ui::shell::MainView::new(state, frames, window, cx))
-            });
+            }));
             if let Err(e) = opened {
                 log::error!("could not open the main window: {e:?}");
                 cx.quit();

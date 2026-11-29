@@ -12,7 +12,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use futures_util::{stream, StreamExt};
 use grib::{projection::Project, LatLons};
 
-use super::{air_quality, dew_point_f, fill_node, node_points, GridModel, NodeSeries, Var, WxGrid, HOURS, NX, NY, VARS};
+use super::{air_quality, dew_point_f, fill_node, node_points, GridModel, NodeSeries, Var, WxGrid, NX, NY, VARS};
 
 /// Nodes across and down. NOAA has no per-point cost, so this is 16× the Open-Meteo grid.
 pub const NOAA_NX: usize = 40;
@@ -55,30 +55,79 @@ enum F {
     ZFreeze,
     SoilT,
     SoilW,
+    /// 2 m dew point (ECMWF sends it instead of relative humidity), K.
+    Td2,
+    /// 10 m wind speed and direction (NBM sends these instead of u / v).
+    Wspd10,
+    Wdir10,
+    /// Most likely precipitation type, WMO code table 4.201 (ECMWF).
+    Ptype,
+    /// Precipitation over a window that doesn't start at the run (RRFS, GEM, NBM buckets), mm,
+    /// and the window's start hour (one value). Turned into run totals before the grid is built.
+    ApcpBucket,
+    ApcpFrom,
 }
 
-/// Which grid field a GRIB record is, from its discipline, category, number, product template
-/// and first fixed surface (type, value). Checked against NOMADS GFS 0.25° files, 2026-11-12.
-fn classify(discipline: u8, category: u8, number: u8, template: u16, surface: u8, value: f64) -> Option<F> {
+/// GRIB originating centres.
+const ECMWF: u16 = 98;
+const CMC: u16 = 54;
+
+/// Which grid field a GRIB record is, and the factor that brings it to the grid's units, from
+/// its centre, discipline, category, number, product template and first fixed surface (type,
+/// value). Checked against NOMADS GFS (2026-11-12), RRFS, NBM, NOAA's GEM copy and ECMWF open
+/// data files (2026-11-25).
+fn classify(centre: u16, discipline: u8, category: u8, number: u8, template: u16, surface: u8, value: f64) -> Option<(F, f32)> {
     let at = |want: f64| (value - want).abs() < 0.5;
-    Some(match (discipline, category, number) {
+    // GEM comes from Environment Canada's ensemble (its control run): one member's records use
+    // templates 1 and 11, the ensemble versions of 0 and 8.
+    let template = match template {
+        1 => 0,
+        11 => 8,
+        t => t,
+    };
+    // Time-statistics records (template 8) are used only for precipitation, gusts and GEM's
+    // precipitation type; everything else must be instantaneous (NBM also ships ensemble
+    // statistics and probabilities, templates 2, 5, 6 and 9).
+    let statistic = template == 8;
+    if !matches!(template, 0 | 8) {
+        return None;
+    }
+    let kind = match (discipline, category, number) {
+        (0, 1, 8) if surface == 1 && statistic => F::Apcp,
+        // ECMWF total precipitation since the run, metres.
+        (0, 1, 193) if centre == ECMWF && statistic => return Some((F::Apcp, 1000.0)),
+        (0, 2, 22) if surface == 1 || (surface == 103 && at(10.0)) => F::Gust,
+        // GEM's precipitation type is an average over the window.
+        (0, 1, 192) if centre == CMC => F::Rain,
+        (0, 1, 193) if centre == CMC => F::Freezing,
+        (0, 1, 194) if centre == CMC => F::Pellets,
+        (0, 1, 195) if centre == CMC => F::Snow,
+        _ if statistic => return None,
         (0, 0, 0) if surface == 103 && at(2.0) => F::T2,
+        (0, 0, 6) if surface == 103 && at(2.0) => F::Td2,
         (0, 1, 1) if surface == 103 && at(2.0) => F::Rh2,
         (0, 2, 2) if surface == 103 && at(10.0) => F::U10,
         (0, 2, 3) if surface == 103 && at(10.0) => F::V10,
-        (0, 2, 22) if surface == 1 => F::Gust,
-        (0, 3, 1) if surface == 101 => F::Mslp,
-        // HRRR / RAP publish MSLP as MSLMA (MAPS system reduction).
-        (0, 3, 198) if surface == 101 => F::Mslp,
-        // Instantaneous total cloud (GFS also ships a time average, template 8).
-        (0, 6, 1) if surface == 10 && template == 0 => F::Cloud,
-        (0, 1, 8) if surface == 1 && template == 8 => F::Apcp,
-        // Categorical precipitation type, instantaneous (NCEP local numbers and WMO ones).
-        (0, 1, 192 | 33) if template == 0 => F::Rain,
-        (0, 1, 193 | 34) if template == 0 => F::Freezing,
-        (0, 1, 194 | 35) if template == 0 => F::Pellets,
-        (0, 1, 195 | 36) if template == 0 => F::Snow,
-        (0, 7, 6) if surface == 1 => F::Cape,
+        (0, 2, 1) if surface == 103 && at(10.0) => F::Wspd10,
+        (0, 2, 0) if surface == 103 && at(10.0) => F::Wdir10,
+        // PRMSL; ECMWF's msl is plain pressure at sea level.
+        (0, 3, 1 | 0) if surface == 101 => F::Mslp,
+        // HRRR / RAP publish MSLP as MSLMA, RRFS as MSLET.
+        (0, 3, 198 | 192) if surface == 101 => F::Mslp,
+        // Total cloud: GFS at surface 10, RRFS and GEM at 200, NBM at the surface. ECMWF sends
+        // a 0-1 fraction under its own number.
+        (0, 6, 1) if matches!(surface, 1 | 10 | 200) => F::Cloud,
+        (0, 6, 192) if centre == ECMWF => return Some((F::Cloud, 100.0)),
+        // Categorical precipitation type (NCEP local numbers and WMO ones).
+        (0, 1, 192 | 33) if centre != ECMWF => F::Rain,
+        (0, 1, 193 | 34) if centre != ECMWF => F::Freezing,
+        (0, 1, 194 | 35) if centre != ECMWF => F::Pellets,
+        (0, 1, 195 | 36) if centre != ECMWF => F::Snow,
+        (0, 1, 19) if surface == 1 => F::Ptype,
+        // Surface CAPE; ECMWF's most-unstable CAPE; GEM's whole-column CAPE.
+        (0, 7, 6) if surface == 1 || (centre == ECMWF && surface == 17) || (centre == CMC && surface == 200) => F::Cape,
+        // GEM's top soil layer temperature is plain TMP below ground.
+        (0, 0, 0) if surface == 106 && at(0.0) => F::SoilT,
         (0, 0, 0) if surface == 100 && at(85000.0) => F::T850,
         (0, 0, 0) if surface == 100 && at(70000.0) => F::T700,
         (0, 0, 0) if surface == 100 && at(50000.0) => F::T500,
@@ -94,6 +143,24 @@ fn classify(discipline: u8, category: u8, number: u8, template: u16, surface: u8
         // Land surface: soil temperature and volumetric moisture, 0-10 cm layer.
         (2, 0, 2) if surface == 106 && at(0.0) => F::SoilT,
         (2, 0, 192) if surface == 106 && at(0.0) => F::SoilW,
+        _ => return None,
+    };
+    Some((kind, 1.0))
+}
+
+/// Hours from the run to the start of a record's time window (template 8), or its valid hour.
+fn record_hour(def: &grib::ProdDefinition) -> Option<i64> {
+    use grib::{codetables::grib2::Table4_4 as U, Code};
+    let t = def.forecast_time()?;
+    let v = i64::from(t.value);
+    Some(match t.unit {
+        Code::Name(U::Minute) => v / 60,
+        Code::Name(U::Hour) => v,
+        Code::Name(U::Day) => v * 24,
+        Code::Name(U::ThreeHours) => v * 3,
+        Code::Name(U::SixHours) => v * 6,
+        Code::Name(U::TwelveHours) => v * 12,
+        Code::Name(U::Second) => v / 3600,
         _ => return None,
     })
 }
@@ -155,12 +222,50 @@ struct Sampler {
 }
 
 impl Sampler {
+    #[cfg(test)]
     fn new(north: f64, west: f64, width: usize, height: usize, points: &[(f64, f64)]) -> Self {
+        Self::regular(north, west, RESOLUTION, width, height, points)
+    }
+
+    /// Nearest cell on any grid NOAA or ECMWF sends that isn't regular lat/lon or Lambert (RRFS's
+    /// rotated lat/lon): cells are bucketed by half degree and each node takes the closest one
+    /// within half a degree. `cells` are (lat, lon) by cell index.
+    fn nearest(cells: &[(f64, f64)], points: &[(f64, f64)]) -> Self {
+        let key = |lat: f64, lon: f64| ((lat * 2.0).floor() as i32, (lon * 2.0).floor() as i32);
+        let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (k, &(lat, lon)) in cells.iter().enumerate() {
+            buckets.entry(key(lat, lon)).or_default().push(k);
+        }
         let taps = points
             .iter()
             .map(|&(lat, lon)| {
-                let x = (lon - west) / RESOLUTION;
-                let y = (north - lat) / RESOLUTION;
+                let (by, bx) = key(lat, lon);
+                let scale = lat.to_radians().cos();
+                let mut best: Option<(usize, f64)> = None;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        for &k in buckets.get(&(by + dy, bx + dx)).into_iter().flatten() {
+                            let (clat, clon) = cells[k];
+                            let d = (clat - lat).powi(2) + ((clon - lon) * scale).powi(2);
+                            if best.is_none_or(|(_, b)| d < b) {
+                                best = Some((k, d));
+                            }
+                        }
+                    }
+                }
+                best.filter(|(_, d)| *d <= 0.25).map(|(k, _)| [(k, 1.0), (k, 0.0), (k, 0.0), (k, 0.0)])
+            })
+            .collect();
+        Self { taps }
+    }
+
+    /// Bilinear weights on a regular lat/lon grid of `res` degrees (GFS and ECMWF 0.25°, GEM 0.5°).
+    fn regular(north: f64, west: f64, res: f64, width: usize, height: usize, points: &[(f64, f64)]) -> Self {
+        let taps = points
+            .iter()
+            .map(|&(lat, lon)| {
+                let x = (lon - west) / res;
+                let y = (north - lat) / res;
                 if x < 0.0 || y < 0.0 || x > (width - 1) as f64 || y > (height - 1) as f64 {
                     return None;
                 }
@@ -224,7 +329,9 @@ impl Sampler {
     }
 }
 
-/// Decode one GFS file and sample every field the grid uses at the nodes.
+/// Decode one model file (one or more GRIB2 records for one hour) and sample every field the
+/// grid uses at the nodes. Regular lat/lon (GFS, GEM, ECMWF), Lambert (HRRR, NBM) and any other
+/// grid the GRIB reader can place (RRFS's rotated lat/lon) all work.
 fn decode(bytes: &[u8], points: &[(f64, f64)]) -> Result<HashMap<F, Vec<f32>>> {
     let message = grib::from_reader(std::io::Cursor::new(bytes))?;
     let mut out: HashMap<F, Vec<f32>> = HashMap::new();
@@ -232,13 +339,23 @@ fn decode(bytes: &[u8], points: &[(f64, f64)]) -> Result<HashMap<F, Vec<f32>>> {
     let mut layout: Option<(Vec<usize>, usize, Sampler)> = None;
     // (central meridian, cone constant) when the file is on a Lambert grid.
     let mut lambert: Option<(f64, f64)> = None;
+    // Per node, the angle of the grid's +i axis from east (radians) on a rotated grid whose
+    // winds are grid-relative.
+    let mut grid_turn: Option<Vec<f32>> = None;
     for (_, field) in message.iter() {
         let discipline = field.indicator().discipline;
+        let centre = field.identification().centre_id();
         let def = field.prod_def();
         let (Some(category), Some(number)) = (def.parameter_category(), def.parameter_number()) else { continue };
         let Some((level, _)) = def.fixed_surfaces() else { continue };
-        let Some(kind) = classify(discipline, category, number, def.prod_tmpl_num(), level.surface_type, level.value() as f64) else { continue };
-        // HRRR / RAP: a Lambert grid; values are laid out row by row from the (i, j) indices.
+        let template = def.prod_tmpl_num();
+        let Some((mut kind, scale)) = classify(centre, discipline, category, number, template, level.surface_type, level.value() as f64) else { continue };
+        // A precipitation window that doesn't start at the run is a bucket.
+        let window_start = if kind == F::Apcp { record_hour(def).unwrap_or(0) } else { 0 };
+        if kind == F::Apcp && window_start > 0 {
+            kind = F::ApcpBucket;
+        }
+        // HRRR / RAP / NBM: a Lambert grid; values are laid out row by row from the (i, j) indices.
         if layout.is_none() {
             if let Ok(grib::GridDefinitionTemplateValues::Template30(spec)) = grib::GridDefinitionTemplateValues::try_from(field.grid_def()) {
                 let spec = LambertSpec::new(&spec)?;
@@ -251,73 +368,460 @@ fn decode(bytes: &[u8], points: &[(f64, f64)]) -> Result<HashMap<F, Vec<f32>>> {
         }
         if layout.is_none() {
             let coordinates: Vec<(f64, f64)> = field.latlons()?.map(|(lat, lon)| (lat as f64, (lon as f64 + 180.0).rem_euclid(360.0) - 180.0)).collect();
-            ensure!(!coordinates.is_empty() && coordinates.len() <= 400_000, "NOAA GFS region is empty or too large");
+            ensure!(!coordinates.is_empty() && coordinates.len() <= 1_200_000, "model region is empty or too large");
             let north = coordinates.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
             let south = coordinates.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
             let east = coordinates.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
             let west = coordinates.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-            let width = ((east - west) / RESOLUTION).round() as usize + 1;
-            let height = ((north - south) / RESOLUTION).round() as usize + 1;
-            ensure!(width * height == coordinates.len(), "NOAA GFS region is not a rectangular 0.25° grid");
-            let index = coordinates
-                .iter()
-                .map(|(lat, lon)| ((north - lat) / RESOLUTION).round() as usize * width + ((lon - west) / RESOLUTION).round() as usize)
-                .collect();
-            layout = Some((index, width * height, Sampler::new(north, west, width, height, points)));
+            // The step between the first two points along a row (0.25° GFS / ECMWF, 0.5° GEM).
+            let res = coordinates.get(1).map(|b| ((b.1 - coordinates[0].1).abs() * 1000.0).round() / 1000.0).filter(|r| *r > 0.0 && *r <= 1.0).unwrap_or(RESOLUTION);
+            let width = ((east - west) / res).round() as usize + 1;
+            let height = ((north - south) / res).round() as usize + 1;
+            if width * height == coordinates.len() {
+                let index = coordinates
+                    .iter()
+                    .map(|(lat, lon)| ((north - lat) / res).round() as usize * width + ((lon - west) / res).round() as usize)
+                    .collect();
+                layout = Some((index, width * height, Sampler::regular(north, west, res, width, height, points)));
+            } else {
+                // Any other grid (RRFS's rotated lat/lon): nearest cell, and the local direction of
+                // the grid's rows for turning grid-relative winds.
+                let (ni, _) = field.grid_shape()?;
+                let sampler = Sampler::nearest(&coordinates, points);
+                let turn = sampler
+                    .taps
+                    .iter()
+                    .map(|taps| {
+                        let Some([(k, _), ..]) = taps else { return 0.0 };
+                        let (a, b) = if (k + 1) % ni != 0 && k + 1 < coordinates.len() { (*k, k + 1) } else { (k - 1, *k) };
+                        let (la, lo) = coordinates[a];
+                        let (lb, lob) = coordinates[b];
+                        let dx = ((lob - lo + 540.0).rem_euclid(360.0) - 180.0) * la.to_radians().cos();
+                        (lb - la).atan2(dx) as f32
+                    })
+                    .collect();
+                grid_turn = Some(turn);
+                layout = Some(((0..coordinates.len()).collect(), coordinates.len(), sampler));
+            }
         }
         let (index, cells_len, sampler) = layout.as_ref().context("no grid")?;
         let decoder = grib::Grib2SubmessageDecoder::from(field)?;
         let mut cells = vec![f32::NAN; *cells_len];
         let mut count = 0;
         for (k, value) in index.iter().zip(decoder.dispatch()?) {
-            cells[*k] = value;
+            cells[*k] = value * scale;
             count += 1;
         }
-        ensure!(count == *cells_len, "NOAA GFS records use different grids");
+        ensure!(count == *cells_len, "model records use different grids");
         let nodes = sampler.sample(&cells);
-        match out.get_mut(&kind) {
-            // APCP comes twice (the 6-hour bucket and the run total). The run total contains
-            // the bucket, so the larger value is the run total.
-            Some(previous) if kind == F::Apcp => {
-                for (p, v) in previous.iter_mut().zip(nodes) {
-                    if v.is_finite() && (!p.is_finite() || v > *p) {
-                        *p = v;
-                    }
+        if kind == F::Apcp && out.contains_key(&kind) {
+            // APCP run totals can come twice; the larger is the longer total.
+            let previous = out.get_mut(&kind).expect("present");
+            for (p, v) in previous.iter_mut().zip(nodes) {
+                if v.is_finite() && (!p.is_finite() || v > *p) {
+                    *p = v;
                 }
             }
-            _ => {
+        } else if kind == F::ApcpBucket {
+            // Of two buckets ending at this hour, the longer (earlier start) is kept.
+            let longer = out.get(&F::ApcpFrom).is_none_or(|f| (f[0] as i64) > window_start);
+            if longer {
+                out.insert(F::ApcpFrom, vec![window_start as f32]);
                 out.insert(kind, nodes);
             }
+        } else {
+            out.insert(kind, nodes);
         }
     }
-    ensure!(out.contains_key(&F::T2), "NOAA model file has no 2 m temperature");
-    // Lambert-grid winds point along the grid's axes: turn them to true north and east.
-    if let (Some((lov, cone)), Some(u), Some(v)) = (lambert, out.get(&F::U10).cloned(), out.get(&F::V10).cloned()) {
+    ensure!(out.contains_key(&F::T2), "model file has no 2 m temperature");
+    // Relative humidity from the dew point where only that came (ECMWF).
+    if !out.contains_key(&F::Rh2) {
+        if let Some(td) = out.get(&F::Td2) {
+            let rh = out[&F::T2].iter().zip(td).map(|(t, d)| relative_humidity(*t, *d)).collect();
+            out.insert(F::Rh2, rh);
+        }
+    }
+    // Wind from speed and direction (NBM; the direction is where it blows from, true north, so
+    // it is never turned below).
+    let earth_relative_surface_wind = !out.contains_key(&F::U10) && out.contains_key(&F::Wspd10);
+    if earth_relative_surface_wind {
+        if let (Some(s), Some(d)) = (out.get(&F::Wspd10), out.get(&F::Wdir10)) {
+            let (u, v): (Vec<f32>, Vec<f32>) = s.iter().zip(d).map(|(s, d)| { let r = d.to_radians(); (-s * r.sin(), -s * r.cos()) }).unzip();
+            out.insert(F::U10, u);
+            out.insert(F::V10, v);
+        }
+    }
+    // ECMWF's precipitation type to the four categorical flags.
+    if let Some(codes) = out.remove(&F::Ptype) {
+        let flag = |set: &[i32]| codes.iter().map(|c| if c.is_finite() && set.contains(&(c.round() as i32)) { 1.0 } else { 0.0 }).collect::<Vec<f32>>();
+        out.entry(F::Rain).or_insert_with(|| flag(&[1, 7, 11]));
+        out.entry(F::Freezing).or_insert_with(|| flag(&[3, 12]));
+        out.entry(F::Pellets).or_insert_with(|| flag(&[8]));
+        out.entry(F::Snow).or_insert_with(|| flag(&[5, 6, 7]));
+    }
+    // Grid-relative winds point along the grid's axes: turn them to true north and east.
+    let turn_winds = |out: &mut HashMap<F, Vec<f32>>, uf: F, vf: F| {
+        let (Some(u), Some(v)) = (out.get(&uf).cloned(), out.get(&vf).cloned()) else { return };
         let (mut east, mut north) = (Vec::with_capacity(u.len()), Vec::with_capacity(v.len()));
-        for ((uu, vv), (_, lon)) in u.iter().zip(&v).zip(points) {
-            let (e, n) = earth_wind(*uu, *vv, *lon, lov, cone);
+        for (p, ((uu, vv), (_, lon))) in u.iter().zip(&v).zip(points).enumerate() {
+            let (e, n) = if let Some((lov, cone)) = lambert {
+                earth_wind(*uu, *vv, *lon, lov, cone)
+            } else if let Some(turn) = &grid_turn {
+                let (s, c) = turn[p].sin_cos();
+                (c * uu - s * vv, s * uu + c * vv)
+            } else {
+                (*uu, *vv)
+            };
             east.push(e);
             north.push(n);
         }
-        out.insert(F::U10, east);
-        out.insert(F::V10, north);
+        out.insert(uf, east);
+        out.insert(vf, north);
+    };
+    if lambert.is_some() || grid_turn.is_some() {
+        for (u, v) in [(F::U10, F::V10), (F::U850, F::V850), (F::U500, F::V500)] {
+            if !(earth_relative_surface_wind && u == F::U10) {
+                turn_winds(&mut out, u, v);
+            }
+        }
     }
     Ok(out)
 }
 
-/// The last lead for `hours` from `first`: within the run, and on a published hour (past 120 h
-/// GFS files exist only every 3 h).
-fn last_lead(model: GridModel, first: i64, hours: u32) -> i64 {
-    let last = (first + i64::from(hours)).min(max_lead(model));
-    if last > 120 { last / 3 * 3 } else { last }
+/// Relative humidity (%) from temperature and dew point (K), Magnus formula.
+fn relative_humidity(t: f32, td: f32) -> f32 {
+    let e = |c: f32| (17.625 * c / (c + 243.04)).exp();
+    (100.0 * e(td - 273.15) / e(t - 273.15)).clamp(0.0, 100.0)
 }
 
-/// Models the grid reads from NOAA, and their relay source name.
-pub fn noaa_source(model: GridModel) -> Option<&'static str> {
+/// The last lead for `hours` from `first`: within the run, and on an hour the model publishes.
+fn last_lead(model: GridModel, first: i64, hours: u32) -> i64 {
+    let last = (first + i64::from(hours)).min(max_lead(model));
+    last / step_at(model, last) * step_at(model, last)
+}
+
+/// Where a model's files come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Feed {
+    /// The relay's NOMADS filter, cropped to the view (source name).
+    Relay(&'static str),
+    /// NOAA's copy of Environment Canada's GEM control run, through NOMADS' own filter (cropped).
+    Gem,
+    /// NOAA RRFS 13 km North America files on NOMADS: only the map's fields, by byte range.
+    Rrfs,
+    /// ECMWF open data (its Amazon mirror): only the map's fields, by byte range.
+    Ecmwf,
+}
+
+fn feed(model: GridModel) -> Option<Feed> {
+    Some(match model {
+        GridModel::Gfs => Feed::Relay("gfs"),
+        GridModel::Hrrr => Feed::Relay("hrrr"),
+        GridModel::Nbm => Feed::Relay("nbm"),
+        // DWD ICON: the relay crops DWD's global files (they're too big to read in the app).
+        GridModel::Icon => Feed::Relay("icon"),
+        GridModel::Nam => Feed::Rrfs,
+        GridModel::Gem => Feed::Gem,
+        GridModel::Ecmwf => Feed::Ecmwf,
+        GridModel::Blend => return None,
+    })
+}
+
+/// Whether the model's files carry the upper-air fields (850 / 700 / 500 mb, freezing level) the
+/// winter and severe layers need. The others show NOAA GFS for those layers.
+pub fn has_upper_air(model: GridModel) -> bool {
+    matches!(model, GridModel::Gfs | GridModel::Gem)
+}
+
+/// Hours between published files at `lead`.
+fn step_at(model: GridModel, lead: i64) -> i64 {
     match model {
-        GridModel::Gfs => Some("gfs"),
-        GridModel::Hrrr => Some("hrrr"),
-        _ => None,
+        GridModel::Gfs => if lead <= 120 { 1 } else { 3 },
+        GridModel::Hrrr | GridModel::Nam => 1,
+        GridModel::Nbm => if lead <= 48 { 1 } else if lead <= 192 { 3 } else { 6 },
+        GridModel::Gem => if lead <= 192 { 3 } else { 6 },
+        GridModel::Ecmwf => if lead <= 144 { 3 } else { 6 },
+        GridModel::Icon => if lead <= 78 { 1 } else { 3 },
+        GridModel::Blend => 1,
+    }
+}
+
+/// Hours read file by file from the start before the schedule thins out. Models read whole
+/// North America files (RRFS) keep it short.
+fn hourly_window(model: GridModel) -> i64 {
+    match model {
+        GridModel::Nam => 6,
+        GridModel::Icon => 12,
+        _ => HOURLY_LEADS,
+    }
+}
+
+/// Hours between runs the grid uses (models that only reach 7 days at 00 and 12 UTC use those).
+fn cycle_hours(model: GridModel) -> i64 {
+    match model {
+        GridModel::Gem | GridModel::Ecmwf | GridModel::Icon => 12,
+        _ => 6,
+    }
+}
+
+/// Hours after a run's start before its files are usually all out.
+fn publish_delay(model: GridModel) -> i64 {
+    match model {
+        GridModel::Nam => 2,
+        GridModel::Gem => 6,
+        GridModel::Ecmwf => 8,
+        _ => 4,
+    }
+}
+
+/// The newest run whose last needed file is out, for models not read through the relay.
+async fn latest_run(model: GridModel, feed: Feed, hours: u32, timeout: std::time::Duration) -> Result<i64> {
+    let cycle = cycle_hours(model) * 3600;
+    let now = chrono::Utc::now().timestamp();
+    let mut run = (now - publish_delay(model) * 3600).div_euclid(cycle) * cycle;
+    let mut last_error = None;
+    for _ in 0..4 {
+        let first = ((now - run).div_euclid(3600) - 1).max(1);
+        let last = last_lead(model, first, hours);
+        match crate::net::http().get(index_url(feed, run, last)).timeout(timeout).send().await {
+            Ok(r) if r.status().is_success() => return Ok(run),
+            Ok(r) => last_error = Some(anyhow!("{} for the {} run", r.status(), run_label(run))),
+            Err(e) => last_error = Some(e.into()),
+        }
+        run -= cycle;
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("no run")).context(format!("No recent {} run is out yet", model.credit())))
+}
+
+fn run_label(run: i64) -> String {
+    chrono::DateTime::from_timestamp(run, 0).map(|t| t.format("%Y-%m-%d %HZ").to_string()).unwrap_or_default()
+}
+
+/// (YYYYMMDD, HH) of a run.
+fn run_parts(run: i64) -> (String, String) {
+    let t = chrono::DateTime::from_timestamp(run, 0).unwrap_or_default();
+    (t.format("%Y%m%d").to_string(), t.format("%H").to_string())
+}
+
+/// The file's inventory (RRFS .idx, ECMWF .index, GEM .idx).
+fn index_url(feed: Feed, run: i64, lead: i64) -> String {
+    let (date, hh) = run_parts(run);
+    match feed {
+        Feed::Rrfs => format!("{}.idx", rrfs_url(&date, &hh, lead)),
+        Feed::Ecmwf => format!("{}.index", ecmwf_base(ECMWF_MIRRORS[0].0, &date, &hh, lead)),
+        Feed::Gem => format!("https://nomads.ncep.noaa.gov/pub/data/nccf/com/naefs/prod/cmce.{date}/{hh}/pgrb2ap5/cmc_gec00.t{hh}z.pgrb2a.0p50.f{lead:03}.idx"),
+        Feed::Relay(_) => String::new(),
+    }
+}
+
+fn rrfs_url(date: &str, hh: &str, lead: i64) -> String {
+    format!("https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/prod/rrfs.{date}/{hh}/rrfs.t{hh}z.2dfld.13km.f{lead:03}.na.grib2")
+}
+
+/// ECMWF's open-data copies, tried in order: (root, serves several ranges in one request).
+/// ECMWF's own server answers a multi-range request with one multipart file; the cloud mirrors
+/// take one range per request, and Amazon's bucket answers "SlowDown" (503) on busy mornings.
+const ECMWF_MIRRORS: &[(&str, bool)] = &[
+    ("https://data.ecmwf.int/forecasts", true),
+    ("https://storage.googleapis.com/ecmwf-open-data", false),
+    ("https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com", false),
+];
+
+fn ecmwf_base(root: &str, date: &str, hh: &str, lead: i64) -> String {
+    format!("{root}/{date}/{hh}z/ifs/0p25/oper/{date}{hh}0000-{lead}h-oper-fc")
+}
+
+/// Byte ranges of the map's surface fields in an ECMWF `.index` (one JSON object per line).
+fn ecmwf_ranges(index: &str) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = index
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|j| j["levtype"] == "sfc" && ECMWF_FIELDS.contains(&j["param"].as_str().unwrap_or_default()))
+        .filter_map(|j| Some((j["_offset"].as_u64()?, j["_length"].as_u64()?)))
+        .filter(|(_, l)| *l > 0)
+        .map(|(o, l)| (o, o + l - 1))
+        .collect();
+    ranges.sort_unstable();
+    ranges
+}
+
+/// Join ranges closer than `gap` bytes, so a one-range-per-request mirror gets a few requests per
+/// file instead of one per field. Returns the spans to download.
+fn coalesce(ranges: &[(u64, u64)], gap: u64) -> Vec<(u64, u64)> {
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for &(a, b) in ranges {
+        match merged.last_mut() {
+            Some(last) if a <= last.1.saturating_add(1 + gap) => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    merged
+}
+
+/// Cut the wanted records out of downloaded spans (each span starts at its own offset).
+fn cut_records(spans: &[((u64, u64), bytes::Bytes)], wanted: &[(u64, u64)]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for &(a, b) in wanted {
+        let ((s, _), data) = spans.iter().find(|((s, e), _)| *s <= a && b <= *e).context("ECMWF record outside the downloaded spans")?;
+        let (from, to) = ((a - s) as usize, (b - s) as usize + 1);
+        ensure!(to <= data.len(), "ECMWF mirror sent a short range ({} of {} bytes)", data.len(), to);
+        out.extend_from_slice(&data[from..to]);
+    }
+    Ok(out)
+}
+
+/// One ECMWF file's map fields from one mirror.
+async fn ecmwf_from(root: &str, multi_range: bool, date: &str, hh: &str, lead: i64, timeout: std::time::Duration) -> Result<Vec<u8>> {
+    let base = ecmwf_base(root, date, hh, lead);
+    let index = crate::net::check(crate::net::http().get(format!("{base}.index")).timeout(timeout).send().await?).await?.text().await?;
+    let ranges = ecmwf_ranges(&index);
+    ensure!(!ranges.is_empty(), "ECMWF inventory has none of the map's fields");
+    let file = format!("{base}.grib2");
+    if multi_range {
+        let spec = coalesce(&ranges, 0).iter().map(|(a, b)| format!("{a}-{b}")).collect::<Vec<_>>().join(",");
+        let response = crate::net::check(crate::net::http().get(&file).header("Range", format!("bytes={spec}")).timeout(timeout * 2).send().await?).await?;
+        let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let body = response.bytes().await?;
+        return if content_type.starts_with("multipart/byteranges") {
+            multipart_body(&content_type, &body).context("ECMWF answered an unreadable multi-part file")
+        } else {
+            // One joined span comes back as a plain 206.
+            Ok(body.to_vec())
+        };
+    }
+    // About 1 MB of unwanted bytes saves a request or two per file.
+    let spans = coalesce(&ranges, 1 << 20);
+    let parts: Vec<Result<((u64, u64), bytes::Bytes)>> = stream::iter(spans)
+        .map(|(a, b)| {
+            let file = file.clone();
+            async move {
+                let response = crate::net::http().get(&file).header("Range", format!("bytes={a}-{b}")).timeout(timeout).send().await?;
+                Ok(((a, b), crate::net::check(response).await?.bytes().await?))
+            }
+        })
+        .buffered(2)
+        .collect()
+        .await;
+    let spans = parts.into_iter().collect::<Result<Vec<_>>>()?;
+    cut_records(&spans, &ranges)
+}
+
+/// RRFS inventory lines the grid uses ("VAR:level:"), instantaneous unless noted.
+const RRFS_FIELDS: &[&str] = &[
+    ":TMP:2 m above ground:", ":RH:2 m above ground:", ":UGRD:10 m above ground:", ":VGRD:10 m above ground:",
+    ":GUST:surface:", ":MSLET:mean sea level:", ":TCDC:entire atmosphere (considered as a single layer):",
+    ":APCP:surface:0-", ":CRAIN:surface:", ":CSNOW:surface:", ":CICEP:surface:", ":CFRZR:surface:", ":CAPE:surface:",
+    ":HGT:0C isotherm:", ":TSOIL:0-0 m below ground:", ":SOILW:0-0 m below ground:",
+];
+
+/// ECMWF open-data surface parameters the grid uses.
+const ECMWF_FIELDS: &[&str] = &["2t", "2d", "10u", "10v", "10fg", "msl", "tcc", "tp", "ptype", "mucape"];
+
+/// One hour's file for a model: the map's fields over the view (cropped where the source can).
+async fn fetch_file(feed: Feed, run: i64, lead: i64, (north, south, west, east): (f64, f64, f64, f64), timeout: std::time::Duration) -> Result<bytes::Bytes> {
+    let (date, hh) = run_parts(run);
+    match feed {
+        Feed::Relay(source) => {
+            // The relay snaps the region outward to whole 5° and asks NOMADS for just these fields.
+            let region = format!("south={}&west={}&north={}&east={}", south.floor(), west.floor(), north.ceil(), east.ceil());
+            let path = format!("model-frame?source={source}&fields=grid&run={run}&lead={lead}&{region}");
+            Ok(crate::net::broadcaster_route(&path, timeout).await?.bytes().await?)
+        }
+        Feed::Gem => {
+            // GEM at 0.5° cropped by NOMADS is small: every field on every level, cut to the view.
+            let url = format!(
+                "https://nomads.ncep.noaa.gov/cgi-bin/filter_cmcens.pl?dir=%2Fcmce.{date}%2F{hh}%2Fpgrb2ap5&file=cmc_gec00.t{hh}z.pgrb2a.0p50.f{lead:03}&all_var=on&all_lev=on&subregion=&leftlon={}&rightlon={}&toplat={}&bottomlat={}",
+                west.floor(), east.ceil(), north.ceil(), south.floor()
+            );
+            let response = crate::net::http().get(&url).timeout(timeout).send().await?;
+            Ok(crate::net::check(response).await?.bytes().await?)
+        }
+        Feed::Rrfs => {
+            let file = rrfs_url(&date, &hh, lead);
+            let index = crate::net::check(crate::net::http().get(format!("{file}.idx")).timeout(timeout).send().await?).await?.text().await?;
+            let lines: Vec<(u64, &str)> = index.lines().filter_map(|l| Some((l.split(':').nth(1)?.parse().ok()?, l))).collect();
+            let mut ranges = Vec::new();
+            for (k, (start, line)) in lines.iter().enumerate() {
+                let wanted = RRFS_FIELDS.iter().any(|f| line.contains(f));
+                // Instantaneous records only, except the run-total precipitation.
+                let instant = line.contains(":APCP:") || line.trim_end_matches(':').ends_with("hour fcst") || line.trim_end_matches(':').ends_with("anl");
+                if wanted && instant {
+                    let end = lines.get(k + 1).map(|(s, _)| s - 1);
+                    ranges.push((*start, end));
+                }
+            }
+            ensure!(!ranges.is_empty(), "RRFS inventory has none of the map's fields");
+            let spec = ranges.iter().map(|(a, b)| b.map_or(format!("{a}-"), |b| format!("{a}-{b}"))).collect::<Vec<_>>().join(",");
+            let response = crate::net::check(crate::net::http().get(&file).header("Range", format!("bytes={spec}")).timeout(timeout * 2).send().await?).await?;
+            let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+            let body = response.bytes().await?;
+            if content_type.starts_with("multipart/byteranges") {
+                Ok(multipart_body(&content_type, &body).context("RRFS answered an unreadable multi-part file")?.into())
+            } else {
+                Ok(body)
+            }
+        }
+        Feed::Ecmwf => {
+            // A busy or refusing mirror hands the file to the next one.
+            let mut last_error = None;
+            for (root, multi_range) in ECMWF_MIRRORS {
+                match ecmwf_from(root, *multi_range, &date, &hh, lead, timeout).await {
+                    Ok(bytes) => return Ok(bytes.into()),
+                    Err(e) => {
+                        log::debug!("ECMWF +{lead} h from {root}: {e:#}");
+                        last_error = Some(e);
+                    }
+                }
+            }
+            Err(last_error.unwrap_or_else(|| anyhow!("no ECMWF mirror")))
+        }
+    }
+}
+
+/// The data parts of a multipart/byteranges answer, joined (each part is whole GRIB records).
+fn multipart_body(content_type: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+    let boundary = content_type.split("boundary=").nth(1)?.trim().trim_matches('"');
+    let marker = format!("--{boundary}");
+    let marker = marker.as_bytes();
+    let mut out = Vec::new();
+    let mut rest = &body[find(body, marker)? + marker.len()..];
+    while !rest.starts_with(b"--") {
+        let start = find(rest, b"\r\n\r\n")? + 4;
+        let len = find(&rest[start..], marker)?;
+        let mut data = &rest[start..start + len];
+        if data.ends_with(b"\r\n") {
+            data = &data[..data.len() - 2];
+        }
+        out.extend_from_slice(data);
+        rest = &rest[start + len + marker.len()..];
+    }
+    Some(out)
+}
+
+/// Turn precipitation buckets (windows that don't start at the run) into run totals, so every
+/// model's frames look like GFS's. A bucket whose start hour wasn't downloaded is spread over the
+/// gap since the last total.
+fn accumulate(frames: &mut [(i64, HashMap<F, Vec<f32>>)]) {
+    let mut totals: Vec<(i64, Vec<f32>)> = Vec::new();
+    for (lead, frame) in frames.iter_mut() {
+        let from = frame.remove(&F::ApcpFrom).and_then(|v| v.first().copied()).unwrap_or(0.0) as i64;
+        let bucket = frame.remove(&F::ApcpBucket);
+        if let Some(total) = frame.get(&F::Apcp) {
+            totals.push((*lead, total.clone()));
+            continue;
+        }
+        let Some(bucket) = bucket else { continue };
+        let total: Vec<f32> = match totals.iter().rev().find(|(l, _)| *l <= from) {
+            Some((l, base)) if *l == from => base.iter().zip(&bucket).map(|(a, b)| a + b.max(0.0)).collect(),
+            Some((l, base)) => {
+                let share = (*lead - l) as f32 / (*lead - from).max(1) as f32;
+                base.iter().zip(&bucket).map(|(a, b)| a + b.max(0.0) * share).collect()
+            }
+            None => bucket.iter().map(|b| b.max(0.0)).collect(),
+        };
+        frame.insert(F::Apcp, total.clone());
+        totals.push((*lead, total));
     }
 }
 
@@ -342,43 +846,111 @@ pub fn hrrr_available() -> bool {
 
 /// Whether a grid of this model over these bounds really comes from NOAA (for credits).
 pub fn from_noaa(model: GridModel, bounds: (f64, f64, f64, f64)) -> bool {
-    // Every map grid is NOAA now (HRRR, or GFS when HRRR can't cover the view).
-    let _ = (model, bounds);
-    true
+    let _ = bounds;
+    model.is_noaa()
 }
 
 fn max_lead(model: GridModel) -> i64 {
-    if model == GridModel::Hrrr { 48 } else { MAX_LEAD }
-}
-
-/// Whether a region can be read from NOAA for this model: GFS anywhere; HRRR inside the
-/// continental U.S. and within the relay's 20° x 30° cap (after it snaps out to whole 5°).
-pub fn fits(model: GridModel, (north, south, west, east): (f64, f64, f64, f64)) -> bool {
     match model {
-        GridModel::Gfs => true,
-        GridModel::Hrrr => {
-            let (s, w) = ((south / 5.0).floor() * 5.0, (west / 5.0).floor() * 5.0);
-            let (n, e) = ((north / 5.0).ceil() * 5.0, (east / 5.0).ceil() * 5.0);
-            s >= 15.0 && n <= 60.0 && w >= -135.0 && e <= -55.0 && n - s <= 20.0 && e - w <= 30.0
-        }
-        _ => false,
+        GridModel::Hrrr => 48,
+        GridModel::Nam => 84,
+        GridModel::Nbm => 264,
+        GridModel::Ecmwf | GridModel::Gem => 240,
+        GridModel::Icon => 180,
+        _ => MAX_LEAD,
     }
 }
 
-/// Lead hours to download for the hours `first..=last` (absolute hours from the run start).
-fn leads(first: i64, last: i64) -> Vec<i64> {
-    let mut leads: Vec<i64> = ((first - 1).max(1)..=(first + HOURLY_LEADS).min(last)).collect();
-    let mut lead = first + HOURLY_LEADS;
-    while lead < last {
-        lead += if lead < 120 { 3 } else { 6 };
-        // Past 120 h GFS files exist only every 3 h.
-        let snapped = if lead > 120 { lead / 3 * 3 } else { lead };
-        leads.push(snapped.min(last));
+/// Whether a model covers a region: the global ones anywhere; HRRR and NBM inside the
+/// continental U.S. within the relay's caps (20° x 30° and 15° x 20°, after it snaps out to
+/// whole 5°); RRFS over North America.
+pub fn fits(model: GridModel, (north, south, west, east): (f64, f64, f64, f64)) -> bool {
+    let (s, w) = ((south / 5.0).floor() * 5.0, (west / 5.0).floor() * 5.0);
+    let (n, e) = ((north / 5.0).ceil() * 5.0, (east / 5.0).ceil() * 5.0);
+    let conus = s >= 15.0 && n <= 60.0 && w >= -135.0 && e <= -55.0;
+    match model {
+        GridModel::Gfs | GridModel::Gem | GridModel::Ecmwf | GridModel::Icon | GridModel::Blend => true,
+        GridModel::Hrrr => conus && n - s <= 20.0 && e - w <= 30.0,
+        GridModel::Nbm => conus && n - s <= 15.0 && e - w <= 20.0,
+        GridModel::Nam => south >= 10.0 && north <= 75.0 && west >= -170.0 && east <= -50.0,
     }
-    leads.push(last);
-    leads.sort_unstable();
-    leads.dedup();
-    leads
+}
+
+/// Lead hours to download for the hours `first..=last` (absolute hours from the run start):
+/// every published hour for the first stretch, then every 3 h, then every 6 h past 120 h, each
+/// moved onto an hour the model publishes.
+fn leads(model: GridModel, first: i64, last: i64) -> Vec<i64> {
+    let on_step = |l: i64| {
+        let s = step_at(model, l).max(1);
+        (l + s - 1) / s * s
+    };
+    let hourly_end = first + hourly_window(model);
+    let mut out = Vec::new();
+    let start = (first - 1).max(if step_at(model, 1) > 1 { 0 } else { 1 });
+    let mut lead = start / step_at(model, start) * step_at(model, start);
+    while lead < last {
+        out.push(lead);
+        let gap = if lead < hourly_end { 1 } else if lead < 120 { 3 } else { 6 };
+        lead = on_step(lead + gap.max(step_at(model, lead)));
+    }
+    out.push(last);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether a failed file was refused outright (a 400 or "unsupported" from the relay), which a
+/// retry won't change.
+fn e_is_refusal<T>(result: &Result<T>) -> bool {
+    matches!(result, Err(e) if { let s = format!("{e:#}"); s.contains("400") || s.contains("Unsupported") })
+}
+
+/// "Best blend": the average of NOAA GFS, Environment Canada's GEM (NOAA's copy) and NOAA's NBM
+/// where it covers the view. Each hour averages the models that have it; the weather code (used
+/// for precipitation type) stays GFS's.
+fn blend(bounds: (f64, f64, f64, f64), nx: usize, ny: usize, hours: u32) -> futures_util::future::BoxFuture<'static, Result<WxGrid>> {
+    use futures_util::FutureExt;
+    async move {
+        let mut members = vec![GridModel::Gfs, GridModel::Gem];
+        if fits(GridModel::Nbm, bounds) {
+            members.push(GridModel::Nbm);
+        }
+        let mut grids = Vec::new();
+        for member in &members {
+            match fetch_box(bounds, nx, ny, *member, hours).await {
+                Ok(grid) => grids.push(grid),
+                Err(e) => log::warn!("Blend: {} didn't load: {e:#}", member.credit()),
+            }
+        }
+        ensure!(!grids.is_empty(), "None of the blend's models loaded");
+        let mut base = grids.remove(0);
+        let nodes = base.nx * base.ny;
+        let times = base.times.clone();
+        for (v, layer) in base.data.iter_mut().enumerate() {
+            if v == Var::Code as usize {
+                continue;
+            }
+            for (t, time) in times.iter().enumerate() {
+                let others: Vec<(&WxGrid, usize)> = grids.iter().filter_map(|g| g.times.iter().position(|x| x == time).map(|k| (g, k))).collect();
+                for k in 0..nodes {
+                    let i = t * nodes + k;
+                    let (mut sum, mut n) = if layer[i].is_finite() { (layer[i], 1.0) } else { (0.0, 0.0) };
+                    for (g, tt) in &others {
+                        if let Some(x) = g.data.get(v).and_then(|d| d.get(tt * nodes + k)).filter(|x| x.is_finite()) {
+                            sum += x;
+                            n += 1.0;
+                        }
+                    }
+                    if n > 0.0 {
+                        layer[i] = sum / n;
+                    }
+                }
+            }
+        }
+        base.model = GridModel::Blend;
+        Ok(base)
+    }
+    .boxed()
 }
 
 /// The WMO weather code the categorical type, rate (in/h) and cloud (%) describe, so the
@@ -421,31 +993,48 @@ pub fn progress() -> Option<(usize, usize)> {
 }
 
 /// The map grid for a view (`fetch` in the parent module).
-pub(super) async fn fetch(bounds: (f64, f64, f64, f64), model: GridModel, zoom: f64) -> Result<WxGrid> {
-    let mut grid = fetch_box(bounds, NOAA_NX, NOAA_NY, model, HOURS).await?;
+pub(super) async fn fetch(bounds: (f64, f64, f64, f64), model: GridModel, zoom: f64, hours: u32) -> Result<WxGrid> {
+    let mut grid = fetch_box(bounds, NOAA_NX, NOAA_NY, model, hours).await?;
     grid.zoom = zoom;
     Ok(grid)
 }
 
 /// A grid of `nx` × `ny` nodes over (north, south, west, east) for the next `hours` hours,
-/// read from NOAA. Used by the map grid and the Winter Studio.
+/// read from the model's maker (never Open-Meteo). Used by the map grid and the Winter Studio.
 pub async fn fetch_box((north, south, west, east): (f64, f64, f64, f64), nx: usize, ny: usize, model: GridModel, hours: u32) -> Result<WxGrid> {
-    let source = noaa_source(model).with_context(|| format!("{} is not read from NOAA yet", model.label()))?;
-    ensure!(fits(model, (north, south, west, east)), "Zoom in: NOAA {} covers the continental U.S. in views up to about 20° by 30°", model.label());
+    let bounds = (north, south, west, east);
+    let Some(feed) = feed(model) else {
+        return blend(bounds, nx, ny, hours).await;
+    };
+    ensure!(
+        fits(model, bounds),
+        "Zoom in: {} covers {}",
+        model.credit(),
+        match model {
+            GridModel::Nbm => "the continental U.S. in views up to about 15° by 20°",
+            GridModel::Nam => "North America",
+            _ => "the continental U.S. in views up to about 20° by 30°",
+        }
+    );
     ensure!(nx >= 2 && ny >= 2, "grid needs at least 2 × 2 nodes");
-    let points = node_points((north, south, west, east), nx, ny);
+    let points = node_points(bounds, nx, ny);
     let timeout = std::time::Duration::from_secs(60);
-    let run = crate::net::broadcaster_route("model-run", timeout).await?.json::<serde_json::Value>().await?["run"]
-        .as_i64()
-        .context("The relay sent no NOAA model run")?;
     let now = chrono::Utc::now().timestamp();
-    ensure!((0..=24 * 3600).contains(&(now - run)), "The latest NOAA run on the relay is out of date");
+    let run = match feed {
+        Feed::Relay(_) => {
+            let run = crate::net::broadcaster_route("model-run", timeout).await?.json::<serde_json::Value>().await?["run"]
+                .as_i64()
+                .context("The relay sent no NOAA model run")?;
+            ensure!((0..=24 * 3600).contains(&(now - run)), "The latest NOAA run on the relay is out of date");
+            // ICON reaches 7 days only from its 00 and 12 UTC runs.
+            if model == GridModel::Icon { run - run.rem_euclid(12 * 3600) } else { run }
+        }
+        _ => latest_run(model, feed, hours, timeout).await?,
+    };
     // Start one hour back, like the point forecasts, so "now" is inside the grid.
     let first = ((now - run).div_euclid(3600) - 1).max(1);
     let last = last_lead(model, first, hours);
-    let leads = leads(first, last);
-    // The relay snaps the region outward to whole 5° and asks NOMADS for just these fields.
-    let region = format!("south={}&west={}&north={}&east={}", south.floor(), west.floor(), north.ceil(), east.ceil());
+    let leads = leads(model, first, last);
     {
         use std::sync::atomic::Ordering;
         PROGRESS.0.store(0, Ordering::Relaxed);
@@ -453,26 +1042,28 @@ pub async fn fetch_box((north, south, west, east): (f64, f64, f64, f64), nx: usi
     }
     let outcomes: Vec<(i64, Result<HashMap<F, Vec<f32>>>)> = stream::iter(leads.clone())
         .map(|lead| {
-            let path = format!("model-frame?source={source}&fields=grid&run={run}&lead={lead}&{region}");
             let points = points.clone();
             async move {
-                // A busy relay (503) or a NOMADS throttle fails one file now and then: try it again
-                // after a short wait before giving up on it. A decode error is not retried.
+                // A busy server (503) or a NOMADS throttle fails one file now and then: try it
+                // again after a short wait before giving up on it. A decode error is not retried.
                 let mut result = Err(anyhow!("not fetched"));
                 for (attempt, wait) in [0u64, 3, 8, 15].into_iter().enumerate() {
                     if wait > 0 {
                         tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
                     }
-                    let fetched = async { anyhow::Ok(crate::net::broadcaster_route(&path, timeout).await?.bytes().await?) }.await;
-                    match fetched {
+                    match fetch_file(feed, run, lead, bounds, timeout).await {
                         Ok(bytes) => {
                             let points = points.clone();
                             result = tokio::task::spawn_blocking(move || decode(&bytes, &points)).await.map_err(anyhow::Error::from).and_then(|r| r);
                             break;
                         }
                         Err(e) => {
-                            log::warn!("NOAA {source} file +{lead} h, try {}: {e:#}", attempt + 1);
+                            log::warn!("{} file +{lead} h, try {}: {e:#}", model.credit(), attempt + 1);
                             result = Err(e);
+                            // A source that refuses the request outright won't change its mind.
+                            if e_is_refusal(&result) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -495,6 +1086,7 @@ pub async fn fetch_box((north, south, west, east): (f64, f64, f64, f64), nx: usi
         }
     }
     frames.sort_by_key(|(lead, _)| *lead);
+    accumulate(&mut frames);
     // An older relay ignores fields=grid and sends only the precipitation fields.
     if frames.len() != leads.len() && first_error.as_ref().is_some_and(|e| e.to_string().contains("no 2 m temperature")) {
         return Err(anyhow!("The relay is older than this app: update OpenWX Relay so NOAA map grids get every field"));
@@ -542,6 +1134,7 @@ fn build(model: GridModel, run: i64, first: i64, last: i64, frames: &[(i64, Hash
     let mph = 2.236_94f32;
     let speed_dir = |u: f32, v: f32| ((u.hypot(v) * mph), (f32::atan2(-u, -v).to_degrees() + 360.0) % 360.0);
     let mut data = vec![vec![0f32; nt * nodes]; VARS];
+    let typed = frames.iter().any(|(_, f)| f.contains_key(&F::Rain) || f.contains_key(&F::Snow));
     for p in 0..nodes {
         let mut s = NodeSeries::default();
         let mut ext: Vec<(Var, Vec<f32>)> = [Var::Cape, Var::T850, Var::Td850, Var::T700, Var::T500, Var::Omega700, Var::Z850, Var::Z500, Var::FreezingLevel, Var::SoilTemp, Var::SoilMoist]
@@ -556,7 +1149,12 @@ fn build(model: GridModel, run: i64, first: i64, last: i64, frames: &[(i64, Hash
             let rate = ((value(F::Apcp, h, p, false) - value(F::Apcp, h - 1, p, false)) / 25.4).max(0.0);
             let rate = if rate.is_finite() { rate } else { 0.0 };
             let flag = |f: F| value(f, h, p, true) > 0.5;
-            let (rain, freezing, pellets, snow) = (flag(F::Rain), flag(F::Freezing), flag(F::Pellets), flag(F::Snow));
+            let (rain, freezing, pellets, snow) = if typed {
+                (flag(F::Rain), flag(F::Freezing), flag(F::Pellets), flag(F::Snow))
+            } else {
+                // No precipitation type in this model's files (NBM, ICON): snow at or below 33 °F.
+                (temp > 33.0, false, false, temp <= 33.0)
+            };
             let snow_share = match (snow, rain || freezing || pellets) {
                 (true, false) => 1.0,
                 (true, true) => 0.5,
@@ -615,7 +1213,7 @@ fn build(model: GridModel, run: i64, first: i64, last: i64, frames: &[(i64, Hash
         times: hours.iter().map(|h| run + h * 3600).collect(),
         data,
         fetched_at: chrono::Utc::now().timestamp(),
-        extended: model == GridModel::Gfs,
+        extended: has_upper_air(model),
         air: false,
         zoom: 0.0,
         model,
@@ -624,8 +1222,8 @@ fn build(model: GridModel, run: i64, first: i64, last: i64, frames: &[(i64, Hash
     })
 }
 
-/// Fill the air-quality layers from Open-Meteo's air-quality API (no NOAA source covers US AQI
-/// and PM2.5 together yet). Fetched on the coarse 10 × 6 grid to keep the request small, then
+/// Fill the air-quality layers from NOAA's air quality forecast guidance (`grid::air_quality`).
+/// Fetched on the coarse 10 × 6 grid to keep the requests small, then
 /// interpolated to the nodes.
 pub(super) async fn add_air_quality(grid: &mut WxGrid) {
     let coarse = node_points((grid.north, grid.south, grid.west, grid.east), NX, NY);
@@ -656,7 +1254,7 @@ mod tests {
 
     #[test]
     fn lead_schedule_is_valid_for_gfs() {
-        let l = leads(8, last_lead(GridModel::Gfs, 8, 170));
+        let l = leads(GridModel::Gfs, 8, last_lead(GridModel::Gfs, 8, 170));
         assert_eq!(l.first(), Some(&7));
         assert_eq!(l.last(), Some(&177));
         assert!(l.windows(2).all(|w| w[0] < w[1]));
@@ -766,7 +1364,85 @@ mod tests {
         assert!(e > 0.0 && ((e * e + nn * nn).sqrt() - 10.0).abs() < 1e-4, "{e} {nn}");
         assert!(fits(GridModel::Hrrr, (41.0, 37.0, -90.0, -84.0)));
         assert!(!fits(GridModel::Hrrr, (50.0, 25.0, -125.0, -67.0)));
-        assert!(!fits(GridModel::Ecmwf, (41.0, 37.0, -90.0, -84.0)));
+        assert!(fits(GridModel::Ecmwf, (41.0, 37.0, -90.0, -84.0)));
+        assert!(fits(GridModel::Nam, (41.0, 37.0, -90.0, -84.0)));
+        assert!(!fits(GridModel::Nbm, (50.0, 25.0, -125.0, -67.0)));
+    }
+
+    /// A short live grid for one model, with sane surface values.
+    fn live_check(model: GridModel) {
+        let grid = crate::net::runtime().block_on(fetch_box((40.0, 37.0, -88.0, -85.0), 6, 4, model, 12)).unwrap_or_else(|e| panic!("{model:?}: {e:#}"));
+        assert_eq!(grid.model, model);
+        let t = grid.time_index(0.0);
+        let temp = grid.sample(Var::Temp, t, 38.5, -86.5).unwrap();
+        assert!((-40.0..120.0).contains(&temp), "{model:?} temp {temp}");
+        let wind = grid.sample(Var::Wind, t, 38.5, -86.5).unwrap();
+        assert!((0.0..120.0).contains(&wind), "{model:?} wind {wind}");
+        let rh = grid.sample(Var::Rh, t, 38.5, -86.5).unwrap();
+        assert!((0.0..=100.5).contains(&rh), "{model:?} rh {rh}");
+        eprintln!("{model:?}: {} hours, temp {temp:.1}F wind {wind:.1} mph rh {rh:.0}%", grid.hours());
+    }
+
+    #[test]
+    #[ignore = "downloads live RRFS files from NOAA"]
+    fn live_rrfs_grid() {
+        live_check(GridModel::Nam);
+    }
+
+    #[test]
+    #[ignore = "downloads live GEM files from NOAA"]
+    fn live_gem_grid() {
+        live_check(GridModel::Gem);
+    }
+
+    #[test]
+    #[ignore = "downloads live ECMWF open data"]
+    fn live_ecmwf_grid() {
+        live_check(GridModel::Ecmwf);
+    }
+
+    #[test]
+    #[ignore = "downloads live NBM files from NOAA through the relay"]
+    fn live_nbm_grid() {
+        live_check(GridModel::Nbm);
+    }
+
+    #[test]
+    fn leads_land_on_published_hours() {
+        for model in [GridModel::Gem, GridModel::Ecmwf, GridModel::Nam, GridModel::Nbm] {
+            let first = 5;
+            let l = leads(model, first, last_lead(model, first, 170));
+            assert!(l.windows(2).all(|w| w[0] < w[1]), "{model:?} {l:?}");
+            assert!(l.iter().all(|&h| h % step_at(model, h) == 0), "{model:?} {l:?}");
+            assert!(*l.last().unwrap() <= max_lead(model));
+        }
+    }
+
+    #[test]
+    fn buckets_become_run_totals() {
+        let frame = |bucket: f32, from: f32| HashMap::from([(F::ApcpBucket, vec![bucket]), (F::ApcpFrom, vec![from])]);
+        let mut frames = vec![(3, HashMap::from([(F::Apcp, vec![1.0])])), (6, frame(2.0, 3.0)), (9, frame(1.0, 6.0))];
+        accumulate(&mut frames);
+        assert_eq!(frames[1].1[&F::Apcp], vec![3.0]);
+        assert_eq!(frames[2].1[&F::Apcp], vec![4.0]);
+    }
+
+    #[test]
+    fn ecmwf_spans_cut_back_to_records() {
+        let wanted = [(0u64, 3u64), (10, 13), (100, 103)];
+        let spans = coalesce(&wanted, 8);
+        assert_eq!(spans, vec![(0, 13), (100, 103)]);
+        let file: Vec<u8> = (0..=103u8).collect();
+        let parts: Vec<((u64, u64), bytes::Bytes)> = spans.iter().map(|&(a, b)| ((a, b), bytes::Bytes::copy_from_slice(&file[a as usize..=b as usize]))).collect();
+        assert_eq!(cut_records(&parts, &wanted).unwrap(), vec![0, 1, 2, 3, 10, 11, 12, 13, 100, 101, 102, 103]);
+        let index = "{\"levtype\": \"sfc\", \"param\": \"2t\", \"_offset\": 50, \"_length\": 5}\n{\"levtype\": \"pl\", \"param\": \"t\", \"_offset\": 0, \"_length\": 50}\n{\"levtype\": \"sfc\", \"param\": \"msl\", \"_offset\": 10, \"_length\": 5}";
+        assert_eq!(ecmwf_ranges(index), vec![(10, 14), (50, 54)]);
+    }
+
+    #[test]
+    fn multipart_ranges_join() {
+        let body = b"--XYZ\r\nContent-Range: bytes 0-3/9\r\n\r\nGRIB\r\n--XYZ\r\nContent-Range: bytes 5-8/9\r\n\r\n7777\r\n--XYZ--\r\n";
+        assert_eq!(multipart_body("multipart/byteranges; boundary=XYZ", body).unwrap(), b"GRIB7777");
     }
 
     #[test]

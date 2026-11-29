@@ -79,6 +79,7 @@ impl Render for MediaView {
         let exports = state.exports.clone();
         let logo = state.settings.brand.logo_media.clone();
         let sponsor = state.settings.sponsor_logo_media.clone();
+        let presenter = state.settings.presenter_photo_media.clone();
         let paths = LibraryPaths::get();
         let all_meta = crate::collections::load_meta();
         let graphics = state.graphics.clone();
@@ -93,6 +94,8 @@ impl Render for MediaView {
                 let logo_name = name.clone();
                 let is_sponsor = sponsor.as_deref() == Some(name.as_str());
                 let sponsor_name = name.clone();
+                let is_presenter = presenter.as_deref() == Some(name.as_str());
+                let presenter_name = name.clone();
                 let delete_name = name.clone();
                 let select_name = name.clone();
                 let used = crate::collections::used_by(&name, &graphics).len();
@@ -172,6 +175,20 @@ impl Render for MediaView {
                                                 this.app.update(cx, |s, cx| {
                                                     let mut settings = s.settings.clone();
                                                     settings.sponsor_logo_media = if is_sponsor { None } else { Some(name) };
+                                                    s.apply_settings(settings);
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )))
+                                    })
+                                    .when(item.kind == MediaKind::Image, |d| {
+                                        let name = presenter_name.clone();
+                                        d.child(button_small(("presenter", i), if is_presenter { "Clear presenter photo" } else { "Use as presenter photo" }).on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                let name = name.clone();
+                                                this.app.update(cx, |s, cx| {
+                                                    let mut settings = s.settings.clone();
+                                                    settings.presenter_photo_media = if is_presenter { None } else { Some(name) };
                                                     s.apply_settings(settings);
                                                     cx.notify();
                                                 });

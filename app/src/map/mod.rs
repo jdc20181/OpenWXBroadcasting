@@ -3,6 +3,7 @@ pub mod engine;
 pub mod extras;
 pub mod geo;
 pub mod layers;
+pub mod locator;
 pub mod overlays;
 pub mod scene;
 pub mod site_radar;

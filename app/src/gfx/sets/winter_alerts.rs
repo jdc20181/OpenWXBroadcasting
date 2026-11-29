@@ -207,7 +207,6 @@ pub(super) fn bind(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
         b.set(&format!("set.{prefix}.note"), "Available NWS alert areas • Unfilled counties do not establish an all-clear • Cold alerts use a separate graphic.");
     }
 }
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let Some(&(key, coverage)) = SPECS.iter().find(|s| Some(s.0) == doc.template.as_deref()) else {
         return;

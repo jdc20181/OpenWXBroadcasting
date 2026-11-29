@@ -18,7 +18,7 @@ use crate::{
 #[path = "settings_coverage.rs"]
 mod coverage_tab;
 
-const TEXT_FIELDS: usize = 44;
+const TEXT_FIELDS: usize = 48;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsCategory {
@@ -137,8 +137,12 @@ fn field_values(s: &Settings) -> [String; TEXT_FIELDS] {
         s.shared_graphics_folder.clone(),
         s.youtube_channel_id.clone(),
         s.youtube_live_url.clone(),
+        s.presenter_name.clone(),
+        s.presenter_title.clone(),
+        s.presenter_bio.clone(),
         s.radar_upstream.clone(),
         s.contact.clone(),
+        s.nwr_stream_url.clone(),
     ]
 }
 
@@ -185,8 +189,12 @@ const FIELD_LABELS: [&str; TEXT_FIELDS] = [
     "Shared graphics collection folder (network drive or OneDrive)",
     "YouTube channel id for the mobile app (starts with UC…)",
     "YouTube live link for the mobile app (e.g. https://www.youtube.com/@YourChannel/live)",
+    "Presenter name, e.g. Jordan Lee",
+    "Presenter title, e.g. Chief Meteorologist",
+    "Short bio, e.g. Forecasting the local weather since 2015",
     "Radar server (blank = public LibreWXR API, or your own https://radar.example.org)",
     "Contact e-mail or website (sent to NOAA/NWS with data requests)",
+    "NOAA Weather Radio stream link (MP3 or AAC, e.g. a community NWR relay of your local transmitter)",
 ];
 
 impl SettingsView {
@@ -542,6 +550,10 @@ impl SettingsView {
         s.shared_graphics_folder = self.value(39, cx);
         s.youtube_channel_id = self.value(40, cx);
         s.youtube_live_url = self.value(41, cx);
+        s.presenter_name = self.value(42, cx);
+        s.presenter_title = self.value(43, cx);
+        s.presenter_bio = self.value(44, cx);
+        s.nwr_stream_url = self.value(47, cx);
         s
     }
 
@@ -694,6 +706,17 @@ impl SettingsView {
                             cx.notify();
                         }))
                     }).collect::<Vec<_>>()))
+                    .child(self.field(47))
+                    .child(muted("NWR in the studio: the NWR button in the title bar plays it on the alert tone output (not on air)."))
+                    .child(row().flex_wrap().gap(px(3.))
+                        .child(chip("nwr-air-off", "Studio only", !d.nwr_on_air_warnings).on_click(cx.listener(|this, _, _, cx| {
+                            this.draft.nwr_on_air_warnings = false;
+                            cx.notify();
+                        })))
+                        .child(chip("nwr-air-on", "Also on air while a warning is active in the coverage area", d.nwr_on_air_warnings).on_click(cx.listener(|this, _, _, cx| {
+                            this.draft.nwr_on_air_warnings = true;
+                            cx.notify();
+                        }))))
                     .child(muted("Alert sound (a media file, or the system sound)"))
                     .child(row().flex_wrap().gap(px(3.)).children(std::iter::once(String::new()).chain(self.app.read(cx).media.iter().map(|m| m.name.clone()).filter(|n| [".mp3", ".wav", ".ogg"].iter().any(|e| n.to_lowercase().ends_with(e)))).enumerate().map(|(i, n)| {
                         let label = if n.is_empty() { "System sound".to_string() } else { n.clone() };
@@ -803,7 +826,7 @@ impl SettingsView {
                     .child(self.field(38))
                     .child(self.field(39))
                     .child(muted("Graphics Studio > Sync shared collection copies the newer copy of each graphic both ways, plus the media they use."))
-                    .child(muted("Travel times are estimates: distance at highway speed, slowed by the worst weather along the route and INDOT incidents within 3 miles."))
+                    .child(muted("Travel times are estimates: distance at highway speed, slowed by the worst weather along the route."))
                     .children(crate::channels::numbers().into_iter().map(|n| {
                         let current = d.channel_themes.iter().find(|(c, _)| *c == n).map(|(_, t)| t.clone()).unwrap_or_default();
                         let themes = std::iter::once("Main brand".to_string())
@@ -1000,6 +1023,9 @@ impl SettingsView {
         let settings = self.collect(cx);
         self.draft = settings.clone();
         self.app.update(cx, |s, cx| {
+            // Shortcuts are set live (Shortcuts group), not through the draft.
+            let mut settings = settings;
+            settings.shortcuts = s.settings.shortcuts.clone();
             s.apply_settings(settings);
             s.modal = Modal::None;
             s.refresh_data(cx);
@@ -1013,6 +1039,9 @@ impl SettingsView {
         self.draft = settings.clone();
         let key = key.to_string();
         self.app.update(cx, |s, cx| {
+            // Shortcuts are set live (Shortcuts group), not through the draft.
+            let mut settings = settings;
+            settings.shortcuts = s.settings.shortcuts.clone();
             s.apply_settings(settings);
             s.modal = Modal::None;
             if let Some(doc) = crate::gfx::templates::build(&key) {
@@ -1204,6 +1233,49 @@ impl SettingsView {
     }
 }
 
+impl SettingsView {
+    /// Settings > Output > Keyboard shortcuts: click an action, press the new keys. Changes apply
+    /// at once (they don't wait for Save).
+    fn shortcuts_group(&mut self, cx: &mut Context<Self>) -> Div {
+        let state = self.app.read(cx);
+        let overrides = state.settings.shortcuts.clone();
+        let capturing = state.shortcut_capture;
+        group("Keyboard shortcuts")
+            .child(muted("Click a key, then press the new one (Esc cancels). Keys that work anywhere need Ctrl, Alt or an F key. Right / Page Down and Page Up always move through the show, for clickers."))
+            .children(crate::shortcuts::ACTIONS.iter().enumerate().map(|(i, (id, text, default, place))| {
+                let id: &'static str = id;
+                let current = crate::shortcuts::chord_for(&overrides, id).to_string();
+                let changed = overrides.contains_key(id);
+                let button_text = if capturing == Some(id) { "Press a key…".to_string() } else { crate::shortcuts::label(&current) };
+                row()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(c(TEXT)).child(format!("{text}  ·  {place}")))
+                    .child(chip(("key-set", i), button_text, capturing == Some(id)).on_click(cx.listener(move |this, _, _, cx| {
+                        this.app.update(cx, |s, cx| {
+                            s.shortcut_capture = if s.shortcut_capture == Some(id) { None } else { Some(id) };
+                            cx.notify();
+                        });
+                    })))
+                    .when(changed, |r| {
+                        r.child(button_small(("key-reset", i), format!("Reset to {}", crate::shortcuts::label(default))).on_click(cx.listener(move |this, _, _, cx| {
+                            this.app.update(cx, |s, cx| {
+                                let mut settings = s.settings.clone();
+                                settings.shortcuts.remove(id);
+                                // The default may now clash with another changed key: that one goes off.
+                                let default = crate::shortcuts::ACTIONS.iter().find(|a| a.0 == id).map(|a| a.2).unwrap_or("");
+                                if let Some(other) = crate::shortcuts::action_for(&settings.shortcuts, default).filter(|a| *a != id) {
+                                    settings.shortcuts.insert(other.to_string(), String::new());
+                                }
+                                s.apply_settings(settings);
+                                cx.notify();
+                            });
+                        })))
+                    })
+            }).collect::<Vec<_>>())
+    }
+}
+
 fn group(title: &str) -> Div {
     col()
         .gap(px(10.))
@@ -1338,6 +1410,17 @@ impl Render for SettingsView {
                     .child(self.field(1))
                     .child(self.field(2))
             ))
+            .when(category == SettingsCategory::Branding, |body| body.child(
+                group("Meet the forecaster")
+                    .child(muted("For the Meet the Forecaster card and name supers: {{presenter_name}}, {{presenter_title}}, {{presenter_bio}}. Pick the photo in the Media workspace (\"Use as presenter photo\")."))
+                    .child(self.field(42))
+                    .child(self.field(43))
+                    .child(self.field(44))
+                    .child(muted(match &d.presenter_photo_media {
+                        Some(name) => format!("Photo: {name}"),
+                        None => "No photo yet: the card shows the station logo instead.".to_string(),
+                    }))
+            ))
             .when(category == SettingsCategory::Branding, |body| body.child(self.sponsor_settings(cx)))
             .when(category == SettingsCategory::Branding, |body| body.child(
                 group("Brand & on-air theme")
@@ -1451,11 +1534,19 @@ impl Render for SettingsView {
                                 cx.notify();
                             }))),
                     )
+                    .child(muted("Output frame rate (Program, output window and recordings). 29.97 and 59.94 are the broadcast rates; 60 uses about twice the processor."))
+                    .child(row().gap(px(6.)).children(crate::program::OUTPUT_RATES.into_iter().enumerate().map(|(i, (rate, label))| {
+                        chip(("set-fps", i), format!("{label} fps"), (crate::program::output_fps(d.output_fps) - crate::program::output_fps(rate)).abs() < 0.001).on_click(cx.listener(move |this, _, _, cx| {
+                            this.draft.output_fps = rate;
+                            cx.notify();
+                        }))
+                    }).collect::<Vec<_>>()))
                     .child(toggle("set-ontop", "Output window always on top", d.output_always_on_top).on_click(cx.listener(|this, _, _, cx| {
                         this.draft.output_always_on_top = !this.draft.output_always_on_top;
                         cx.notify();
                     })))
             ))
+            .when(category == SettingsCategory::Output, |body| body.child(self.shortcuts_group(cx)))
             .when(category == SettingsCategory::Weather, |body| body.child(
                 group("Severe weather")
                     .child(muted("Coverage area around home: warnings inside it go to the Severe Center queue and sound an alert."))

@@ -448,7 +448,6 @@ pub(super) fn bind(b: &mut Bindings, settings: &Settings) {
     }
 }
 
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let Some(spec) = SPECS
         .iter()

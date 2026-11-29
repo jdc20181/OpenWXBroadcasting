@@ -630,6 +630,57 @@ pub fn parse_spc(value: &serde_json::Value) -> Vec<SpcDay> {
     out
 }
 
+/// One SPC Day 4-8 outlook file (`day{N}prob.lyr.geojson`). Areas are labelled "15%" or "30%"
+/// (chance of severe storms within 25 miles of a point). With no area, the day's label ends in
+/// SPC's own note, e.g. "Sun Nov 29 • Predictability too low".
+pub fn parse_spc_day48(day: u8, value: &serde_json::Value) -> SpcDay {
+    let mut areas = Vec::new();
+    let mut note = String::new();
+    let mut valid = String::new();
+    for feature in value.get("features").and_then(|f| f.as_array()).into_iter().flatten() {
+        let props = feature.get("properties");
+        let prop = |k: &str| props.and_then(|p| p.get(k)).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if valid.is_empty() {
+            valid = prop("VALID_ISO");
+        }
+        let label = prop("LABEL");
+        let mut rings = Vec::new();
+        if let Some(g) = feature.get("geometry") {
+            collect_rings(g, &mut rings);
+        }
+        rings.retain(|r| r.len() >= 3);
+        let pct = label.trim().trim_end_matches('%').parse::<f32>().ok().map(|v| if v <= 1.0 { v * 100.0 } else { v }).filter(|v| *v > 0.0);
+        // No area, or a note like "Predictability Too Low" (sometimes sent as a large polygon).
+        let Some(pct) = pct.filter(|_| !rings.is_empty()) else {
+            if !label.trim().is_empty() && pct.is_none() {
+                note = label;
+            }
+            continue;
+        };
+        let fill = prop("fill");
+        areas.push(SpcArea {
+            label: format!("{pct:.0}%"),
+            rank: pct as i32,
+            stroke: prop("stroke"),
+            fill: if fill.starts_with('#') { fill } else if pct >= 30.0 { "#FFA347".into() } else { "#FFE066".into() },
+            fill_opacity: 0.6,
+            rings,
+        });
+    }
+    areas.sort_by_key(|a| a.rank);
+    let when = chrono::DateTime::parse_from_rfc3339(&valid).map(|d| d.format("%a %b %-d").to_string()).unwrap_or_else(|_| format!("Day {day}"));
+    let label = if areas.is_empty() && !note.is_empty() {
+        let mut n = note.to_lowercase();
+        if let Some(f) = n.get_mut(0..1) {
+            f.make_ascii_uppercase();
+        }
+        format!("{when} • {n}")
+    } else {
+        when
+    };
+    SpcDay { day, label, categorical: Vec::new(), probabilities: vec![SpcHazard { key: "severe".into(), label: "Severe chance".into(), areas }] }
+}
+
 /// One SPC probability layer ("tornado", "hail", "wind" or "severe").
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpcHazard {
@@ -745,6 +796,10 @@ pub struct WxSnapshot {
     pub map_alerts: Vec<Alert>,
     pub cells: Vec<StormCell>,
     pub spc: Vec<SpcDay>,
+    /// SPC Day 4-8 outlooks (straight from spc.noaa.gov), kept apart from Days 1-3: each day
+    /// carries one "severe" layer of 15% / 30% areas, or none when SPC says predictability or
+    /// potential is too low (the day's label then says so).
+    pub spc_day48: Vec<SpcDay>,
     /// Active SPC mesoscale discussions.
     pub mesoscale: Vec<MesoDiscussion>,
     /// Lightning strikes (newest feed pull), Unix ms times.
@@ -762,7 +817,13 @@ pub struct WxSnapshot {
     /// WPC rainfall forecast contours: Day 1, Days 1-3, Days 1-7.
     pub qpf: [Vec<SpcArea>; 3],
     /// WPC Excessive Rainfall Outlook, Days 1-3.
-    pub ero: [Vec<SpcArea>; 3],
+    /// WPC Excessive Rainfall Outlook, Days 1-5 (the map shows Days 1-3; the catalog uses all five).
+    pub ero: [Vec<SpcArea>; 5],
+    /// WPC winter weather probabilities, Days 1-3 (see `feeds::winter_probabilities`).
+    pub winter_prob: [[Vec<SpcArea>; 4]; 3],
+    /// WPC Winter Storm Severity Index, Days 1-3, and each day's valid window (`feeds::wssi`).
+    pub wssi: [Vec<SpcArea>; 3],
+    pub wssi_valid: [String; 3],
     /// Community board: closings and warming / cooling centers.
     pub community: crate::community::Community,
     /// The forecaster's published edits (day overrides, regions; area adjustments are already
@@ -1473,6 +1534,20 @@ pub fn parse_road_events(value: &serde_json::Value) -> Vec<RoadEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spc_day48_reads_areas_and_spc_notes() {
+        // Shape of spc.noaa.gov day{N}prob.lyr.geojson, quiet day and outlined day.
+        let quiet = serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"GeometryCollection","geometries":[]},"properties":{"DN":0,"VALID_ISO":"2026-11-29T12:00:00+00:00","LABEL":"Predictability Too Low","fill":""}}]});
+        let d = parse_spc_day48(4, &quiet);
+        assert!(d.areas("severe").is_empty());
+        assert_eq!(d.label, "Sun Nov 29 • Predictability too low");
+        let outlined = serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"MultiPolygon","coordinates":[[[[-90.0,35.0],[-88.0,35.0],[-88.0,37.0],[-90.0,35.0]]]]},"properties":{"DN":30,"VALID_ISO":"2026-11-30T12:00:00+00:00","LABEL":"0.30","fill":"#FFA347"}},{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[-91.0,34.0],[-87.0,34.0],[-87.0,38.0],[-91.0,34.0]]]},"properties":{"DN":15,"VALID_ISO":"2026-11-30T12:00:00+00:00","LABEL":"0.15","fill":"#FFE066"}}]});
+        let d = parse_spc_day48(5, &outlined);
+        let a = d.areas("severe");
+        assert_eq!(a.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), ["15%", "30%"]);
+        assert_eq!(d.label, "Mon Nov 30");
+    }
 
     #[test]
     fn nearest_site_covers_the_west() {

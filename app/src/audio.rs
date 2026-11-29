@@ -24,11 +24,84 @@ pub enum Bus {
     Cue,
     /// The show soundtrack: one bed looping across every scene of a running show.
     Show,
+    /// NOAA Weather Radio (or any internet radio) stream.
+    Radio,
 }
 
 enum AudioInput {
     File(PathBuf),
     Wav(Arc<[u8]>),
+    /// An internet audio stream (MP3 / AAC / Ogg over HTTP, e.g. Icecast). `on_air` plays it on
+    /// the program output; otherwise it plays on the alert output (falls back to program), so
+    /// the studio can listen without putting it on air.
+    Stream { source: Box<dyn rodio::Source + Send>, on_air: bool },
+}
+
+/// Bumped by every radio play/stop, so a stream that finishes connecting after a newer
+/// request is dropped instead of played.
+static RADIO_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Read side of an internet audio stream: bytes arrive from a download thread. Reading after
+/// the stream stops (or 20 s without data) ends the source.
+struct NetReader {
+    rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    buf: Vec<u8>,
+    pos: usize,
+    total: u64,
+}
+
+impl std::io::Read for NetReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            let next = self.rx.lock().map_err(|_| std::io::Error::other("stream lock"))?.recv_timeout(Duration::from_secs(20));
+            match next {
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        self.total += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for NetReader {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        match to {
+            std::io::SeekFrom::Current(0) => Ok(self.total),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "live stream")),
+        }
+    }
+}
+
+/// Start downloading `url` on its own thread; the reader ends when the download does.
+fn open_net_stream(url: &str) -> NetReader {
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
+    let url = url.to_string();
+    let _ = std::thread::Builder::new().name("radio-stream".into()).spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+        rt.block_on(async move {
+            let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build();
+            let Ok(client) = client else { return };
+            let Ok(mut resp) = client.get(&url).header("Icy-MetaData", "0").send().await.and_then(|r| r.error_for_status()) else {
+                log::warn!("radio stream did not open: {url}");
+                return;
+            };
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                // The receiver is gone once the player stops: end the download.
+                if tx.send(chunk.to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+    });
+    // The bounded channel holds the download back when playback falls behind.
+    NetReader { rx: Mutex::new(rx), buf: Vec::new(), pos: 0, total: 0 }
 }
 
 enum Cmd {
@@ -88,7 +161,51 @@ pub fn play_clip(wav: Arc<[u8]>, delay_ms: u64) {
     send(Cmd::Play { input: AudioInput::Wav(wav), bus: Bus::Graphic, volume: 1.0, delay_ms, looped: false });
 }
 
+/// Line-up tone: 1 kHz at -20 dBFS (the SMPTE reference level) on the graphic bus, looping until
+/// the bus is stopped or another graphic is taken.
+pub fn play_reference_tone() {
+    const RATE: u32 = 48_000;
+    let amp = 10f32.powf(-20.0 / 20.0) * i16::MAX as f32;
+    // One second holds exactly 1,000 cycles, so the loop joins without a click.
+    let samples: Vec<i16> = (0..RATE)
+        .flat_map(|i| {
+            let v = ((i as f32 * 1000.0 * std::f32::consts::TAU / RATE as f32).sin() * amp).round() as i16;
+            [v, v]
+        })
+        .collect();
+    let wav: Arc<[u8]> = wav_bytes(&samples, 2, RATE).into();
+    note_play(ClipSource::Wav(wav.clone()), Bus::Graphic, 1.0, 0, true);
+    send(Cmd::Play { input: AudioInput::Wav(wav), bus: Bus::Graphic, volume: 1.0, delay_ms: 0, looped: true });
+}
+
+/// Play an internet radio stream (NOAA Weather Radio) on the radio bus, replacing any stream
+/// already playing. Not mixed into recordings (the stream has no fixed length).
+pub fn play_stream(url: &str, volume: f32, on_air: bool) {
+    use std::sync::atomic::Ordering;
+    let gen = RADIO_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let url = url.trim().to_string();
+    // Connecting and probing the format can take seconds: done off the audio thread.
+    let _ = std::thread::Builder::new().name("radio-open".into()).spawn(move || {
+        let reader = open_net_stream(&url);
+        let path = url.split('?').next().unwrap_or("").to_lowercase();
+        let hint = if path.ends_with(".aac") || path.ends_with(".aacp") { "aac" } else if path.ends_with(".ogg") { "ogg" } else { "mp3" };
+        let source = match rodio::Decoder::builder().with_data(reader).with_seekable(false).with_hint(hint).build() {
+            Ok(source) => source,
+            Err(e) => {
+                log::warn!("radio stream can't be played: {e}");
+                return;
+            }
+        };
+        if RADIO_GEN.load(Ordering::SeqCst) == gen {
+            send(Cmd::Play { input: AudioInput::Stream { source: Box::new(source), on_air }, bus: Bus::Radio, volume, delay_ms: 0, looped: false });
+        }
+    });
+}
+
 pub fn stop(bus: Bus) {
+    if bus == Bus::Radio {
+        RADIO_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     note_stop(bus);
     send(Cmd::Stop(bus));
 }
@@ -309,7 +426,8 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>) {
                 }
             }
             Ok(Cmd::Play { input, bus, volume, delay_ms, looped }) => {
-                let stream = if bus == Bus::Alert { alert.as_ref().or(program.as_ref()) } else { program.as_ref() };
+                let monitor = bus == Bus::Alert || matches!(&input, AudioInput::Stream { on_air: false, .. });
+                let stream = if monitor { alert.as_ref().or(program.as_ref()) } else { program.as_ref() };
                 let Some(stream) = stream else { continue };
                 let source: Box<dyn rodio::Source + Send> = match input {
                     AudioInput::File(path) => {
@@ -321,12 +439,18 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>) {
                             Box::new(source)
                         }
                     }
+                    AudioInput::Stream { source, .. } => source,
                     AudioInput::Wav(bytes) => {
                         let Ok(source) = rodio::Decoder::try_from(std::io::Cursor::new(bytes)) else {
                             log::warn!("can't decode MP4 clip audio");
                             continue;
                         };
-                        Box::new(source)
+                        if looped {
+                            use rodio::Source;
+                            Box::new(source.repeat_infinite())
+                        } else {
+                            Box::new(source)
+                        }
                     }
                 };
                 if bus != Bus::Alert {
@@ -373,7 +497,7 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>) {
                 Bus::Show => *base,
                 Bus::Graphic if duck_graphics => base * graphic_gain * 0.25,
                 Bus::Graphic => base * graphic_gain,
-                Bus::Alert | Bus::Cue => *base,
+                Bus::Alert | Bus::Cue | Bus::Radio => *base,
             };
             player.set_volume(volume);
         }

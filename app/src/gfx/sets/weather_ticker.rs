@@ -430,7 +430,6 @@ pub(super) fn build(key: &str) -> Option<GraphicDoc> {
     doc.duration = 0.;
     Some(doc)
 }
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let county = match doc.template.as_deref() {
         Some("set_weather_ticker__county") => true,

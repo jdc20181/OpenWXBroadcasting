@@ -34,6 +34,8 @@ pub const TEMPLATES: &[TemplateInfo] = &[
     TemplateInfo { key: "name_super", name: "Name Super", category: "Overlays", description: "Meteorologist name and title (overlay)." },
     TemplateInfo { key: "temp_bug", name: "Temperature Bug", category: "Overlays", description: "Corner temperature + icon bug (overlay)." },
     TemplateInfo { key: "coming_up", name: "Coming Up", category: "Show", description: "Tease / coming up next card." },
+    TemplateInfo { key: "starting_soon", name: "Starting Soon", category: "Show", description: "Pre-show countdown: set the start time in the countdown text and pick a music bed." },
+    TemplateInfo { key: "meet_forecaster", name: "Meet the Forecaster", category: "Show", description: "Presenter photo, name, title and bio (set them in Settings > Branding)." },
     TemplateInfo { key: "station_id", name: "Station ID", category: "Show", description: "Station name and tagline title card." },
     TemplateInfo { key: "sign_off", name: "Sign-Off", category: "Show", description: "Ending card: thanks for watching, tomorrow's highlight, where to follow, sponsor." },
     TemplateInfo { key: "sponsor_bug", name: "Sponsor Bug", category: "Overlays", description: "Corner sponsor logo + line, for over maps (overlay)." },
@@ -165,14 +167,46 @@ pub fn all() -> impl Iterator<Item = &'static TemplateInfo> {
         .filter(|t| in_catalog(t.key))
 }
 
+/// The navigation category for a template category: near-duplicate names from different
+/// template families ("Severe", "Severe Weather", "Severe weather") show as one entry.
+/// Navigation only; template keys and saved categories don't change.
+pub fn nav_category(category: &'static str) -> &'static str {
+    const ALIASES: &[(&str, &str)] = &[
+        ("Severe", "Severe weather"),
+        ("Winter", "Winter, snow, ice and cold"),
+        ("Flooding", "Flooding and rivers"),
+        ("Fire", "Fire, smoke and air quality"),
+        ("Fire weather", "Fire, smoke and air quality"),
+        ("Safety", "Safety and preparedness"),
+        ("Climate", "Climate, records and history"),
+        ("Travel", "Travel and roads"),
+        ("Viewer", "Viewer and social"),
+        ("Station", "Station, branding and show"),
+        ("Seasons", "Seasons, holidays and countdowns"),
+        ("Comparisons", "Data comparisons and verification"),
+        ("Hurricane", "Tropical"),
+        ("Power", "Energy and outages"),
+        ("Sky", "Astronomy and sky"),
+        ("Science", "Education and science"),
+        ("Community", "School and community"),
+    ];
+    ALIASES.iter().find(|(from, _)| from.eq_ignore_ascii_case(category)).map(|(_, to)| *to).unwrap_or(category)
+}
+
+/// Whether a template belongs under a navigation category.
+pub fn in_category(t: &TemplateInfo, category: &str) -> bool {
+    nav_category(t.category).eq_ignore_ascii_case(category)
+}
+
 /// Every template's categories in display order (landing page).
 pub fn categories() -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     for t in all() {
         // "Severe weather" (catalog sets) and "Severe Weather" (built-ins) are one category:
         // the first spelling seen is the one shown, and filters match it ignoring case.
-        if !out.iter().any(|c| c.eq_ignore_ascii_case(t.category)) {
-            out.push(t.category);
+        let c = nav_category(t.category);
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(c)) {
+            out.push(c);
         }
     }
     out
@@ -197,6 +231,8 @@ pub fn build_classic(key: &str) -> Option<GraphicDoc> {
         "name_super" => name_super(),
         "temp_bug" => temp_bug(),
         "coming_up" => coming_up(),
+        "starting_soon" => starting_soon(),
+        "meet_forecaster" => meet_forecaster(),
         "station_id" => station_id(),
         "sign_off" => sign_off(),
         "sponsor_bug" => sponsor_bug(),
@@ -630,6 +666,56 @@ fn coming_up() -> GraphicDoc {
     doc
 }
 
+/// Pre-show "starting soon" scene. The countdown counts to the time of day in its text
+/// ("{{until:19:00}}"; edit it to the show's start) and the graphic's music bed plays under it.
+fn starting_soon() -> GraphicDoc {
+    let mut doc = GraphicDoc::new("Starting Soon", "Show", Some(Fill::linear("#0A0F1A", "#1D2638", 100.0)));
+    doc.duration = 0.0;
+    doc.layers.push(
+        caps(text("Kicker", (100.0, 250.0, 1720.0, 120.0), "Starting soon", DISPLAY, 110.0, Weight::Black, "", Align::Center), 8.0)
+            .with_anim(AnimKind::Fade, 0.1, 0.6),
+    );
+    doc.layers.push(
+        shadowed(text("Countdown", (100.0, 400.0, 1720.0, 240.0), "{{until:19:00}}", DISPLAY, 200.0, Weight::Black, "", Align::Center))
+            .with_anim(AnimKind::Pop, 0.3, 0.6),
+    );
+    doc.layers.push(
+        text("Show", (100.0, 680.0, 1720.0, 90.0), "{{station}} • The forecast starts at 7:00 PM", BODY, 54.0, Weight::Bold, "", Align::Center)
+            .with_anim(AnimKind::SlideUp, 0.6, 0.5),
+    );
+    footer(&mut doc, "{{station}}", "{{tagline}}");
+    doc
+}
+
+/// Meet the forecaster (CWXB-133): photo, name, title and short bio from Settings > Branding.
+fn meet_forecaster() -> GraphicDoc {
+    let mut doc = GraphicDoc::new("Meet the Forecaster", "Show", Some(Fill::linear("#0A0F1A", "#1D2638", 100.0)));
+    doc.layers.push(
+        caps(text("Kicker", (160.0, 150.0, 1600.0, 70.0), "Meet the forecaster", BODY, 44.0, Weight::Bold, "$primary", Align::Left), 6.0)
+            .with_anim(AnimKind::Fade, 0.1, 0.5),
+    );
+    doc.layers.push(panel("Photo frame", 160.0, 250.0, 560.0, 640.0).with_anim(AnimKind::Fade, 0.2, 0.5));
+    doc.layers.push(
+        Layer::new("Presenter photo", 180.0, 270.0, 520.0, 600.0, LayerKind::Image { media: "{{presenter_photo}}".into(), fit: crate::gfx::model::ImageFit::Cover })
+            .with_anim(AnimKind::Pop, 0.3, 0.6),
+    );
+    doc.layers.push(
+        shadowed(text("Name", (800.0, 300.0, 960.0, 150.0), "{{presenter_name}}", DISPLAY, 110.0, Weight::Black, "$text", Align::Left))
+            .with_anim(AnimKind::SlideLeft, 0.4, 0.5),
+    );
+    doc.layers.push(Layer::rect("Rule", 800.0, 470.0, 420.0, 10.0, Fill::solid("$primary"), 5.0).with_anim(AnimKind::Wipe, 0.6, 0.5));
+    doc.layers.push(
+        caps(text("Title", (800.0, 500.0, 960.0, 70.0), "{{presenter_title}} • {{station_short}}", BODY, 44.0, Weight::SemiBold, "$primary", Align::Left), 2.0)
+            .with_anim(AnimKind::Fade, 0.7, 0.4),
+    );
+    doc.layers.push(
+        wrapped(text("Bio", (800.0, 600.0, 960.0, 290.0), "{{presenter_bio}}", BODY, 42.0, Weight::Regular, "$text", Align::Left))
+            .with_anim(AnimKind::Fade, 0.9, 0.5),
+    );
+    footer(&mut doc, "{{station}}", "{{tagline}}");
+    doc
+}
+
 fn station_id() -> GraphicDoc {
     let mut doc = GraphicDoc::new("Station ID", "Show", Some(Fill::linear("#0A0F1A", "#1D2638", 100.0)));
     doc.layers.push(
@@ -979,7 +1065,16 @@ mod holiday_catalog_tests {
             assert!(designed.contains(&key), "{key} is missing from Graphics Studio");
             assert!(super::build(key).is_some(), "{key} doesn't build");
         }
-        assert!(designed.len() >= 18, "only {} designed holiday cards", designed.len());
+        assert!(designed.len() >= 18 * 3, "only {} designed holiday cards", designed.len());
+        // Every holiday also comes as a portrait (stories) and a square (feed) card (CWXB-116).
+        for key in designed.iter().filter(|k| !k.starts_with("holiday_portrait_") && !k.starts_with("holiday_square_")) {
+            let id = &key["holiday_".len()..];
+            for (shape, size) in [("portrait", (1080, 1920)), ("square", (1080, 1080))] {
+                let doc = super::build(&format!("holiday_{shape}_{id}")).unwrap_or_else(|| panic!("holiday_{shape}_{id} doesn't build"));
+                assert_eq!((doc.width, doc.height), size, "{shape} {id}");
+                assert!(doc.layers.iter().all(|l| l.x < size.0 as f32 && l.y < size.1 as f32), "{shape} {id}: a layer is off the card");
+            }
+        }
         assert!(super::all().all(|t| !t.key.starts_with("set_holiday_forecast__")), "plain holiday panels are back in the catalog");
     }
 }

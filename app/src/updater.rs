@@ -70,8 +70,32 @@ struct GithubRelease {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+    /// The release's notes as written on GitHub.
+    #[serde(default)]
+    body: Option<String>,
     #[serde(default)]
     assets: Vec<GithubAsset>,
+}
+
+/// The version in a release tag ("v0.1.3", "0.1.3", "0.1.3-112520261" -> "0.1.3").
+fn tag_version(tag: &str) -> &str {
+    let tag = tag.trim().trim_start_matches(['v', 'V']);
+    tag.split_once('-').map_or(tag, |(v, _)| v)
+}
+
+/// Notes of the releases between the installed version and `chosen` (newest first, at most
+/// five), so someone who skipped a few updates sees everything that changed since theirs.
+fn skipped_notes(releases: &[GithubRelease], chosen: &GithubRelease, beta: bool, current: &str, current_build: u32) -> String {
+    let mut out = String::new();
+    let older = releases.iter().skip_while(|r| r.tag_name != chosen.tag_name).skip(1);
+    for release in older.filter(|r| !r.draft && (beta || chosen.prerelease || !r.prerelease)).take(5) {
+        if !is_newer(tag_version(&release.tag_name), 0, current, current_build) {
+            break;
+        }
+        let body = release.body.as_deref().unwrap_or_default().trim();
+        out.push_str(&format!("\n\n## {}\n\n{}", release.tag_name, if body.is_empty() { "See the release page for this version's notes." } else { body }));
+    }
+    out
 }
 
 /// The release a channel installs from GitHub's list (newest first). Stable: the newest full
@@ -128,6 +152,10 @@ async fn github_manifest(owner: &str, repo: &str, beta: bool) -> Result<UpdateMa
         }
     }
     manifest.release_page = release.html_url.clone();
+    let skipped = skipped_notes(&releases, release, beta, APP_VERSION, APP_BUILD);
+    if !skipped.is_empty() {
+        manifest.notes = format!("{}{skipped}", manifest.notes.trim_end());
+    }
     Ok(manifest)
 }
 
@@ -364,7 +392,7 @@ mod tests {
         assert_eq!(github_repo("https://github.com/a/b.git/"), Some(("a".into(), "b".into())));
         assert_eq!(github_repo("https://example.org/latest.json"), None);
         let rel = |tag: &str, draft: bool, prerelease: bool| GithubRelease {
-            tag_name: tag.into(), html_url: String::new(), draft, prerelease, assets: vec![],
+            tag_name: tag.into(), html_url: String::new(), draft, prerelease, body: Some(format!("Notes for {tag}")), assets: vec![],
         };
         // Alpha: only prereleases, so both channels take the newest one (drafts never count).
         let alpha = [rel("draft", true, false), rel("0.1.2", false, true), rel("0.1.0", false, true)];
@@ -375,6 +403,19 @@ mod tests {
         assert_eq!(pick_release(&mixed, false).unwrap().tag_name, "0.2.0");
         assert_eq!(pick_release(&mixed, true).unwrap().tag_name, "0.2.1-beta");
         assert!(pick_release(&[], false).is_none());
+
+        // Someone on 0.1.0 who skipped 0.1.1 and 0.1.2 sees their notes under the newest one.
+        let list = [rel("v0.1.3", false, true), rel("0.1.2-112320262", false, true), rel("draft", true, true), rel("0.1.1", false, true), rel("0.1.0", false, true)];
+        let notes = skipped_notes(&list, &list[0], false, "0.1.0", 5);
+        assert!(notes.contains("## 0.1.2-112320262") && notes.contains("Notes for 0.1.1"), "{notes}");
+        assert!(!notes.contains("0.1.0") && !notes.contains("draft"), "{notes}");
+        // Up to date apart from the newest: nothing extra.
+        assert!(skipped_notes(&list, &list[0], false, "0.1.2", 112320262).is_empty());
+        // Stable on a full release leaves prereleases out.
+        let stable = [rel("0.3.0", false, false), rel("0.2.9-rc", false, true), rel("0.2.5", false, false)];
+        let notes = skipped_notes(&stable, &stable[0], false, "0.2.0", 1);
+        assert!(notes.contains("0.2.5") && !notes.contains("0.2.9-rc"), "{notes}");
+        assert_eq!(tag_version("v0.1.3-112520261"), "0.1.3");
     }
 
     #[test]

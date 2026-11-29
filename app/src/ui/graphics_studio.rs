@@ -168,6 +168,13 @@ pub struct GraphicsStudio {
     /// Library search (name, folder, tag, category).
     lib_filter: Entity<InputState>,
     lib_query: String,
+    /// Find and replace across saved graphics and shows (landing page).
+    replace_open: bool,
+    find_input: Entity<InputState>,
+    replace_input: Entity<InputState>,
+    replace_case: bool,
+    /// Matches from the last Find: (kind, name, count).
+    replace_hits: Option<Vec<crate::find_replace::Hit>>,
     /// Name for a new wording preset.
     preset_input: Entity<InputState>,
     /// "binding = value" or "Layer: rule" entry for template settings.
@@ -265,6 +272,8 @@ impl GraphicsStudio {
         let hex = make(window, cx, "#RRGGBB");
         let bind_filter = make(window, cx, "Search live data (temp, river, closing…)");
         let lib_filter = make(window, cx, "Search graphics");
+        let find_input = make(window, cx, "Find (e.g. old sponsor name)");
+        let replace_input = make(window, cx, "Replace with");
         let preset_input = make(window, cx, "Preset name (e.g. Morning show)");
         let template_input = make(window, cx, "temp = {{cities.1.temp}}   or   Headline: max_chars:40");
         let tags_input = make(window, cx, "Tags, comma separated");
@@ -399,6 +408,11 @@ impl GraphicsStudio {
             bind_query: String::new(),
             lib_filter,
             lib_query: String::new(),
+            replace_open: false,
+            find_input,
+            replace_input,
+            replace_case: false,
+            replace_hits: None,
             preset_input,
             template_input,
             test_results: Vec::new(),
@@ -592,7 +606,12 @@ impl GraphicsStudio {
 
     pub fn open(&mut self, doc: GraphicDoc, window: &mut Window, cx: &mut Context<Self>) {
         self.autosave(cx);
-        if self.template_preview.take().is_some() { self.preview = None; }
+        self.template_preview = None;
+        // The saved thumbnail stands in until the live render arrives (no blank flash, and never
+        // the previous graphic's picture under the new one's layers).
+        self.preview = std::fs::read(library::thumb_path(&doc.id)).ok()
+            .and_then(|png| Pixmap::decode_png(&png).ok())
+            .map(pixmap_to_image);
         self.home = false;
         self.open_menu = None;
         self.doc = doc;
@@ -612,8 +631,10 @@ impl GraphicsStudio {
         }
         self.home = false;
         self.open_menu = None;
+        // Show the card's preview tile at once (no blank flash); the live render replaces it.
+        let look = crate::gfx::look::default();
+        self.preview = doc.template.as_ref().and_then(|key| self.thumbs.get(&format!("{look}:{key}")).cloned());
         self.template_preview = Some(doc);
-        self.preview = None;
         self.drag = None;
         self.playing = None;
         self.request_render(cx);
@@ -1060,6 +1081,22 @@ impl GraphicsStudio {
 
     fn export_png(&mut self, cx: &mut Context<Self>) {
         self.export_as(false, cx);
+    }
+
+    /// The numbers and text the graphic shows, as CSV in Exports.
+    fn export_data(&mut self, cx: &mut Context<Self>) {
+        let doc = self.doc.clone();
+        self.app.update(cx, |s, cx| {
+            let bindings = crate::gfx::bind::Bindings::shared(&s.data, &s.settings, None, &s.settings.radar_palette);
+            match crate::gfx::data_export::export(&doc, &bindings) {
+                Ok(path) => {
+                    s.toast(ToastKind::Success, format!("Exported {}", path.display()));
+                    s.exports = library::list_exports();
+                }
+                Err(e) => s.toast(ToastKind::Error, format!("Data export failed: {e}")),
+            }
+            cx.notify();
+        });
     }
 
     fn export_jpeg(&mut self, cx: &mut Context<Self>) {
@@ -1806,6 +1843,12 @@ impl GraphicsStudio {
                     .child(item("export-webm", "WebM", |this, _, cx| this.export_video(true, cx), cx))
                     .child(item("export-seq", "Animation (PNG frames)", |this, _, cx| this.export_sequence(cx), cx))
                     .child(item("export-browser", "Browser graphic", |this, _, cx| this.export_browser(cx), cx)))
+                .child(muted("Print"))
+                .child(row().gap(px(6.)).flex_wrap()
+                    .child(item("export-pdf", "PDF", |this, _, cx| this.export_pdf(false, cx), cx))
+                    .child(item("export-pdf-show", "PDF of every graphic in the show", |this, _, cx| this.export_pdf(true, cx), cx)))
+                .child(muted("Data"))
+                .child(item("export-data", "Data as CSV", |this, _, cx| this.export_data(cx), cx))
                 .child(muted("Copies"))
                 .child(item("make-vert", "Make a 9:16 copy for phones", |this, window, cx| {
                     let copy = this.doc.to_portrait();
@@ -1985,16 +2028,26 @@ impl GraphicsStudio {
         for k in &todo {
             self.thumbs_pending.insert(format!("{look}:{k}"));
         }
-        let state = self.app.read(cx);
-        let settings = state.settings.clone();
-        let data = state.data.clone();
+        let settings = self.app.read(cx).settings.clone();
+        // Preview tiles use the demo data (no live download per tile) and are kept on disk per
+        // build, so the library opens with its pictures from the second run on.
         let task = cx.background_executor().spawn(async move {
             todo.into_iter()
                 .filter_map(|k| {
+                    let cached = crate::program::preview_cache_path(&look, k);
+                    if let Some(pm) = std::fs::read(&cached).ok().and_then(|png| Pixmap::decode_png(&png).ok()) {
+                        return Some((format!("{look}:{k}"), pixmap_to_image(pm)));
+                    }
                     let doc = templates::build_in(k, &look)?;
                     // Render at the graphic's own shape (portrait, square or wide); the card letterboxes it.
                     let (w, h) = thumb_dims(doc.width, doc.height);
-                    let pm = render_graphic(&doc, &settings, &data, SETTLED, w, h, Some(&checkerboard(w, h)).filter(|_| doc.is_overlay()));
+                    let pm = crate::program::render_preview(&doc, &settings, w, h, Some(&checkerboard(w, h)).filter(|_| doc.is_overlay()));
+                    if let Some(png) = crate::ops::pixmap_png(&pm) {
+                        if let Some(dir) = cached.parent() {
+                            let _ = std::fs::create_dir_all(dir);
+                        }
+                        let _ = std::fs::write(&cached, png);
+                    }
                     Some((format!("{look}:{k}"), pixmap_to_image(pm)))
                 })
                 .collect::<Vec<_>>()
@@ -2146,7 +2199,7 @@ impl GraphicsStudio {
             match self.home_category {
                 Some(HOME_FAV) => by_keys(&favs),
                 Some(HOME_USED) => by_keys(&used),
-                Some(cat) => all.iter().copied().filter(|t| t.category.eq_ignore_ascii_case(cat)).collect(),
+                Some(cat) => all.iter().copied().filter(|t| templates::in_category(t, cat)).collect(),
                 None => Vec::new(),
             }
         };
@@ -2223,7 +2276,7 @@ impl GraphicsStudio {
         let social_open = self.home_category == Some(social::CATEGORY);
         let mut categories = vec![social::CATEGORY];
         categories.extend(templates::categories().iter().copied());
-        let count_of = |cat: &str| all.iter().filter(|t| t.category.eq_ignore_ascii_case(cat)).count();
+        let count_of = |cat: &str| all.iter().filter(|t| templates::in_category(t, cat)).count();
         let tiles = categories
             .iter()
             .enumerate()
@@ -2384,7 +2437,7 @@ impl GraphicsStudio {
                     for (j, s) in subs.iter().enumerate() {
                         let s2 = s.clone();
                         let label = if s.is_empty() { "Other".to_string() } else { s.clone() };
-                        let count = all.iter().filter(|t| t.category.eq_ignore_ascii_case(cat) && nav::subgroup(t, &all) == *s).count();
+                        let count = all.iter().filter(|t| templates::in_category(t, cat) && nav::subgroup(t, &all) == *s).count();
                         side.push(side_item(("home-side-sub", j).into(), "", label, count.to_string(), self.home_sub.as_deref() == Some(s.as_str()), true)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.home_sub = if this.home_sub.as_deref() == Some(s2.as_str()) { None } else { Some(s2.clone()) };
@@ -2435,6 +2488,11 @@ impl GraphicsStudio {
                     .child(div().w(px(360.)).child(Input::new(&self.lib_filter)))
                     .child(muted("Enter opens the first match"))
                     .child(div().flex_1())
+                    .child(gnav_btn("home-replace", "find-replace-line", "Find and replace", self.replace_open).on_click(cx.listener(|this, _, _, cx| {
+                        this.replace_open = !this.replace_open;
+                        this.replace_hits = None;
+                        cx.notify();
+                    })))
                     .child(gnav_btn("home-new-full", "add-line", "New full screen", false).on_click(cx.listener(|this, _, window, cx| {
                         let mut doc = templates::blank(false);
                         let look = crate::gfx::look::default();
@@ -2453,6 +2511,7 @@ impl GraphicsStudio {
                         cx.notify();
                     }))),
             )
+            .when(self.replace_open, |d| d.child(self.replace_row(cx)))
             .child(
                 row().gap(px(8.)).items_center().flex_wrap()
                     .child(label("Format"))
@@ -2560,6 +2619,125 @@ impl GraphicsStudio {
     }
 
     /// Restyle every workspace graphic in a look (reversible: switch back the same way).
+    /// Find and replace row on the landing page: Find lists where the words are, Replace all
+    /// changes every saved graphic and show (graphics keep a version first).
+    fn replace_row(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let hits = self.replace_hits.clone();
+        let summary = match &hits {
+            None => "Changes text in every saved graphic and show. Ids, media, fonts and colours are left alone.".to_string(),
+            Some(h) if h.is_empty() => "No matches.".to_string(),
+            Some(h) => {
+                let total: usize = h.iter().map(|x| x.count).sum();
+                let names: Vec<String> = h.iter().take(6).map(|x| format!("{} \"{}\" ({})", x.kind, x.name, x.count)).collect();
+                format!("{total} match(es) in {} item(s): {}{}", h.len(), names.join(", "), if h.len() > 6 { ", …" } else { "" })
+            }
+        };
+        col().gap(px(6.))
+            .child(
+                row().gap(px(8.)).items_center().flex_wrap()
+                    .child(div().w(px(260.)).child(Input::new(&self.find_input)))
+                    .child(div().w(px(260.)).child(Input::new(&self.replace_input)))
+                    .child(chip("replace-case", "Match case", self.replace_case).on_click(cx.listener(|this, _, _, cx| {
+                        this.replace_case = !this.replace_case;
+                        this.replace_hits = None;
+                        cx.notify();
+                    })))
+                    .child(button_small("replace-find", "Find").on_click(cx.listener(|this, _, _, cx| {
+                        let find = this.find_input.read(cx).value().to_string();
+                        this.replace_hits = Some(if find.trim().is_empty() { Vec::new() } else { crate::find_replace::preview(&find, this.replace_case) });
+                        cx.notify();
+                    })))
+                    .child(button_small("replace-all", "Replace all").on_click(cx.listener(|this, _, _, cx| this.replace_everywhere(cx)))),
+            )
+            .child(muted(summary))
+    }
+
+    fn replace_everywhere(&mut self, cx: &mut Context<Self>) {
+        let find = self.find_input.read(cx).value().to_string();
+        let with = self.replace_input.read(cx).value().to_string();
+        if find.trim().is_empty() {
+            self.app.update(cx, |s, cx| {
+                s.toast(ToastKind::Error, "Type the words to find first");
+                cx.notify();
+            });
+            return;
+        }
+        // Save the open graphic first so the replace sees (and keeps) its latest edits.
+        if self.dirty {
+            self.save(cx);
+        }
+        let case = self.replace_case;
+        let result = crate::find_replace::replace_all(&find, &with, case);
+        self.app.update(cx, |s, cx| {
+            // The show being edited is in memory; change it too.
+            if let (_, Some(show)) = crate::find_replace::apply_to(&s.show, &find, Some(&with), case) {
+                s.show = show;
+            }
+            s.reload_library();
+            match &result {
+                Ok((0, _)) => s.toast(ToastKind::Info, "No matches"),
+                Ok((n, items)) => s.toast(ToastKind::Success, format!("Replaced {n} match(es) in {items} graphic(s) and show(s). Each graphic's Versions list can undo it.")),
+                Err(e) => s.toast(ToastKind::Error, format!("Replace stopped: {e}")),
+            }
+            cx.notify();
+        });
+        if let (_, Some(doc)) = crate::find_replace::apply_to(&self.doc, &find, Some(&with), case) {
+            self.doc = doc;
+            self.request_render(cx);
+        }
+        self.replace_hits = None;
+        cx.notify();
+    }
+
+    /// PDF of this graphic, or of every graphic scene in the show (one page each), in Exports.
+    fn export_pdf(&mut self, whole_show: bool, cx: &mut Context<Self>) {
+        let state = self.app.read(cx);
+        let settings = state.settings.clone();
+        let data = state.data.clone();
+        let docs: Vec<GraphicDoc> = if whole_show {
+            state.show.scenes.iter().filter_map(|sc| match &sc.kind {
+                crate::show::SceneKind::Graphic { graphic_id, doc } => Some(match state.scene_graphic(graphic_id, doc) {
+                    crate::app::SceneGraphic::Library(d) | crate::app::SceneGraphic::Relinked(d) | crate::app::SceneGraphic::Saved(d) => d,
+                }),
+                _ => None,
+            }).collect()
+        } else {
+            vec![self.doc.clone()]
+        };
+        let name = if whole_show { state.show.name.clone() } else { self.doc.name.clone() };
+        if docs.is_empty() {
+            self.app.update(cx, |s, cx| {
+                s.toast(ToastKind::Error, "The show has no graphic scenes to print");
+                cx.notify();
+            });
+            return;
+        }
+        let footer = crate::pdf_export::footer(&settings);
+        let task = cx.background_executor().spawn(async move {
+            let pages: Vec<crate::pdf_export::Page> = docs
+                .iter()
+                .map(|doc| crate::pdf_export::Page { title: doc.name.clone(), image: render_graphic(doc, &settings, &data, SETTLED, doc.width, doc.height, None) })
+                .collect();
+            crate::pdf_export::export(&pages, &name, &footer)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.app.update(cx, |s, cx| {
+                    match result {
+                        Ok(path) => {
+                            s.toast(ToastKind::Success, format!("PDF saved: {}", path.display()));
+                            s.exports = library::list_exports();
+                        }
+                        Err(e) => s.toast(ToastKind::Error, format!("PDF export failed: {e}")),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
     fn restyle_library(&mut self, look: &'static str, cx: &mut Context<Self>) {
         let graphics = self.app.read(cx).graphics.clone();
         let mut changed = 0;
@@ -2634,7 +2812,7 @@ impl GraphicsStudio {
             .collect::<Vec<_>>();
         let fit_note = {
             let state = self.app.read(cx);
-            let bindings = crate::gfx::bind::Bindings::build(&state.data, &state.settings, None, &state.settings.radar_palette);
+            let bindings = crate::gfx::bind::Bindings::shared(&state.data, &state.settings, None, &state.settings.radar_palette);
             crate::gfx::check::text_fit(&layer, &bindings, &brand)
         };
 
@@ -3489,14 +3667,14 @@ impl GraphicsStudio {
         // Readiness report for this graphic.
         let issues = {
             let state = self.app.read(cx);
-            let bindings = crate::gfx::bind::Bindings::build(&state.data, &state.settings, None, &state.settings.radar_palette);
+            let bindings = crate::gfx::bind::Bindings::shared(&state.data, &state.settings, None, &state.settings.radar_palette);
             let bindings = crate::gfx::check::preview_bindings(&bindings, self.preview_data);
             crate::gfx::check::check_doc(&self.doc, &bindings, &state.settings.brand, &crate::config::LibraryPaths::get().media)
         };
         let deps = crate::collections::dependencies(&self.doc);
         let compat = {
             let state = self.app.read(cx);
-            let bindings = crate::gfx::bind::Bindings::build(&state.data, &state.settings, None, &state.settings.radar_palette);
+            let bindings = crate::gfx::bind::Bindings::shared(&state.data, &state.settings, None, &state.settings.radar_palette);
             crate::collections::validate(&self.doc, &bindings)
         };
         let base_name = self.doc.inherits.as_ref().and_then(|id| self.app.read(cx).graphics.iter().find(|g| &g.id == id).map(|g| g.name.clone()));

@@ -505,7 +505,6 @@ pub(super) fn bind(b: &mut Bindings) {
         );
     }
 }
-#[cfg(test)]
 pub(super) fn sample(d: &mut GraphicDoc) {
     if !SPECS.iter().any(|s| Some(s.key) == d.template.as_deref()) {
         return;

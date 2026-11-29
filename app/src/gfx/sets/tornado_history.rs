@@ -188,6 +188,8 @@ struct Store {
     generation: u64,
     attempted: Option<i64>,
     archive: Option<Arc<Archive>>,
+    /// One light record per archive row, for maps and lists (`records`).
+    records: Option<Arc<Vec<Record>>>,
 }
 fn store() -> &'static Mutex<Store> {
     static S: OnceLock<Mutex<Store>> = OnceLock::new();
@@ -209,6 +211,7 @@ pub(super) async fn refresh() {
         s.generation
     };
     let mut result = None;
+    let mut rows = None;
     for last in [now.year() - 1, now.year() - 2, now.year() - 3] {
         let url = format!("https://www.spc.noaa.gov/wcm/data/1950-{last}_all_tornadoes.csv");
         let Some(bytes) = super::report_feed::get_bytes(&url, Duration::from_secs(40)).await else {
@@ -219,6 +222,7 @@ pub(super) async fn refresh() {
         };
         if let Some(archive) = decode(raw, 1950, last) {
             result = Some(Arc::new(archive));
+            rows = Some(Arc::new(parse_records(raw)));
             break;
         }
     }
@@ -226,10 +230,89 @@ pub(super) async fn refresh() {
         if s.generation == ticket {
             if result.is_some() {
                 s.archive = result;
+                s.records = rows;
             }
         }
     }
 }
+/// One row of the SPC tornado archive, kept light for the catalog maps and lists.
+#[derive(Clone, Debug)]
+pub(super) struct Record {
+    pub date: NaiveDate,
+    /// State FIPS of this row.
+    pub state: u8,
+    /// (E)F rating, -9 when unknown.
+    pub mag: i8,
+    pub fatalities: u32,
+    pub injuries: u32,
+    pub start: (f64, f64),
+    pub end: Option<(f64, f64)>,
+    pub length_mi: f32,
+    /// County FIPS (state + county) the row lists, up to four.
+    pub counties: Vec<String>,
+    /// Number of states the whole track crossed, and this row's segment code (1 whole track,
+    /// 2 one state's piece of a multi-state track).
+    pub ns: u8,
+    pub sg: i8,
+}
+impl Record {
+    /// Counted once for a state: single-state tracks and each state's piece of a longer one.
+    pub fn in_state(&self, st: u8) -> bool {
+        self.state == st && ((self.ns == 1 && self.sg == 1) || self.sg == 2)
+    }
+    /// Counted once nationally: whole-track rows.
+    pub fn whole(&self) -> bool {
+        self.sg == 1
+    }
+}
+fn parse_records(raw: &str) -> Vec<Record> {
+    let mut out = Vec::new();
+    for line in raw.lines().skip(1) {
+        let f: Vec<&str> = line.split(',').collect();
+        if f.len() < 29 {
+            continue;
+        }
+        let parsed = (|| {
+            let date = NaiveDate::parse_from_str(f[4], "%Y-%m-%d").ok()?;
+            let state = f[8].parse::<u8>().ok()?;
+            let num = |i: usize| f[i].trim().parse::<f64>().ok();
+            let start = (num(16)?, num(15)?);
+            let end = match (num(18), num(17)) {
+                (Some(lon), Some(lat)) if lon != 0.0 && lat != 0.0 => Some((lon, lat)),
+                _ => None,
+            };
+            let counties = [24, 25, 26, 27]
+                .iter()
+                .filter_map(|&i| f[i].trim().parse::<u32>().ok().filter(|c| *c > 0))
+                .map(|c| format!("{state:02}{c:03}"))
+                .collect();
+            Some(Record {
+                date,
+                state,
+                mag: f[10].trim().parse().unwrap_or(-9),
+                injuries: f[11].trim().parse().unwrap_or(0),
+                fatalities: f[12].trim().parse().unwrap_or(0),
+                start,
+                end,
+                length_mi: f[19].trim().parse().unwrap_or(0.0),
+                counties,
+                ns: f[21].trim().parse().unwrap_or(1),
+                sg: f[23].trim().parse().unwrap_or(1),
+            })
+        })();
+        if let Some(r) = parsed {
+            if r.sg != -9 {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+/// The archive's rows (complete years only), once downloaded.
+pub(super) fn records() -> Option<Arc<Vec<Record>>> {
+    store().lock().ok()?.records.clone()
+}
+
 fn put(b: &mut Bindings, prefix: &str, archive: Option<&Archive>, state: Option<u8>, scope: &str) {
     b.set(&format!("{prefix}.scope"), scope);
     b.set(
@@ -549,7 +632,6 @@ fn social(portrait: bool) -> GraphicDoc {
     );
     d
 }
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     if !doc
         .template

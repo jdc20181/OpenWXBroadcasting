@@ -2,6 +2,79 @@
 
 ## Unreleased
 
+## v0.1.4 build 112820261 · November 28, 2026 · alpha
+
+A big step up: a new look, faster start-up, long-range forecasts, hundreds more graphics filled
+with real NOAA data, and new tools for building and running shows.
+
+### New look
+
+- **New logo and app icon,** and a higher-contrast interface: panels, cards and buttons are easier
+  to tell apart, with OpenWX orange for the main actions. New stations start with the "OpenWX
+  Orange" on-air theme ("OpenWX Cyan" is still available).
+
+### Forecasts and maps
+
+- **Long-range forecast maps:** out to 16 days with GFS, 11 days with the NBM and 10 days with
+  ECMWF and GEM. Pick the length from the Range menu on the forecast timeline.
+- **Every forecast model is available:** GFS, RRFS, HRRR, NBM, ECMWF, ICON, GEM and a Best blend,
+  all from official sources. RRFS replaces the retired NAM.
+- **Model maps fill with live data:** temperature, dew point, wind, gusts, clouds, feels-like,
+  instability, rain and snow, county by county, as single maps, loops and 4-panel timelines.
+- **Air quality and smoke from NOAA,** with the EPA Air Quality Index.
+- **Radar-estimated rain totals** for the past 24 hours to 7 days.
+- **Locator map:** when the map is zoomed in, a small map in the corner shows where you are.
+- **NOAA Weather Radio:** add your local NWR stream in Settings > Audio and listen from the title
+  bar. It can also go on air by itself during warnings in your area.
+
+### Graphics
+
+- **Over 3,000 catalog graphics now show real data,** including:
+  - Winter storm severity maps.
+  - Tornado history: the strongest on record, tornadoes by county, this year against the average,
+    Tornado Alley vs Dixie Alley, and an "on this date" card.
+  - Year comparisons: this year against every year on record for tornadoes, rain, snow and heat,
+    with top-10 rankings and the most similar past years.
+  - Climate history: White Christmas odds and month, season and year in review.
+  - Severe, fire, flood and winter outlooks, storm report maps, drought, rivers and power outages.
+- **New cards:** farm forecasts (spray window, livestock heat stress), event forecasts (Friday
+  night football, Sunday morning, school bus), a Live Now promo and YouTube thumbnail, Today's
+  Headlines, Meet the Forecaster and a Starting Soon countdown.
+- **Holiday cards** now also come in portrait (stories and reels) and square sizes.
+- **7-day and 3-day forecasts** in the catalog match the main 7-Day Forecast design.
+- **County maps show the neighbouring counties** so viewers can see where the county is.
+- **Library previews appear instantly** using example data. Graphics added to a show or taken to
+  air always use live data.
+- **Find and replace** a sponsor name, phone number or slogan across every graphic and show.
+- **Export as PDF or CSV** to print, email or share the data behind a graphic.
+
+### Shows and on-air
+
+- **Map scenes play the radar loop** in a show, or can be set to a still of the latest frame.
+- **Fit a show to 60, 90 or 120 seconds** for Shorts and Reels, and **copy YouTube chapters**
+  from the rundown.
+- **Timed takes** can repeat every hour or on weekdays.
+- **Choose the output frame rate:** 29.97, 30, 59.94 or 60.
+- **Line-up test:** a BARS button puts colour bars and tone on Program.
+- **As-run log:** a daily record of everything that went to air, for sponsors and storm days.
+- **Custom keyboard shortcuts** in Settings > Output.
+- **Caption and hashtag templates** for Discord and Slack posts, and alt text on every published
+  graphic.
+- **Morning prep sheet:** one printable page with alerts, the forecast, records and sunrise.
+- **Forecast change alerts** when a new model run shifts the local forecast a lot.
+- **Show files:** double-click a show file to open it in OpenWX Broadcasting.
+
+### Improvements and fixes
+
+- Faster, steadier start-up, smoother Program output and less waiting for map data.
+- Windows reopen on the monitor and at the size you left them.
+- Update notice in the title bar and status bar, with the notes for every version you skipped.
+- Tidier Graphics Studio categories and better search results.
+- Removed a regional traffic feed that only worked in one state; road closures you add yourself
+  still show.
+- macOS installer build fixed.
+- Many smaller fixes.
+
 ## v0.1.3 build 112520261 · November 25, 2026 · alpha
 
 Linux and macOS builds, the microphone off by default, NOAA-only Winter Studio, quieter logs,

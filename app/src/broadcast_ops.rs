@@ -407,8 +407,79 @@ pub struct Scheduled {
     pub arg: String,
     /// Repeat every day (otherwise runs once).
     pub daily: bool,
-    /// Date last run (YYYY-MM-DD) so daily items run once a day.
+    /// Date last run (YYYY-MM-DD, or YYYY-MM-DD HH for hourly items) so each slot runs once.
     pub last_run: String,
+    /// "" (use `daily`), "weekdays" (Monday to Friday) or "hourly" (every hour at the `at` minute,
+    /// e.g. a top-of-the-hour sponsor slot).
+    pub repeat: String,
+}
+
+impl Scheduled {
+    /// Kept after it runs (anything but a one-off).
+    pub fn repeats(&self) -> bool {
+        self.daily || !self.repeat.is_empty()
+    }
+
+    /// Plain words for the list ("daily", "weekdays", "every hour at :00", "once").
+    pub fn repeat_label(&self) -> String {
+        match self.repeat.as_str() {
+            "hourly" => format!("every hour at :{}", self.at.get(3..5).unwrap_or("00")),
+            "weekdays" => "weekdays".into(),
+            _ if self.daily => "daily".into(),
+            _ => "once".into(),
+        }
+    }
+
+    /// The slot key when this item is due at `now`, None otherwise (or when it already ran in
+    /// this slot). "HH:MM:SS" fires on that second; "HH:MM" within the minute.
+    pub fn due_slot(&self, now: chrono::NaiveDateTime) -> Option<String> {
+        use chrono::Datelike;
+        let hm = now.format("%H:%M").to_string();
+        let hms = now.format("%H:%M:%S").to_string();
+        let hit = match self.repeat.as_str() {
+            "hourly" => {
+                let at_min = self.at.get(3..5)?;
+                let secs_ok = self.at.len() != 8 || self.at.get(6..8).is_some_and(|s| s <= &hms[6..8]);
+                at_min == &hm[3..5] && secs_ok
+            }
+            _ if self.at.len() == 8 => self.at.as_str() <= hms.as_str() && self.at.get(..5) == Some(&hms[..5]),
+            _ => self.at == hm,
+        };
+        if !hit {
+            return None;
+        }
+        if self.repeat == "weekdays" && now.weekday().number_from_monday() > 5 {
+            return None;
+        }
+        let slot = if self.repeat == "hourly" { now.format("%Y-%m-%d %H").to_string() } else { now.format("%Y-%m-%d").to_string() };
+        (self.last_run != slot).then_some(slot)
+    }
+}
+
+#[cfg(test)]
+mod scheduled_tests {
+    use super::Scheduled;
+    fn at(s: &str) -> chrono::NaiveDateTime {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap()
+    }
+    #[test]
+    fn hourly_weekday_and_once_slots() {
+        let mut h = Scheduled { at: "00:00".into(), action: "graphic".into(), repeat: "hourly".into(), ..Default::default() };
+        assert_eq!(h.due_slot(at("2026-11-27 14:00:10")).as_deref(), Some("2026-11-27 14"));
+        assert!(h.due_slot(at("2026-11-27 14:01:00")).is_none());
+        h.last_run = "2026-11-27 14".into();
+        assert!(h.due_slot(at("2026-11-27 14:00:40")).is_none());
+        assert!(h.due_slot(at("2026-11-27 15:00:00")).is_some());
+        assert_eq!(h.repeat_label(), "every hour at :00");
+        // 2026-11-28 is a Saturday.
+        let w = Scheduled { at: "17:58".into(), repeat: "weekdays".into(), ..Default::default() };
+        assert!(w.due_slot(at("2026-11-27 17:58:00")).is_some());
+        assert!(w.due_slot(at("2026-11-28 17:58:00")).is_none());
+        let once = Scheduled { at: "06:00:30".into(), ..Default::default() };
+        assert!(once.due_slot(at("2026-11-27 06:00:10")).is_none());
+        assert!(once.due_slot(at("2026-11-27 06:00:31")).is_some());
+        assert!(!once.repeats());
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1288,7 +1288,6 @@ pub(super) fn draw_overlay(
     true
 }
 
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let key = doc.template.as_deref().unwrap_or("");
     let settings = Settings::default();

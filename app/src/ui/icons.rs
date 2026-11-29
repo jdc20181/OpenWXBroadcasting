@@ -112,6 +112,9 @@ impl AssetSource for AppAssets {
         if let Some(name) = path.strip_prefix("remix/").and_then(|p| p.strip_suffix(".svg")) {
             return Ok(REMIX.iter().find(|(n, _)| *n == name).map(|(_, bytes)| Cow::Borrowed(*bytes)));
         }
+        if let Some((_, bytes)) = BRAND_IMAGES.iter().find(|(p, _)| *p == path) {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
         gpui_kit::assets::Assets.load(path)
     }
 
@@ -123,6 +126,17 @@ impl AssetSource for AppAssets {
         Ok(out)
     }
 }
+
+/// The owner's OpenWX logo artwork (brand/source/owner-logo.png) with the navy keyed out, so it
+/// sits on any dark panel. White "OPEN", orange "WX", slate "BROADCASTING".
+pub const LOGO_SMALL: &str = "brand/openwx-logo-owner-64.png";
+pub const LOGO_LARGE: &str = "brand/openwx-logo-owner-128.png";
+/// Width / height of the logo images.
+pub const LOGO_ASPECT: f32 = 754.0 / 222.0;
+const BRAND_IMAGES: &[(&str, &[u8])] = &[
+    (LOGO_SMALL, include_bytes!("../../assets/brand/openwx-logo-owner-64.png")),
+    (LOGO_LARGE, include_bytes!("../../assets/brand/openwx-logo-owner-128.png")),
+];
 
 /// A Remix icon tinted with `color` (e.g. `ri("radar-line", 14., MUTED)`).
 pub fn ri(name: &'static str, size: f32, color: u32) -> Svg {

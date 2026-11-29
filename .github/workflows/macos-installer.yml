@@ -26,6 +26,9 @@ jobs:
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
 
+      - name: Use only the PNG icon (the Windows .ico can't go into a Mac icon - "No matching IconType")
+        run: sed -i '' 's#"../brand/openwx.ico", ##' app/Cargo.toml && grep -n '^icons' app/Cargo.toml
+
       - name: Build the app
         run: cargo packager --release -p openwx-broadcaster --formats app
 

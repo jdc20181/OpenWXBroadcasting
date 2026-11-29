@@ -258,10 +258,18 @@ pub async fn import_sponsors(base: String, existing: Vec<crate::config::Sponsor>
 /// Posts an image to the site's Facebook page. `sponsor_id` adds the site's "Brought to you by"
 /// line and tags the sponsor's page. Returns the Facebook post id.
 pub async fn post_image(base: String, bytes: Vec<u8>, file: String, message: String, sponsor_id: Option<String>) -> Result<String> {
+    post_image_alt(base, bytes, file, message, sponsor_id, None).await
+}
+
+/// Post an image with alt text (a short description for screen readers) alongside it.
+pub async fn post_image_alt(base: String, bytes: Vec<u8>, file: String, message: String, sponsor_id: Option<String>, alt: Option<String>) -> Result<String> {
     let mime = if file.ends_with(".jpg") { "image/jpeg" } else { "image/png" };
     let mut form = reqwest::multipart::Form::new()
         .text("message", message)
         .part("image", reqwest::multipart::Part::bytes(bytes).file_name(file).mime_str(mime)?);
+    if let Some(alt) = alt.filter(|a| !a.trim().is_empty()) {
+        form = form.text("altText", alt);
+    }
     if let Some(id) = sponsor_id.filter(|s| !s.is_empty()) {
         form = form.text("sponsorId", id);
     }

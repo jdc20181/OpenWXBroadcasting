@@ -86,7 +86,6 @@ pub fn proxy_url(base: &str, address: &str) -> String {
         "www.ncei.noaa.gov" => "ncei",
         "services.dat.noaa.gov" => "dat",
         "api.open-meteo.com" => "meteo",
-        "air-quality-api.open-meteo.com" => "air",
         "ensemble-api.open-meteo.com" => "ensemble",
         "archive-api.open-meteo.com" => "archive",
         "historical-forecast-api.open-meteo.com" => "historical",
@@ -378,6 +377,40 @@ pub async fn spc(api_base: String) -> Result<Vec<SpcDay>> {
     Ok(parse_spc(&get_json(&url).await?))
 }
 
+/// SPC Day 4-8 outlooks, straight from NOAA (the site API carries Days 1-3 only). A day that
+/// fails to load is left out; all five failing is an error.
+pub async fn spc_day48() -> Result<Vec<SpcDay>> {
+    // SPC issues these once a day: reuse the last good pull for 30 minutes.
+    static LAST: std::sync::Mutex<Option<(i64, Vec<SpcDay>)>> = std::sync::Mutex::new(None);
+    let now = chrono::Utc::now().timestamp();
+    if let Some((at, days)) = LAST.lock().ok().and_then(|l| l.clone()) {
+        if now - at < 1800 {
+            return Ok(days);
+        }
+    }
+    let out = spc_day48_fetch().await?;
+    if let Ok(mut l) = LAST.lock() {
+        *l = Some((now, out.clone()));
+    }
+    Ok(out)
+}
+
+async fn spc_day48_fetch() -> Result<Vec<SpcDay>> {
+    let mut out = Vec::new();
+    let mut last_err = None;
+    for day in 4u8..=8 {
+        let url = format!("https://www.spc.noaa.gov/products/exper/day4-8/day{day}prob.lyr.geojson");
+        match get_json(&url).await {
+            Ok(v) => out.push(crate::data::parse_spc_day48(day, &v)),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match (out.is_empty(), last_err) {
+        (true, Some(e)) => Err(e),
+        _ => Ok(out),
+    }
+}
+
 fn alerts_from(value: &serde_json::Value) -> Vec<Alert> {
     let mut alerts: Vec<Alert> = value
         .get("features")
@@ -425,7 +458,7 @@ pub async fn lightning(api_base: String) -> Result<Vec<crate::data::Strike>> {
 }
 
 /// Online place lookup for what the built-in town list cannot answer: US ZIP codes
-/// (zippopotam.us) and counties, landmarks or small places (Open-Meteo geocoding, GeoNames).
+/// (zippopotam.us), counties (the cached county file) and small towns (US Census Bureau TIGERweb).
 /// Returns (label, lat, lon).
 pub async fn geocode(query: String) -> Result<Vec<(String, f64, f64)>> {
     let q = query.trim().to_string();
@@ -448,30 +481,109 @@ pub async fn geocode(query: String) -> Result<Vec<(String, f64, f64)>> {
         Some((n, s)) if s.trim().len() == 2 => (n.trim().to_string(), Some(s.trim().to_uppercase())),
         _ => (q.clone(), None),
     };
-    let url = format!(
-        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=10&language=en&format=json&countryCode=US",
-        name.replace(' ', "+")
-    );
-    let v = get_json(&url).await?;
-    let results = v.get("results").and_then(|r| r.as_array()).cloned().unwrap_or_default();
-    let states = crate::places::STATE_NAMES;
-    Ok(results
-        .iter()
-        .filter_map(|r| {
-            let lat = r.get("latitude")?.as_f64()?;
-            let lon = r.get("longitude")?.as_f64()?;
-            let n = r.get("name")?.as_str()?;
-            let admin1 = r.get("admin1").and_then(|a| a.as_str()).unwrap_or("");
-            let abbr = states.iter().find(|(_, full)| *full == admin1).map(|(a, _)| *a).unwrap_or(admin1);
-            if let Some(st) = &state {
-                if !abbr.eq_ignore_ascii_case(st) {
-                    return None;
-                }
+    let state_fips = state.as_ref().and_then(|s| crate::winter::STATES.iter().find(|x| x.1.eq_ignore_ascii_case(s)).map(|x| x.0));
+    let mut out = counties_matching(&name, state_fips);
+    // Census Bureau TIGERweb: incorporated places, then census-designated places.
+    if let Some(clause) = census_where(&name, state_fips) {
+        for layer in [4, 5] {
+            let url = format!(
+                "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/Places_CouSub_ConCity_SubMCD/MapServer/{layer}/query?where={}&outFields=NAME,STATE,INTPTLAT,INTPTLON&returnGeometry=false&resultRecordCount=10&f=json",
+                query_escape(&clause)
+            );
+            if let Ok(v) = get_json(&url).await {
+                out.extend(census_places(&v));
             }
-            let admin2 = r.get("admin2").and_then(|a| a.as_str()).filter(|a| *a != n).map(|a| format!(" ({a})")).unwrap_or_default();
-            Some((format!("{n}, {abbr}{admin2}"), lat, lon))
+            if out.len() >= 10 {
+                break;
+            }
+        }
+    }
+    out.truncate(10);
+    Ok(out)
+}
+
+fn state_abbr(fips: &str) -> String {
+    crate::winter::STATES.iter().find(|x| x.0 == fips).map(|x| x.1.to_string()).unwrap_or_else(|| fips.to_string())
+}
+
+/// Counties by name ("Dubois", "Dubois County", "Orleans Parish") from the cached county file.
+fn counties_matching(name: &str, state_fips: Option<&str>) -> Vec<(String, f64, f64)> {
+    let q = name.to_lowercase();
+    let q = q.trim_end_matches(" county").trim_end_matches(" parish").trim().to_string();
+    let Some(all) = crate::map::boundaries::counties_named() else { return Vec::new() };
+    all.iter()
+        .filter(|c| {
+            let n = c.name.to_lowercase();
+            let n = n.trim_end_matches(" county").trim_end_matches(" parish").trim();
+            n == q && state_fips.is_none_or(|f| c.state == f)
         })
-        .collect())
+        .filter_map(|c| {
+            let n = c.rings.iter().map(Vec::len).sum::<usize>();
+            (n > 0).then(|| {
+                let (x, y) = c.rings.iter().flatten().fold((0., 0.), |a, p| (a.0 + p.0, a.1 + p.1));
+                let label = if c.name.to_lowercase().ends_with(" county") || c.name.to_lowercase().ends_with(" parish") { c.name.clone() } else { format!("{} County", c.name) };
+                (format!("{label}, {}", state_abbr(&c.state)), y / n as f64, x / n as f64)
+            })
+        })
+        .collect()
+}
+
+/// TIGERweb `where` clause for a place-name prefix (letters, digits, spaces, . ' - only).
+fn census_where(name: &str, state_fips: Option<&str>) -> Option<String> {
+    let safe: String = name.chars().filter(|c| c.is_alphanumeric() || " .'-".contains(*c)).collect::<String>().trim().to_uppercase();
+    if safe.len() < 2 {
+        return None;
+    }
+    let mut clause = format!("UPPER(BASENAME) LIKE '{}%'", safe.replace('\'', "''"));
+    if let Some(f) = state_fips {
+        clause.push_str(&format!(" AND STATE='{f}'"));
+    }
+    Some(clause)
+}
+
+fn query_escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// (label, lat, lon) from a TIGERweb answer: "Ferdinand city" → "Ferdinand, IN".
+fn census_places(v: &serde_json::Value) -> Vec<(String, f64, f64)> {
+    v.get("features")
+        .and_then(|f| f.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let a = f.get("attributes")?;
+            let name = a.get("NAME")?.as_str()?;
+            // Drop the trailing kind word ("city", "town", "village", "CDP").
+            let name = match name.rsplit_once(' ') {
+                Some((base, kind)) if kind == "CDP" || kind.chars().all(|c| c.is_ascii_lowercase()) => base,
+                _ => name,
+            };
+            let lat: f64 = a.get("INTPTLAT")?.as_str()?.trim().parse().ok()?;
+            let lon: f64 = a.get("INTPTLON")?.as_str()?.trim().parse().ok()?;
+            Some((format!("{name}, {}", state_abbr(a.get("STATE")?.as_str()?)), lat, lon))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod census_tests {
+    #[test]
+    fn reads_tigerweb_places_and_builds_safe_queries() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"features":[{"attributes":{"NAME":"Ferdinand city","STATE":"18","INTPTLAT":"+38.2238","INTPTLON":"-086.8604"}},{"attributes":{"NAME":"St. Anthony CDP","STATE":"18","INTPTLAT":"+38.3220","INTPTLON":"-086.8220"}}]}"#).unwrap();
+        let p = super::census_places(&v);
+        assert_eq!(p[0].0, "Ferdinand, IN");
+        assert!((p[0].1 - 38.2238).abs() < 1e-6 && (p[0].2 + 86.8604).abs() < 1e-6);
+        assert_eq!(p[1].0, "St. Anthony, IN");
+        assert_eq!(super::census_where("O'Fallon", Some("17")).unwrap(), "UPPER(BASENAME) LIKE 'O''FALLON%' AND STATE='17'");
+        assert_eq!(super::census_where("x;DROP", None).unwrap(), "UPPER(BASENAME) LIKE 'XDROP%'");
+        assert!(super::census_where("'", None).is_none());
+    }
 }
 
 /// Active SPC mesoscale discussions (NOAA map services; no DCWeather route exists for these).
@@ -496,10 +608,11 @@ pub async fn metars(south: f64, west: f64, north: f64, east: f64) -> Result<Vec<
     Ok(crate::data::parse_metars(&value))
 }
 
-/// INDOT traffic events from the DCWeather API.
-pub async fn road_events(api_base: String) -> Result<Vec<crate::data::RoadEvent>> {
-    let url = format!("{}/api/indot/events", api_base.trim_end_matches('/'));
-    Ok(crate::data::parse_road_events(&get_json(&url).await?))
+/// Traffic events. OpenWX ships no state DOT feed (each state's feed needs its own credentials),
+/// so this makes no request and returns nothing. Road closures the EOC adds by hand still show.
+/// The parser stays for a future traffic-feed setting (backlog).
+pub async fn road_events(_api_base: String) -> Result<Vec<crate::data::RoadEvent>> {
+    Ok(Vec::new())
 }
 
 /// Plain GET of bytes (update downloads use their own streaming path).

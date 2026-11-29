@@ -381,7 +381,6 @@ pub(super) fn bind(bindings: &mut Bindings, settings: &Settings) {
     bindings.set("set.sponsor.destination", MISSING_DESTINATION);
 }
 
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     if !doc
         .template

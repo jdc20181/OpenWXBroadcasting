@@ -97,7 +97,9 @@ impl AboutView {
                     .child(credit("OpenWX Relay", "The built-in backend: NOAA/NWS, SPC, USGS, IEM, ACIS and more, fetched with your station contact"))
                     .child(credit("LibreWXR", "Radar & satellite composite, storm cells and GLM lightning (via OpenWX Relay)"))
                     .child(credit("National Weather Service", "Forecasts, observations, alerts"))
-                    .child(credit("NOAA NOMADS", "GFS, HRRR, RAP and NBM model grids (GRIB2, via OpenWX Relay)"))
+                    .child(credit("NOAA NOMADS", "GFS, HRRR and NBM grids (via OpenWX Relay), RRFS (GRIB2)"))
+                    .child(credit("ECMWF", "ECMWF model maps from ECMWF open data (CC BY 4.0)"))
+                    .child(credit("Environment and Climate Change Canada", "GEM model maps (NOAA copy of the GEM control run)"))
                     .child(credit("Storm Prediction Center", "Convective outlooks and mesoscale discussions"))
                     .child(credit("NOAA WPC • NWPS", "Rainfall outlooks, river gauges and flood stages"))
                     .child(credit("Iowa Environmental Mesonet", "Single-site NEXRAD, GOES satellite, MRMS rainfall, storm reports"))
@@ -107,7 +109,8 @@ impl AboutView {
                     .child(credit("Remix Icon", "Interface icons, remixicon.com (Apache License 2.0)"))
                     .child(credit("Meteocons", "Weather icons in the Modern graphics look, by Bas Milius, github.com/basmilius/weather-icons (MIT License)"))
                     .child(credit("NOAA NCEI", "1991-2020 station climate normals"))
-                    .child(credit("Open-Meteo", "Other models (HRRR, NBM, ECMWF, ICON, GEM), air quality, climate history, place search (CC BY 4.0)")),
+                    .child(credit("NOAA air quality forecast guidance", "PM2.5, ozone and smoke forecasts (NWS map services)"))
+                    .child(credit("Open-Meteo", "Ensemble spread, 16-day outlook, model comparison chart, soundings, place search (CC BY 4.0)")),
             )
             .child(
                 col()

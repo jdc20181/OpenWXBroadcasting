@@ -240,6 +240,8 @@ pub struct AppState {
 
     pub on_air: OnAir,
     pub black: bool,
+    /// What went to air and for how long (Exports, one CSV a day).
+    pub as_run: crate::as_run::AsRun,
     pub recording: Option<Recording>,
     pub update: UpdateState,
     pub toasts: Vec<Toast>,
@@ -269,11 +271,17 @@ pub struct AppState {
     /// the video opens on whatever was on air last, e.g. the sign-off).
     pub export_record_pending: bool,
     pub severe_mode: SevereMode,
+    /// Settings > Shortcuts is waiting for the next key press for this action.
+    pub shortcut_capture: Option<&'static str>,
     /// Mode to switch to on the next frame (set where no window context is available).
     pub pending_mode: Option<SevereMode>,
     saved_scene: Option<MapScene>,
     seen_alerts: std::collections::HashSet<String>,
     alerts_primed: bool,
+    /// NOAA Weather Radio stream playing: Some(true) on air, Some(false) studio only.
+    pub radio: Option<bool>,
+    /// The radio was started by a warning (and stops when the warnings end).
+    radio_auto: bool,
     pub event_log: Vec<LogEntry>,
     /// Broadcast operations state (control server, session, monitoring, sponsors).
     pub ext: ext::Ext,
@@ -352,6 +360,45 @@ impl WorkTab {
 
 /// Most work tabs open at once (each keeps only a saved map; one preview renderer is shared).
 pub const MAX_WORK_TABS: usize = 4;
+/// Show file extension. Shows used to be saved as .cwxshow; those still import (same JSON).
+pub const SHOW_EXT: &str = "openwxshow";
+pub const LEGACY_SHOW_EXT: &str = "cwxshow";
+/// Shown once, the first time older show files are upgraded (owner's wording, OPENWX triage #281).
+pub const SHOW_UPGRADE_NOTICE: &str = "Your show files have been upgraded to the latest custom file version called OpenWX Show (.openwxshow). These files open with OpenWX Broadcasting exclusively.";
+
+/// First run after the update: convert older show files in the library folders to .openwxshow.
+/// The old file is renamed (same contents). Returns true when the one-time notice should show.
+pub fn upgrade_legacy_show_files() -> bool {
+    let marker = crate::config::config_dir().join("openwxshow-upgraded");
+    if marker.exists() {
+        return false;
+    }
+    let lib = LibraryPaths::get();
+    let mut converted = 0;
+    for dir in [&lib.exports, &lib.shows, &lib.root] {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for path in entries.flatten().map(|e| e.path()) {
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(LEGACY_SHOW_EXT)) {
+                let to = path.with_extension(SHOW_EXT);
+                if !to.exists() && std::fs::rename(&path, &to).is_ok() {
+                    converted += 1;
+                }
+            }
+        }
+    }
+    let _ = std::fs::write(&marker, format!("{converted}\n"));
+    if converted > 0 {
+        log::info!("upgraded {converted} show file(s) to .{SHOW_EXT}");
+    }
+    converted > 0
+}
+
+/// A show file passed on the command line (double-clicked in Explorer / Finder).
+pub fn show_file_from_args() -> Option<std::path::PathBuf> {
+    std::env::args_os().skip(1).map(std::path::PathBuf::from).find(|p| {
+        p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case(SHOW_EXT) || e.eq_ignore_ascii_case(LEGACY_SHOW_EXT))
+    })
+}
 
 pub struct MapPreview {
     pub program: MapScene,
@@ -453,6 +500,7 @@ impl AppState {
             replay_export: None,
             on_air: OnAir::LiveMap,
             black: false,
+            as_run: Default::default(),
             recording: None,
             update: UpdateState::Idle,
             toasts: Vec::new(),
@@ -475,10 +523,13 @@ impl AppState {
             exporting_show: false,
             export_record_pending: false,
             severe_mode: SevereMode::Off,
+            shortcut_capture: None,
             pending_mode: None,
             saved_scene: None,
             seen_alerts: std::collections::HashSet::new(),
             alerts_primed: false,
+            radio: None,
+            radio_auto: false,
             event_log: Vec::new(),
             ext: ext::Ext::new(),
             ops2: ops2::Ops2::new(),
@@ -948,8 +999,11 @@ impl AppState {
         let field = self.live.data.field;
         let extended = self.settings.severe_grid || field.is_some_and(crate::map::scene::DataField::needs_upper_air);
         let air = self.settings.air_quality || field.is_some_and(crate::map::scene::DataField::needs_air);
+        // Past 7 days the grid needs the long download (GFS 16 days, NBM 11, ECMWF/GEM 10).
+        let long = self.live.data.loop_hours > crate::grid::SHORT_RANGE;
         let fresh = self.data.grid.as_ref().map(|g| {
             g.covers(view) && chrono::Utc::now().timestamp() - g.fetched_at < 60 * 60
+                && (!long || g.available_hours(None) > crate::grid::SHORT_RANGE + 6)
                 && g.model == crate::grid::effective_model(model, view, extended) && (g.extended || !extended) && (g.air || !air)
         });
         if fresh == Some(true) {
@@ -965,7 +1019,7 @@ impl AppState {
         self.grid_loading = true;
         self.toast(ToastKind::Info, format!("Loading {} model data for this view…", crate::grid::effective_model(model, view, extended).label()));
         cx.spawn(async move |this, cx| {
-            let result = net::spawn(crate::grid::fetch(view, extended, air, model)).await;
+            let result = net::spawn(crate::grid::fetch(view, extended, air, model, long)).await;
             let _ = this.update(cx, |state, cx| {
                 state.grid_loading = false;
                 let now = chrono::Local::now();
@@ -991,6 +1045,13 @@ impl AppState {
                         }
                         let snapshot = state.data.clone();
                         state.compositor.update(|p| p.data = snapshot);
+                        // A new model run that moves the home forecast a lot gets a heads-up.
+                        if let Some(raw) = state.ext.raw_grid.clone() {
+                            if let Some(msg) = crate::run_change::check(&raw, state.settings.home.lat, state.settings.home.lon, &state.settings.home_label) {
+                                crate::broadcast_ops::notify("Forecast change", &msg, &state.settings.notify_webhook);
+                                state.toast(ToastKind::Info, msg);
+                            }
+                        }
                         state.health.grid = FeedStatus {
                             ok: true,
                             message: format!("{hours} model hours"),
@@ -1194,26 +1255,37 @@ impl AppState {
         }
     }
 
-    /// Save the show (scenes, map views and embedded graphics) to a .cwxshow file.
+    /// Save the show (scenes, map views and embedded graphics) to a .openwxshow file.
     /// The file dialog for exporting the show (run it off the UI thread: `ui::pick_off_thread`).
     pub fn export_show_dialog(&self) -> rfd::FileDialog {
         let name = sanitize(&self.show.name);
         rfd::FileDialog::new()
             .set_title("Export show")
             .set_directory(LibraryPaths::get().exports)
-            .set_file_name(format!("{name}.cwxshow"))
-            .add_filter("OpenWX show", &["cwxshow", "json"])
+            .set_file_name(format!("{name}.{SHOW_EXT}"))
+            .add_filter("OpenWX show", &[SHOW_EXT])
+    }
+
+    /// The file dialog for importing a show: new .openwxshow files plus older .cwxshow / .json ones.
+    pub fn import_show_dialog() -> rfd::FileDialog {
+        rfd::FileDialog::new()
+            .set_title("Import show")
+            .add_filter("OpenWX show", &[SHOW_EXT, LEGACY_SHOW_EXT, "json"])
     }
 
     pub fn export_show_file(&mut self, path: std::path::PathBuf) {
+        // Always save in the current format, whatever the operator typed.
+        let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(SHOW_EXT)) { path } else { path.with_extension(SHOW_EXT) };
         match serde_json::to_string_pretty(&self.show).map_err(anyhow::Error::from).and_then(|json| Ok(std::fs::write(&path, json)?)) {
             Ok(()) => self.toast(ToastKind::Success, format!("Show exported to {}", path.display())),
             Err(e) => self.toast(ToastKind::Error, format!("Export failed: {e}")),
         }
     }
 
-    /// Import a .cwxshow file as a new show.
+    /// Import a show file as a new show. Older .cwxshow files still open (same contents) and get a
+    /// notice saying how to bring them up to the .openwxshow format.
     pub fn import_show_file(&mut self, path: std::path::PathBuf) -> Option<Show> {
+        let legacy = !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(SHOW_EXT));
         let parsed = std::fs::read_to_string(&path)
             .map_err(anyhow::Error::from)
             .and_then(|text| Ok(serde_json::from_str::<Show>(&text)?));
@@ -1227,6 +1299,10 @@ impl AppState {
                             self.save_graphic(doc.clone());
                         }
                     }
+                }
+                if legacy && path.extension().is_some_and(|e| e.eq_ignore_ascii_case(LEGACY_SHOW_EXT)) {
+                    // Quietly upgrade the file next to the old one; the old file is left alone.
+                    let _ = std::fs::copy(&path, path.with_extension(SHOW_EXT));
                 }
                 self.toast(ToastKind::Success, format!("Imported \"{}\"", show.name));
                 Some(show)
@@ -1521,6 +1597,24 @@ impl AppState {
         });
     }
 
+    /// True while the line-up test pattern is on Program.
+    pub fn test_pattern_on(&self) -> bool {
+        matches!(&self.on_air, OnAir::Graphic(name) if name == crate::gfx::test_pattern::NAME)
+    }
+
+    /// Colour bars and a 1 kHz tone on Program (checks the stream, audio levels and the
+    /// switcher before a show); a second press goes back to the live map.
+    pub fn toggle_test_pattern(&mut self) {
+        if self.test_pattern_on() {
+            crate::audio::stop(crate::audio::Bus::Graphic);
+            self.take_live_map(Transition::Cut);
+        } else {
+            self.take_graphic(crate::gfx::test_pattern::doc(), Transition::Cut);
+            crate::audio::play_reference_tone();
+        }
+        self.mark_dirty();
+    }
+
     pub fn set_black(&mut self, black: bool) {
         self.black = black;
         self.compositor.update(|p| {
@@ -1549,6 +1643,7 @@ impl AppState {
             self.toast(ToastKind::Error, format!("Soundtrack unavailable: {name}"));
             None
         });
+        let map_still = scene.map_still;
         match scene.kind {
             SceneKind::Map { map } => {
                 if map.data.play_on_take && map.data.field.is_some()
@@ -1567,9 +1662,13 @@ impl AppState {
                     self.playing = self.live.site_replay.as_ref().is_none_or(|replay| replay.scans.len() > 1);
                     self.radar_index = 0;
                     self.last_frame_switch = Instant::now();
-                } else if was_replaying || self.live.history_time.is_some() {
-                    self.playing = false;
-                    self.radar_index = radar_frames(&self.live, self.data.radar.as_ref()).len().saturating_sub(1);
+                } else {
+                    // The scene's choice: play the radar loop (default) or hold the latest frame.
+                    self.playing = !map_still;
+                    self.last_frame_switch = Instant::now();
+                    if map_still || was_replaying || self.live.history_time.is_some() {
+                        self.radar_index = radar_frames(&self.live, self.data.radar.as_ref()).len().saturating_sub(1);
+                    }
                 }
                 self.data_playing = self.live.data.play_on_take;
                 if self.data_playing {
@@ -1848,6 +1947,8 @@ impl AppState {
     }
 
     pub fn tick(&mut self) -> bool {
+        let on_air: &str = match &self.on_air { OnAir::LiveMap => "Live map", OnAir::Graphic(name) => name };
+        self.as_run.note(on_air, self.black);
         self.restore_studio_map();
         self.sync_show_bed();
         // Pause the map engine and compositor while nothing on screen uses them.
@@ -2043,10 +2144,11 @@ impl AppState {
             let spc = net::spawn(net::spc(base.clone()));
             let reports = net::spawn(net::storm_reports());
             let roads = net::spawn(net::road_events(base));
+            let spc48 = net::spawn(net::spc_day48());
             let mesoscale = net::spawn(net::mesoscale());
             let (radar, overview, local, map_alerts, cells, spc) =
                 futures_util::join!(radar, overview, local, map_alerts, cells, spc);
-            let (reports, roads, mesoscale) = futures_util::join!(reports, roads, mesoscale);
+            let (reports, roads, mesoscale, spc48) = futures_util::join!(reports, roads, mesoscale, spc48);
 
             fn flatten<T>(r: Result<anyhow::Result<T>, tokio::task::JoinError>) -> anyhow::Result<T> {
                 match r {
@@ -2063,9 +2165,10 @@ impl AppState {
             let reports = flatten(reports);
             let roads = flatten(roads);
             let mesoscale = flatten(mesoscale);
+            let spc48 = flatten(spc48);
 
             let _ = this.update(cx, |state, cx| {
-                state.apply_extras(reports, roads, mesoscale);
+                state.apply_extras(reports, roads, mesoscale, spc48);
                 state.apply_data(radar, overview, local, map_alerts, cells, spc);
                 state.detect_warning_changes();
                 state.refresh_tracks_from_alerts();
@@ -2453,7 +2556,7 @@ impl AppState {
             match Recording::start(
                 &self.compositor,
                 self.settings.record_format,
-                self.settings.record_fps,
+                crate::program::output_fps_whole(self.settings.output_fps),
                 LibraryPaths::get().exports,
             ) {
                 Ok(recording) => {
@@ -2665,12 +2768,32 @@ pub fn frames_entity(cx: &App) -> Entity<FrameStore> {
 
 /// Create the global state and start the background loops.
 pub fn init(cx: &mut App) {
-    let state = cx.new(|_| AppState::new());
+    let state = crate::perf::timed("app state", || cx.new(|_| AppState::new()));
     let frames = cx.new(|_| FrameStore::default());
     cx.set_global(GlobalApp {
         state: state.clone(),
         frames: frames.clone(),
     });
+
+    // Show files: one-time upgrade of older files, then open a show file Explorer / Finder handed us.
+    let upgraded = upgrade_legacy_show_files();
+    let opened = show_file_from_args();
+    if upgraded || opened.is_some() {
+        state.update(cx, |s, cx| {
+            if upgraded {
+                s.toast(ToastKind::Info, SHOW_UPGRADE_NOTICE);
+            }
+            if let Some(path) = opened {
+                if let Some(show) = s.import_show_file(path) {
+                    s.show = show;
+                    s.show_pos = None;
+                    s.relink_show_graphics();
+                    s.save_show();
+                }
+            }
+            cx.notify();
+        });
+    }
 
     // National town list (storm ETAs, towns in warnings): cached after the first download.
     let _ = net::spawn(async {
@@ -2686,12 +2809,27 @@ pub fn init(cx: &mut App) {
     });
 
     // Initial data + periodic refresh.
-    state.update(cx, |s, cx| {
+    crate::perf::timed("first data refresh", || state.update(cx, |s, cx| {
         s.refresh_data(cx);
         if s.settings.auto_check_updates {
             s.check_updates(false, cx);
         }
-    });
+    }));
+    // Check again every 6 hours while the app is open (same setting). An update already found,
+    // downloading or downloaded is left alone.
+    let weak_state = state.downgrade();
+    cx.spawn(async move |cx| loop {
+        cx.background_executor().timer(Duration::from_secs(6 * 60 * 60)).await;
+        let alive = weak_state.update(cx, |s, cx| {
+            if s.settings.auto_check_updates && matches!(s.update, UpdateState::Idle | UpdateState::UpToDate { .. } | UpdateState::Failed(_)) {
+                s.check_updates(false, cx);
+            }
+        });
+        if alive.is_err() {
+            break;
+        }
+    })
+    .detach();
     let weak_state = state.downgrade();
     cx.spawn(async move |cx| loop {
         let seconds = weak_state
@@ -2704,11 +2842,13 @@ pub fn init(cx: &mut App) {
     })
     .detach();
 
-    // 30 fps: animation tick + frame pump.
+    // Animation tick + frame pump at the output frame rate (CWXB-204; 30 fps by default).
     let weak_state = state.downgrade();
     let weak_frames = frames.downgrade();
     cx.spawn(async move |cx| loop {
-        cx.background_executor().timer(Duration::from_millis(33)).await;
+        let fps = weak_state.read_with(cx, |s, _| crate::program::output_fps(s.settings.output_fps)).unwrap_or(30.0);
+        cx.background_executor().timer(Duration::from_secs_f64(1.0 / fps)).await;
+        let tick_start = std::time::Instant::now();
         let Ok(compositor) = weak_state.update(cx, |s, cx| {
             s.maybe_fetch_futurecast(cx);
             s.maybe_fetch_grid(cx);
@@ -2724,6 +2864,8 @@ pub fn init(cx: &mut App) {
         }) else {
             break;
         };
+        crate::perf::stall("app tick", tick_start);
+        crate::perf::beat();
         if weak_frames
             .update(cx, |f, cx| {
                 if f.pull(&compositor) {
@@ -2916,8 +3058,49 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
         self.toast(ToastKind::Info, "Practice warnings cleared, and their graphics taken off air");
     }
 
+    /// Studio NWR button: listen to the NOAA Weather Radio stream (alert output, not on air),
+    /// or stop whatever radio is playing.
+    pub fn toggle_radio(&mut self) {
+        if self.radio.is_some() {
+            crate::audio::stop(crate::audio::Bus::Radio);
+            self.radio = None;
+            self.radio_auto = false;
+            self.log(0, "NOAA Weather Radio stopped".to_string());
+            return;
+        }
+        let url = self.settings.nwr_stream_url.trim().to_string();
+        if url.is_empty() {
+            self.toast(ToastKind::Info, "Add your NOAA Weather Radio stream link in Settings > Audio first");
+            return;
+        }
+        crate::audio::play_stream(&url, 1.0, false);
+        self.radio = Some(false);
+        self.log(0, "NOAA Weather Radio playing in the studio (alert output)".to_string());
+    }
+
+    /// Settings > Audio "Put NOAA Weather Radio on air during warnings": start the stream on
+    /// Program when a real warning is active in the coverage area, stop it when they end.
+    fn radio_for_warnings(&mut self, current: &[crate::data::Alert]) {
+        let url = self.settings.nwr_stream_url.trim().to_string();
+        let warned = current.iter().any(|a| a.is_warning() && !a.id.starts_with("TEST-"));
+        if self.settings.nwr_on_air_warnings && !url.is_empty() && warned {
+            if self.radio != Some(true) {
+                crate::audio::play_stream(&url, 1.0, true);
+                self.radio = Some(true);
+                self.radio_auto = true;
+                self.log(2, "Warning in the area: NOAA Weather Radio on air".to_string());
+            }
+        } else if self.radio_auto {
+            crate::audio::stop(crate::audio::Bus::Radio);
+            self.radio = None;
+            self.radio_auto = false;
+            self.log(0, "Warnings ended: NOAA Weather Radio off air".to_string());
+        }
+    }
+
     pub fn detect_warning_changes(&mut self) {
         let current = self.coverage_warnings();
+        self.radio_for_warnings(&current);
         let ids: std::collections::HashSet<String> = current.iter().map(|a| a.id.clone()).collect();
         if !self.alerts_primed {
             // First load: everything already active is "known", nothing beeps.
@@ -3337,9 +3520,15 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
         reports: anyhow::Result<Vec<crate::data::StormReport>>,
         roads: anyhow::Result<Vec<crate::data::RoadEvent>>,
         mesoscale: anyhow::Result<Vec<crate::data::MesoDiscussion>>,
+        spc48: anyhow::Result<Vec<crate::data::SpcDay>>,
     ) {
         let now = chrono::Local::now();
         let mut data = (*self.data).clone();
+        // SPC Days 4-8 (catalog "Days 4-8" outlook maps). A failed pull keeps the last one.
+        match spc48 {
+            Ok(days) => data.spc_day48 = days,
+            Err(e) => log::warn!("SPC Day 4-8 outlooks: {e}"),
+        }
         match reports {
             Ok(r) => {
                 self.health.reports = FeedStatus { ok: true, message: format!("{} reports (24 h)", r.len()), at: Some(now) };
@@ -3351,7 +3540,7 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
             Ok(r) => {
                 self.health.roads = FeedStatus {
                     ok: true,
-                    message: format!("{} INDOT events", r.len()),
+                    message: if r.is_empty() { "No traffic feed (closures are added by hand)".into() } else { format!("{} traffic events", r.len()) },
                     at: Some(now),
                 };
                 data.roads = r;

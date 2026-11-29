@@ -160,7 +160,6 @@ fn ensemble_draw(pm: &mut Pixmap, g: &mut GlyphCache, local: Transform, mask: Op
     }else{ensemble_words(&mut out,g,font,reference::MISSING,24.*u,dh as f32*0.45,dw as f32-48.*u,36.*u);}
     pm.draw_pixmap(0,0,out.as_ref(),&tiny_skia::PixmapPaint{opacity:opacity.clamp(0.,1.),..Default::default()},Transform::from_translate(local.tx,local.ty),mask);true
 }
-#[cfg(test)]
 fn ensemble_sample(d:&mut GraphicDoc,s:Spec,settings:&Settings) {
     let scope=geo_scope(s,settings);let snow=s.metric.starts_with("Snowfall ");
     for phase in 0..if is_loop(s){4}else{1}{let mut input=ensemble_empty(s,scope.clone());input.reviewed=true;

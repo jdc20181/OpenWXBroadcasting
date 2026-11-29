@@ -186,7 +186,7 @@ pub const CATALOG_EXT: &[(&str, &str)] = &[
     ("closing0.status", "Closing status (0-19)"),
     ("center0.name", "Warming / cooling center (0-9)"),
     ("center0.details", "Center address and hours (0-9)"),
-    ("roads.summary", "INDOT closures and incidents"),
+    ("roads.summary", "Road closures and incidents"),
     ("road0.line", "Road event (0-5)"),
     ("city0.name", "Nearby city (0-5)"),
     ("city0.temp", "Nearby city temperature (0-5)"),

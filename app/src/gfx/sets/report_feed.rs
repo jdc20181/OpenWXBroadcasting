@@ -276,3 +276,8 @@ mod tests {
         assert!(bounds(invalid).is_none());
     }
 }
+
+/// The area the rolling report snapshot covers (west, south, east, north).
+pub(super) fn covered(home: GeoView) -> Option<[f64; 4]> {
+    bounds(home)
+}

@@ -61,6 +61,68 @@ pub fn holiday(id: &str) -> Option<GraphicDoc> {
     Some(doc)
 }
 
+/// The designed holiday card for social posts: portrait (1080x1920, stories) or square
+/// (1080x1080, feeds). Same theme, frame, motifs and NWS forecast values as [`holiday`].
+pub fn holiday_shaped(id: &str, portrait: bool) -> Option<GraphicDoc> {
+    let h = holidays::get(id)?;
+    let b = |field: &str| format!("{{{{holiday.{id}.{field}}}}}");
+    let mut doc = GraphicDoc::new(&format!("{} Forecast", h.name), "Holidays", Some(Fill::linear(h.bg.0, h.bg.1, 135.0)));
+    doc.width = 1080;
+    doc.height = if portrait { 1920 } else { 1080 };
+    // Motifs around the card: above and below it on a portrait card, in the corners on a square.
+    let slots: &[(f32, f32, f32, f32, f32)] = if portrait {
+        &[
+            (60.0, 50.0, 170.0, -12.0, 0.9),
+            (850.0, 60.0, 170.0, 12.0, 0.9),
+            (330.0, 120.0, 110.0, 8.0, 0.75),
+            (640.0, 110.0, 110.0, -8.0, 0.75),
+            (30.0, 1600.0, 150.0, 10.0, 0.85),
+            (900.0, 1590.0, 150.0, -10.0, 0.85),
+            (-20.0, 820.0, 130.0, -6.0, 0.7),
+            (970.0, 1060.0, 130.0, 6.0, 0.7),
+        ]
+    } else {
+        &[(10.0, 0.0, 120.0, -12.0, 0.85), (950.0, 0.0, 120.0, 12.0, 0.85), (0.0, 930.0, 130.0, 8.0, 0.85), (950.0, 930.0, 130.0, -8.0, 0.85)]
+    };
+    for (i, (x, y, size, rot, op)) in slots.iter().enumerate() {
+        let (name, color) = h.motifs[i % h.motifs.len()];
+        doc.layers.push(motif(name, color, *x, *y, *size, *rot, *op, 0.1 + i as f32 * 0.06));
+    }
+    let (cx, cy, cw, ch) = if portrait { (90.0, 300.0, 900.0, 1340.0) } else { (90.0, 110.0, 900.0, 800.0) };
+    doc.layers.push(Layer::rect("Card frame", cx - 14.0, cy - 14.0, cw + 28.0, ch + 28.0, Fill::linear(h.frame, h.frame, 0.0), 30.0).with_anim(AnimKind::Zoom, 0.0, 0.55));
+    doc.layers.push(Layer::rect("Card", cx, cy, cw, ch, Fill::linear(h.card, "#05070D", 90.0), 22.0).with_anim(AnimKind::Zoom, 0.05, 0.55));
+    doc.layers.push(Layer::rect("Card sheen", cx, cy, cw, 8.0, Fill::solid(h.frame), 0.0).with_anim(AnimKind::Grow, 0.3, 0.5));
+    if portrait {
+        // One column: name, date, icon, rain chance, the high, then the conditions.
+        doc.layers.push(wrapped(caps(shadowed(text("Holiday name", (cx + 40.0, cy + 40.0, cw - 80.0, 220.0), h.name, DISPLAY, 92.0, Weight::Black, h.accent, Align::Center)), 2.0)).with_anim(AnimKind::Rise, 0.25, 0.5));
+        doc.layers.push(text("Holiday date", (cx + 40.0, cy + 270.0, cw - 80.0, 50.0), &b("date"), BODY, 36.0, Weight::SemiBold, "#C9D2E0", Align::Center).with_anim(AnimKind::Fade, 0.35, 0.4));
+        doc.layers.push(Layer::icon("Holiday icon", cx + (cw - 340.0) / 2.0, cy + 340.0, 340.0, &b("icon"), &b("daypart")).with_anim(AnimKind::Elastic, 0.45, 0.8));
+        doc.layers.push(caps(text("Rain chance", (cx + 40.0, cy + 690.0, cw - 80.0, 60.0), &b("pop_line"), DISPLAY, 44.0, Weight::Bold, h.accent, Align::Center), 1.0).with_anim(AnimKind::Rise, 0.6, 0.4));
+        doc.layers.push(caps(text("High label", (cx + 40.0, cy + 770.0, cw - 80.0, 50.0), &b("hi_label"), DISPLAY, 40.0, Weight::Bold, "#C9D2E0", Align::Center), 4.0).with_anim(AnimKind::Fade, 0.5, 0.4));
+        doc.layers.push(shadowed(text("High", (cx + 40.0, cy + 810.0, cw - 80.0, 300.0), &b("hi"), DISPLAY, 260.0, Weight::Black, h.accent, Align::Center)).with_anim(AnimKind::Zoom, 0.55, 0.6));
+        doc.layers.push(Layer::rect("Condition rule", cx + 80.0, cy + 1140.0, cw - 160.0, 3.0, Fill::solid(h.frame), 0.0).with_anim(AnimKind::Grow, 0.65, 0.5));
+        doc.layers.push(wrapped(caps(text("Condition", (cx + 40.0, cy + 1160.0, cw - 80.0, 150.0), &b("condition"), DISPLAY, 56.0, Weight::Black, "#FFFFFF", Align::Center), 1.0)).with_anim(AnimKind::Rise, 0.7, 0.45));
+        doc.layers.push(text("Station", (60.0, 1760.0, 960.0, 50.0), "{{station}}", BODY, 34.0, Weight::Bold, "#FFFFFF", Align::Center).with_anim(AnimKind::Fade, 0.8, 0.4));
+        doc.layers.push(wrapped(text("Source", (60.0, 1815.0, 960.0, 70.0), &b("source"), BODY, 26.0, Weight::Regular, "#C9D2E0", Align::Center)).with_anim(AnimKind::Fade, 0.8, 0.4));
+    } else {
+        // Name and date across the top, the icon and rain chance left, the high right.
+        doc.layers.push(wrapped(caps(shadowed(text("Holiday name", (cx + 30.0, cy + 30.0, cw - 60.0, 150.0), h.name, DISPLAY, 64.0, Weight::Black, h.accent, Align::Center)), 2.0)).with_anim(AnimKind::Rise, 0.25, 0.5));
+        doc.layers.push(text("Holiday date", (cx + 30.0, cy + 185.0, cw - 60.0, 44.0), &b("date"), BODY, 30.0, Weight::SemiBold, "#C9D2E0", Align::Center).with_anim(AnimKind::Fade, 0.35, 0.4));
+        doc.layers.push(Layer::icon("Holiday icon", cx + 60.0, cy + 245.0, 260.0, &b("icon"), &b("daypart")).with_anim(AnimKind::Elastic, 0.45, 0.8));
+        doc.layers.push(caps(text("Rain chance", (cx + 20.0, cy + 515.0, 340.0, 50.0), &b("pop_line"), DISPLAY, 34.0, Weight::Bold, h.accent, Align::Center), 1.0).with_anim(AnimKind::Rise, 0.6, 0.4));
+        doc.layers.push(caps(text("High label", (cx + 400.0, cy + 250.0, 470.0, 44.0), &b("hi_label"), DISPLAY, 34.0, Weight::Bold, "#C9D2E0", Align::Center), 4.0).with_anim(AnimKind::Fade, 0.5, 0.4));
+        doc.layers.push(shadowed(text("High", (cx + 400.0, cy + 290.0, 470.0, 260.0), &b("hi"), DISPLAY, 230.0, Weight::Black, h.accent, Align::Center)).with_anim(AnimKind::Zoom, 0.55, 0.6));
+        doc.layers.push(Layer::rect("Condition rule", cx + 60.0, cy + 600.0, cw - 120.0, 3.0, Fill::solid(h.frame), 0.0).with_anim(AnimKind::Grow, 0.65, 0.5));
+        doc.layers.push(wrapped(caps(text("Condition", (cx + 30.0, cy + 620.0, cw - 60.0, 140.0), &b("condition"), DISPLAY, 48.0, Weight::Black, "#FFFFFF", Align::Center), 1.0)).with_anim(AnimKind::Rise, 0.7, 0.45));
+        // Between the bottom corner motifs.
+        doc.layers.push(text("Station", (150.0, 1000.0, 780.0, 36.0), "{{station}}", BODY, 26.0, Weight::Bold, "#FFFFFF", Align::Center).with_anim(AnimKind::Fade, 0.8, 0.4));
+        doc.layers.push(text("Source", (150.0, 1038.0, 780.0, 34.0), &b("source"), BODY, 20.0, Weight::Regular, "#C9D2E0", Align::Center).with_anim(AnimKind::Fade, 0.8, 0.4));
+    }
+    doc.look = "modern".into();
+    doc.duration = 8.0;
+    Some(doc)
+}
+
 /// Weather Alert Day: a bold red card for a day with a real severe weather risk.
 pub fn alert_day(day: u8) -> GraphicDoc {
     let p = format!("alertday{day}");

@@ -158,7 +158,6 @@ pub(super) fn bind(b: &mut Bindings) {
         b.set(&format!("set.relief.{field}"), MISSING);
     }
 }
-#[cfg(test)]
 pub(super) fn sample(d: &mut GraphicDoc) {
     if !d
         .template

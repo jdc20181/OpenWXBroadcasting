@@ -27,6 +27,8 @@ impl OutputView {
         window.focus(&focus, cx);
         let subscriptions = vec![
             cx.observe(&frames, |_, _, cx| cx.notify()),
+            // CWXB-125: the Program window reopens on the same monitor and size.
+            cx.observe_window_bounds(window, |_, window, cx| crate::window_places::remember("output", window, cx)),
             // Closing the output window ends the presentation: the main window must not keep
             // showing OUTPUT ON with a show still "on air".
             cx.on_release(|this, cx| {
@@ -52,6 +54,24 @@ impl OutputView {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let chord = crate::shortcuts::chord(&event.keystroke);
+        match crate::shortcuts::action_for(&self.app.read(cx).settings.shortcuts, &chord) {
+            Some("next") => {
+                self.app.update(cx, |s, cx| {
+                    s.next_scene();
+                    cx.notify();
+                });
+                return;
+            }
+            Some("prev") => {
+                self.app.update(cx, |s, cx| {
+                    s.prev_scene();
+                    cx.notify();
+                });
+                return;
+            }
+            _ => {}
+        }
         match event.keystroke.key.as_str() {
             "f" | "f11" => window.toggle_fullscreen(),
             "escape" => {
@@ -59,11 +79,11 @@ impl OutputView {
                     window.toggle_fullscreen();
                 }
             }
-            "space" | "right" | "pagedown" => self.app.update(cx, |s, cx| {
+            "right" | "pagedown" => self.app.update(cx, |s, cx| {
                 s.next_scene();
                 cx.notify();
             }),
-            "left" | "pageup" => self.app.update(cx, |s, cx| {
+            "pageup" => self.app.update(cx, |s, cx| {
                 s.prev_scene();
                 cx.notify();
             }),

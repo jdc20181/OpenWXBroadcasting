@@ -610,7 +610,6 @@ pub(super) fn build(key: &str) -> Option<GraphicDoc> {
     }
     Some(d)
 }
-#[cfg(test)]
 pub(super) fn sample(d: &mut GraphicDoc) {
     if !KEYS.iter().any(|k| Some(*k) == d.template.as_deref()) {
         return;

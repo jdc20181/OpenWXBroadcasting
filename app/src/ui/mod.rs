@@ -35,27 +35,33 @@ use std::{cell::Cell, rc::Rc};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 // ---- Palette ----------------------------------------------------------------------------------
-// Calm graphite neutrals and one soft blue accent, like a desktop production tool. The brand
-// cyan is only for the OpenWX wordmark; on-air graphics use the broadcast theme instead.
-pub const BG: u32 = 0x121418;
-pub const PANEL: u32 = 0x181B20;
-pub const PANEL_2: u32 = 0x1D2026;
-pub const RAISED: u32 = 0x24282F;
-pub const HOVER: u32 = 0x2C3139;
-pub const BORDER: u32 = 0x2B2F37;
-pub const TEXT: u32 = 0xE4E6EA;
-pub const MUTED: u32 = 0x9AA0AB;
-pub const DIM: u32 = 0x666C77;
-/// UI accent (selection, primary actions). Named for history; it is a soft blue now.
-pub const CYAN: u32 = 0x5B93EE;
-pub const CYAN_DIM: u32 = 0x22324D;
-/// Brand cyan for the wordmark only.
-pub const BRAND: u32 = 0x2ED3F3;
-/// Text on an accent fill.
-pub const ON_ACCENT: u32 = 0xFFFFFF;
+// OpenWX navy with clearly separated levels (window < panel < card < button < hover), so panels,
+// controls and selections read apart at a glance. The accent is the logo orange (docs/themes.md):
+// primary buttons, selected chips, switches. On-air graphics use the broadcast theme instead.
+pub const BG: u32 = 0x0D1118;
+pub const PANEL: u32 = 0x161C26;
+pub const PANEL_2: u32 = 0x1E2532;
+pub const RAISED: u32 = 0x2A3343;
+pub const HOVER: u32 = 0x374256;
+pub const BORDER: u32 = 0x3A4558;
+pub const TEXT: u32 = 0xF2F4F7;
+pub const MUTED: u32 = 0xB3BBC8;
+pub const DIM: u32 = 0x8590A2;
+/// UI accent (selection, primary actions): the OpenWX logo orange. Named for history.
+pub const CYAN: u32 = 0xEE7D14;
+/// Selected-chip fill: a deep orange that keeps white text readable.
+pub const CYAN_DIM: u32 = 0x5A2E08;
+/// OpenWX logo orange ("WX"), from the owner's artwork.
+pub const BRAND: u32 = 0xEE7D14;
+/// Text on an accent fill (navy on orange reads far better than white).
+pub const ON_ACCENT: u32 = 0x10151D;
 pub const RED: u32 = 0xE0484B;
-pub const AMBER: u32 = 0xE9A23B;
+/// Warnings: a yellow-gold, kept clear of the orange accent.
+pub const AMBER: u32 = 0xF2C230;
 pub const GREEN: u32 = 0x45C483;
+/// Informational blue (data badges, links), distinct from the accent.
+#[allow(dead_code)]
+pub const INFO: u32 = 0x5B9BF0;
 
 pub const UI_FONT: &str = "Segoe UI";
 pub const DISPLAY_FONT: &str = "Bahnschrift";
@@ -85,10 +91,10 @@ pub fn apply_component_theme(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     let h = |hex: u32| -> Hsla { rgb(hex).into() };
     let theme = Theme::global_mut(cx);
-    theme.background = h(0x0E131E);
+    theme.background = h(BG);
     theme.foreground = h(TEXT);
     theme.border = h(BORDER);
-    theme.input = h(0x34405A);
+    theme.input = h(0x4A5670);
     theme.ring = h(CYAN);
     theme.caret = h(CYAN);
     theme.primary = h(CYAN);
@@ -104,7 +110,7 @@ pub fn apply_component_theme(cx: &mut App) {
 
 
 
-    theme.title_bar = h(0x0F1114);
+    theme.title_bar = h(0x0A0D13);
     theme.title_bar_border = h(BORDER);
     theme.font_family = UI_FONT.into();
     theme.font_size = px(13.);
@@ -268,11 +274,11 @@ fn button_base(
 }
 
 pub fn button(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
-    button_base(id, text, RAISED, BORDER, TEXT, HOVER)
+    button_base(id, text, RAISED, 0x4A5670, TEXT, HOVER)
 }
 
 pub fn button_primary(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
-    button_base(id, text, CYAN, CYAN, ON_ACCENT, 0x74A5F2).font_weight(FontWeight::SEMIBOLD)
+    button_base(id, text, CYAN, CYAN, ON_ACCENT, 0xF59A44).font_weight(FontWeight::SEMIBOLD)
 }
 
 pub fn button_danger(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
@@ -329,15 +335,15 @@ pub fn chip(id: impl Into<ElementId>, text: impl Into<SharedString>, active: boo
         .border_1()
         .when(active, |d| {
             d.bg(c(CYAN_DIM))
-                .border_color(ca(CYAN, 0.7))
+                .border_color(c(CYAN))
                 .text_color(c(0xFFFFFF))
                 .font_weight(FontWeight::SEMIBOLD)
         })
         .when(!active, |d| {
-            d.bg(c(PANEL_2))
+            d.bg(c(RAISED))
                 .border_color(c(BORDER))
-                .text_color(c(MUTED))
-                .hover(|s| s.bg(c(HOVER)).text_color(c(TEXT)))
+                .text_color(c(TEXT))
+                .hover(|s| s.bg(c(HOVER)).text_color(c(0xFFFFFF)))
         })
         .child(text.into())
 }
@@ -502,8 +508,17 @@ pub fn kv(label_text: impl Into<SharedString>, value: impl Into<SharedString>) -
         .child(div().text_size(px(13.)).text_color(c(TEXT)).child(value.into()))
 }
 
-/// The OPEN|WX wordmark with a subtitle, following the OpenWX logo.
+/// The owner's OpenWX logo (OPEN in white, WX in orange, BROADCASTING under it) at `height` px.
+pub fn logo(height: f32) -> Div {
+    let path = if height > 40. { icons::LOGO_LARGE } else { icons::LOGO_SMALL };
+    div().flex_shrink_0().child(img(path).h(px(height)).w(px(height * icons::LOGO_ASPECT)).object_fit(ObjectFit::Contain))
+}
+
+/// The OPEN|WX wordmark. With "BROADCASTING" as the subtitle it is the owner's logo image.
 pub fn wordmark(size: f32, subtitle: Option<&str>) -> Div {
+    if subtitle == Some("BROADCASTING") {
+        return logo(size * 1.5);
+    }
     col()
         .gap(px(0.))
         .child(

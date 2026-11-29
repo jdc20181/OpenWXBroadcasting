@@ -43,6 +43,7 @@ mod mesoscale;
 mod observed;
 mod reference;
 mod report_feed;
+mod report_archive;
 mod river_crest;
 mod nwps_gauges;
 mod safety;
@@ -78,6 +79,8 @@ mod arcgis_geometry;
 mod fire_weather;
 mod relief;
 mod social_alert;
+mod samples;
+pub(crate) use samples::sample;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -87,6 +90,13 @@ mod tornado;
 mod quakes;
 mod tornado_history;
 mod tornado_monthly;
+mod year_compare;
+mod climate_history;
+mod farm_cards;
+mod event_forecasts;
+mod social_promo;
+mod show_open;
+mod run_trend;
 mod winter_alerts;
 
 /// Catalog sets in picker order. Keys are unique across the app and use the `set_` prefix.
@@ -12516,6 +12526,151 @@ pub const TEMPLATES: &[TemplateInfo] = &[
     TemplateInfo { key: "set_quake_safety", name: "Earthquake Safety: Drop, Cover, Hold On", category: "Earthquakes", description: "What to do when the ground shakes (USGS / FEMA Ready.gov). No live data." },
     TemplateInfo { key: "set_catalog__g02912", name: "Wind chill chart / Full screen", category: "Safety and preparedness", description: "Published NWS educational reference table." },
     TemplateInfo { key: "set_catalog__g04612", name: "Heat index chart / Full screen", category: "Heat", description: "Published NWS educational reference table." },
+    TemplateInfo { key: "set_yearcmp__tornado_ytd_state", name: "Tornadoes Year to Date / State / 16:9", category: "Tornado", description: "This year so far against the average and the record by the same date, with a cumulative chart. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_ytd_state_square", name: "Tornadoes Year to Date / State / Square", category: "Tornado", description: "This year so far against the average and the record by the same date, with a cumulative chart. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_ytd_state_portrait", name: "Tornadoes Year to Date / State / Portrait", category: "Tornado", description: "This year so far against the average and the record by the same date, with a cumulative chart. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_ytd_national", name: "Tornadoes Year to Date / National / 16:9", category: "Tornado", description: "This year so far against the average and the record by the same date, with a cumulative chart. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_ytd_national_square", name: "Tornadoes Year to Date / National / Square", category: "Tornado", description: "This year so far against the average and the record by the same date, with a cumulative chart. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_ytd_national_portrait", name: "Tornadoes Year to Date / National / Portrait", category: "Tornado", description: "This year so far against the average and the record by the same date, with a cumulative chart. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_top10_state", name: "Tornadoes Top 10 Years / State / 16:9", category: "Tornado", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_top10_state_square", name: "Tornadoes Top 10 Years / State / Square", category: "Tornado", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_top10_state_portrait", name: "Tornadoes Top 10 Years / State / Portrait", category: "Tornado", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_top10_national", name: "Tornadoes Top 10 Years / National / 16:9", category: "Tornado", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_top10_national_square", name: "Tornadoes Top 10 Years / National / Square", category: "Tornado", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_top10_national_portrait", name: "Tornadoes Top 10 Years / National / Portrait", category: "Tornado", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_pace_state", name: "Tornadoes On Pace For / State / 16:9", category: "Tornado", description: "This year so far plus an average rest of year, and where that would rank. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_pace_state_square", name: "Tornadoes On Pace For / State / Square", category: "Tornado", description: "This year so far plus an average rest of year, and where that would rank. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_pace_state_portrait", name: "Tornadoes On Pace For / State / Portrait", category: "Tornado", description: "This year so far plus an average rest of year, and where that would rank. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_pace_national", name: "Tornadoes On Pace For / National / 16:9", category: "Tornado", description: "This year so far plus an average rest of year, and where that would rank. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_pace_national_square", name: "Tornadoes On Pace For / National / Square", category: "Tornado", description: "This year so far plus an average rest of year, and where that would rank. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_pace_national_portrait", name: "Tornadoes On Pace For / National / Portrait", category: "Tornado", description: "This year so far plus an average rest of year, and where that would rank. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_record_state", name: "Tornadoes vs the Record / State / 16:9", category: "Tornado", description: "Record / near-record status card: rank by this date, record year, difference from average. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_record_state_square", name: "Tornadoes vs the Record / State / Square", category: "Tornado", description: "Record / near-record status card: rank by this date, record year, difference from average. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_record_state_portrait", name: "Tornadoes vs the Record / State / Portrait", category: "Tornado", description: "Record / near-record status card: rank by this date, record year, difference from average. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_record_national", name: "Tornadoes vs the Record / National / 16:9", category: "Tornado", description: "Record / near-record status card: rank by this date, record year, difference from average. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_record_national_square", name: "Tornadoes vs the Record / National / Square", category: "Tornado", description: "Record / near-record status card: rank by this date, record year, difference from average. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_record_national_portrait", name: "Tornadoes vs the Record / National / Portrait", category: "Tornado", description: "Record / near-record status card: rank by this date, record year, difference from average. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_analog_state", name: "Tornadoes Similar Years / State / 16:9", category: "Tornado", description: "The three years closest to this year by this date, side by side, with how each finished. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_analog_state_square", name: "Tornadoes Similar Years / State / Square", category: "Tornado", description: "The three years closest to this year by this date, side by side, with how each finished. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_analog_state_portrait", name: "Tornadoes Similar Years / State / Portrait", category: "Tornado", description: "The three years closest to this year by this date, side by side, with how each finished. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_analog_national", name: "Tornadoes Similar Years / National / 16:9", category: "Tornado", description: "The three years closest to this year by this date, side by side, with how each finished. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_analog_national_square", name: "Tornadoes Similar Years / National / Square", category: "Tornado", description: "The three years closest to this year by this date, side by side, with how each finished. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_analog_national_portrait", name: "Tornadoes Similar Years / National / Portrait", category: "Tornado", description: "The three years closest to this year by this date, side by side, with how each finished. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_monthly_state", name: "Tornadoes Month by Month / State / 16:9", category: "Tornado", description: "This year's months as a line over the 1991–2020 monthly averages. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_monthly_state_square", name: "Tornadoes Month by Month / State / Square", category: "Tornado", description: "This year's months as a line over the 1991–2020 monthly averages. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_monthly_state_portrait", name: "Tornadoes Month by Month / State / Portrait", category: "Tornado", description: "This year's months as a line over the 1991–2020 monthly averages. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_monthly_national", name: "Tornadoes Month by Month / National / 16:9", category: "Tornado", description: "This year's months as a line over the 1991–2020 monthly averages. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_monthly_national_square", name: "Tornadoes Month by Month / National / Square", category: "Tornado", description: "This year's months as a line over the 1991–2020 monthly averages. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__tornado_monthly_national_portrait", name: "Tornadoes Month by Month / National / Portrait", category: "Tornado", description: "This year's months as a line over the 1991–2020 monthly averages. SPC archive + preliminary NWS reports." },
+    TemplateInfo { key: "set_yearcmp__rain_ytd_local", name: "Rainfall Year to Date / Home Station / 16:9", category: "Climate", description: "This year so far against the average and the record by the same date, with a cumulative chart. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_ytd_local_square", name: "Rainfall Year to Date / Home Station / Square", category: "Climate", description: "This year so far against the average and the record by the same date, with a cumulative chart. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_ytd_local_portrait", name: "Rainfall Year to Date / Home Station / Portrait", category: "Climate", description: "This year so far against the average and the record by the same date, with a cumulative chart. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_top10_local", name: "Rainfall Top 10 Years / Home Station / 16:9", category: "Climate", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_top10_local_square", name: "Rainfall Top 10 Years / Home Station / Square", category: "Climate", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_top10_local_portrait", name: "Rainfall Top 10 Years / Home Station / Portrait", category: "Climate", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_pace_local", name: "Rainfall On Pace For / Home Station / 16:9", category: "Climate", description: "This year so far plus an average rest of year, and where that would rank. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_pace_local_square", name: "Rainfall On Pace For / Home Station / Square", category: "Climate", description: "This year so far plus an average rest of year, and where that would rank. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_pace_local_portrait", name: "Rainfall On Pace For / Home Station / Portrait", category: "Climate", description: "This year so far plus an average rest of year, and where that would rank. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_record_local", name: "Rainfall vs the Record / Home Station / 16:9", category: "Climate", description: "Record / near-record status card: rank by this date, record year, difference from average. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_record_local_square", name: "Rainfall vs the Record / Home Station / Square", category: "Climate", description: "Record / near-record status card: rank by this date, record year, difference from average. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_record_local_portrait", name: "Rainfall vs the Record / Home Station / Portrait", category: "Climate", description: "Record / near-record status card: rank by this date, record year, difference from average. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_analog_local", name: "Rainfall Similar Years / Home Station / 16:9", category: "Climate", description: "The three years closest to this year by this date, side by side, with how each finished. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_analog_local_square", name: "Rainfall Similar Years / Home Station / Square", category: "Climate", description: "The three years closest to this year by this date, side by side, with how each finished. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_analog_local_portrait", name: "Rainfall Similar Years / Home Station / Portrait", category: "Climate", description: "The three years closest to this year by this date, side by side, with how each finished. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_monthly_local", name: "Rainfall Month by Month / Home Station / 16:9", category: "Climate", description: "This year's months as a line over the 1991–2020 monthly averages. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_monthly_local_square", name: "Rainfall Month by Month / Home Station / Square", category: "Climate", description: "This year's months as a line over the 1991–2020 monthly averages. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__rain_monthly_local_portrait", name: "Rainfall Month by Month / Home Station / Portrait", category: "Climate", description: "This year's months as a line over the 1991–2020 monthly averages. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__snow_ytd_local", name: "Snowfall Year to Date / Home Station / 16:9", category: "Climate", description: "This year so far against the average and the record by the same date, with a cumulative chart. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_ytd_local_square", name: "Snowfall Year to Date / Home Station / Square", category: "Climate", description: "This year so far against the average and the record by the same date, with a cumulative chart. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_ytd_local_portrait", name: "Snowfall Year to Date / Home Station / Portrait", category: "Climate", description: "This year so far against the average and the record by the same date, with a cumulative chart. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_top10_local", name: "Snowfall Top 10 Years / Home Station / 16:9", category: "Climate", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_top10_local_square", name: "Snowfall Top 10 Years / Home Station / Square", category: "Climate", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_top10_local_portrait", name: "Snowfall Top 10 Years / Home Station / Portrait", category: "Climate", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_pace_local", name: "Snowfall On Pace For / Home Station / 16:9", category: "Climate", description: "This year so far plus an average rest of year, and where that would rank. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_pace_local_square", name: "Snowfall On Pace For / Home Station / Square", category: "Climate", description: "This year so far plus an average rest of year, and where that would rank. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_pace_local_portrait", name: "Snowfall On Pace For / Home Station / Portrait", category: "Climate", description: "This year so far plus an average rest of year, and where that would rank. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_record_local", name: "Snowfall vs the Record / Home Station / 16:9", category: "Climate", description: "Record / near-record status card: rank by this date, record year, difference from average. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_record_local_square", name: "Snowfall vs the Record / Home Station / Square", category: "Climate", description: "Record / near-record status card: rank by this date, record year, difference from average. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_record_local_portrait", name: "Snowfall vs the Record / Home Station / Portrait", category: "Climate", description: "Record / near-record status card: rank by this date, record year, difference from average. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_analog_local", name: "Snowfall Similar Years / Home Station / 16:9", category: "Climate", description: "The three years closest to this year by this date, side by side, with how each finished. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_analog_local_square", name: "Snowfall Similar Years / Home Station / Square", category: "Climate", description: "The three years closest to this year by this date, side by side, with how each finished. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_analog_local_portrait", name: "Snowfall Similar Years / Home Station / Portrait", category: "Climate", description: "The three years closest to this year by this date, side by side, with how each finished. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_monthly_local", name: "Snowfall Month by Month / Home Station / 16:9", category: "Climate", description: "This year's months as a line over the 1991–2020 monthly averages. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_monthly_local_square", name: "Snowfall Month by Month / Home Station / Square", category: "Climate", description: "This year's months as a line over the 1991–2020 monthly averages. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__snow_monthly_local_portrait", name: "Snowfall Month by Month / Home Station / Portrait", category: "Climate", description: "This year's months as a line over the 1991–2020 monthly averages. NOAA ACIS station records (July–June seasons)." },
+    TemplateInfo { key: "set_yearcmp__heat90_ytd_local", name: "90° Days Year to Date / Home Station / 16:9", category: "Climate", description: "This year so far against the average and the record by the same date, with a cumulative chart. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_ytd_local_square", name: "90° Days Year to Date / Home Station / Square", category: "Climate", description: "This year so far against the average and the record by the same date, with a cumulative chart. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_ytd_local_portrait", name: "90° Days Year to Date / Home Station / Portrait", category: "Climate", description: "This year so far against the average and the record by the same date, with a cumulative chart. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_top10_local", name: "90° Days Top 10 Years / Home Station / 16:9", category: "Climate", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_top10_local_square", name: "90° Days Top 10 Years / Home Station / Square", category: "Climate", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_top10_local_portrait", name: "90° Days Top 10 Years / Home Station / Portrait", category: "Climate", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_pace_local", name: "90° Days On Pace For / Home Station / 16:9", category: "Climate", description: "This year so far plus an average rest of year, and where that would rank. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_pace_local_square", name: "90° Days On Pace For / Home Station / Square", category: "Climate", description: "This year so far plus an average rest of year, and where that would rank. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_pace_local_portrait", name: "90° Days On Pace For / Home Station / Portrait", category: "Climate", description: "This year so far plus an average rest of year, and where that would rank. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_record_local", name: "90° Days vs the Record / Home Station / 16:9", category: "Climate", description: "Record / near-record status card: rank by this date, record year, difference from average. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_record_local_square", name: "90° Days vs the Record / Home Station / Square", category: "Climate", description: "Record / near-record status card: rank by this date, record year, difference from average. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_record_local_portrait", name: "90° Days vs the Record / Home Station / Portrait", category: "Climate", description: "Record / near-record status card: rank by this date, record year, difference from average. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_analog_local", name: "90° Days Similar Years / Home Station / 16:9", category: "Climate", description: "The three years closest to this year by this date, side by side, with how each finished. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_analog_local_square", name: "90° Days Similar Years / Home Station / Square", category: "Climate", description: "The three years closest to this year by this date, side by side, with how each finished. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_analog_local_portrait", name: "90° Days Similar Years / Home Station / Portrait", category: "Climate", description: "The three years closest to this year by this date, side by side, with how each finished. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_monthly_local", name: "90° Days Month by Month / Home Station / 16:9", category: "Climate", description: "This year's months as a line over the 1991–2020 monthly averages. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_monthly_local_square", name: "90° Days Month by Month / Home Station / Square", category: "Climate", description: "This year's months as a line over the 1991–2020 monthly averages. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__heat90_monthly_local_portrait", name: "90° Days Month by Month / Home Station / Portrait", category: "Climate", description: "This year's months as a line over the 1991–2020 monthly averages. NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_ytd_local", name: "Growing Degree Days Year to Date / Home Station / 16:9", category: "Climate", description: "This year so far against the average and the record by the same date, with a cumulative chart. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_ytd_local_square", name: "Growing Degree Days Year to Date / Home Station / Square", category: "Climate", description: "This year so far against the average and the record by the same date, with a cumulative chart. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_ytd_local_portrait", name: "Growing Degree Days Year to Date / Home Station / Portrait", category: "Climate", description: "This year so far against the average and the record by the same date, with a cumulative chart. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_top10_local", name: "Growing Degree Days Top 10 Years / Home Station / 16:9", category: "Climate", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_top10_local_square", name: "Growing Degree Days Top 10 Years / Home Station / Square", category: "Climate", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_top10_local_portrait", name: "Growing Degree Days Top 10 Years / Home Station / Portrait", category: "Climate", description: "Top 10 years by this date with this year highlighted (added when outside the top 10). Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_pace_local", name: "Growing Degree Days On Pace For / Home Station / 16:9", category: "Climate", description: "This year so far plus an average rest of year, and where that would rank. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_pace_local_square", name: "Growing Degree Days On Pace For / Home Station / Square", category: "Climate", description: "This year so far plus an average rest of year, and where that would rank. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_pace_local_portrait", name: "Growing Degree Days On Pace For / Home Station / Portrait", category: "Climate", description: "This year so far plus an average rest of year, and where that would rank. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_record_local", name: "Growing Degree Days vs the Record / Home Station / 16:9", category: "Climate", description: "Record / near-record status card: rank by this date, record year, difference from average. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_record_local_square", name: "Growing Degree Days vs the Record / Home Station / Square", category: "Climate", description: "Record / near-record status card: rank by this date, record year, difference from average. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_record_local_portrait", name: "Growing Degree Days vs the Record / Home Station / Portrait", category: "Climate", description: "Record / near-record status card: rank by this date, record year, difference from average. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_analog_local", name: "Growing Degree Days Similar Years / Home Station / 16:9", category: "Climate", description: "The three years closest to this year by this date, side by side, with how each finished. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_analog_local_square", name: "Growing Degree Days Similar Years / Home Station / Square", category: "Climate", description: "The three years closest to this year by this date, side by side, with how each finished. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_analog_local_portrait", name: "Growing Degree Days Similar Years / Home Station / Portrait", category: "Climate", description: "The three years closest to this year by this date, side by side, with how each finished. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_monthly_local", name: "Growing Degree Days Month by Month / Home Station / 16:9", category: "Climate", description: "This year's months as a line over the 1991–2020 monthly averages. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_monthly_local_square", name: "Growing Degree Days Month by Month / Home Station / Square", category: "Climate", description: "This year's months as a line over the 1991–2020 monthly averages. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_yearcmp__gdd_monthly_local_portrait", name: "Growing Degree Days Month by Month / Home Station / Portrait", category: "Climate", description: "This year's months as a line over the 1991–2020 monthly averages. Base 50°F from Jan 1, NOAA ACIS station records." },
+    TemplateInfo { key: "set_climate__white_christmas", name: "White Christmas Odds / 16:9", category: "Climate", description: "Chance of 1 inch or more of snow on the ground on Dec 25, from every year at the home NOAA climate station, with the last 15 Christmases." },
+    TemplateInfo { key: "set_climate__white_christmas_square", name: "White Christmas Odds / Square", category: "Climate", description: "Chance of 1 inch or more of snow on the ground on Dec 25, from every year at the home NOAA climate station, with the last 15 Christmases." },
+    TemplateInfo { key: "set_climate__white_christmas_portrait", name: "White Christmas Odds / Portrait", category: "Climate", description: "Chance of 1 inch or more of snow on the ground on Dec 25, from every year at the home NOAA climate station, with the last 15 Christmases." },
+    TemplateInfo { key: "set_climate__month_recap", name: "Last Month in Review / 16:9", category: "Climate", description: "Last month's average high and low, precipitation, snowfall and 90° days against 1991–2020, with each one's rank on record (NOAA ACIS)." },
+    TemplateInfo { key: "set_climate__month_recap_square", name: "Last Month in Review / Square", category: "Climate", description: "Last month's average high and low, precipitation, snowfall and 90° days against 1991–2020, with each one's rank on record (NOAA ACIS)." },
+    TemplateInfo { key: "set_climate__month_recap_portrait", name: "Last Month in Review / Portrait", category: "Climate", description: "Last month's average high and low, precipitation, snowfall and 90° days against 1991–2020, with each one's rank on record (NOAA ACIS)." },
+    TemplateInfo { key: "set_climate__season_recap", name: "Last Season in Review / 16:9", category: "Climate", description: "The last meteorological season against 1991–2020, with ranks on record (NOAA ACIS)." },
+    TemplateInfo { key: "set_climate__season_recap_square", name: "Last Season in Review / Square", category: "Climate", description: "The last meteorological season against 1991–2020, with ranks on record (NOAA ACIS)." },
+    TemplateInfo { key: "set_climate__season_recap_portrait", name: "Last Season in Review / Portrait", category: "Climate", description: "The last meteorological season against 1991–2020, with ranks on record (NOAA ACIS)." },
+    TemplateInfo { key: "set_climate__year_review", name: "The Year in Review / 16:9", category: "Climate", description: "Last year against 1991–2020, with ranks on record (NOAA ACIS)." },
+    TemplateInfo { key: "set_climate__year_review_square", name: "The Year in Review / Square", category: "Climate", description: "Last year against 1991–2020, with ranks on record (NOAA ACIS)." },
+    TemplateInfo { key: "set_climate__year_review_portrait", name: "The Year in Review / Portrait", category: "Climate", description: "Last year against 1991–2020, with ranks on record (NOAA ACIS)." },
+    TemplateInfo { key: "set_farm__spray_window", name: "Spray Window Forecast / 16:9", category: "Agriculture", description: "Good spraying hours in the next 48 (daylight, 45-85°F, wind 3-10 mph, dry for 4 hours after) from the NWS hourly forecast for home." },
+    TemplateInfo { key: "set_farm__spray_window_square", name: "Spray Window Forecast / Square", category: "Agriculture", description: "Good spraying hours in the next 48 (daylight, 45-85°F, wind 3-10 mph, dry for 4 hours after) from the NWS hourly forecast for home." },
+    TemplateInfo { key: "set_farm__spray_window_portrait", name: "Spray Window Forecast / Portrait", category: "Agriculture", description: "Good spraying hours in the next 48 (daylight, 45-85°F, wind 3-10 mph, dry for 4 hours after) from the NWS hourly forecast for home." },
+    TemplateInfo { key: "set_farm__livestock_heat", name: "Livestock Heat Stress / 16:9", category: "Agriculture", description: "Daily peak temperature-humidity index and Livestock Weather Safety Index category from the NOAA model grid at home." },
+    TemplateInfo { key: "set_farm__livestock_heat_square", name: "Livestock Heat Stress / Square", category: "Agriculture", description: "Daily peak temperature-humidity index and Livestock Weather Safety Index category from the NOAA model grid at home." },
+    TemplateInfo { key: "set_farm__livestock_heat_portrait", name: "Livestock Heat Stress / Portrait", category: "Agriculture", description: "Daily peak temperature-humidity index and Livestock Weather Safety Index category from the NOAA model grid at home." },
+    TemplateInfo { key: "set_event__football", name: "Friday Night Football Forecast / 16:9", category: "School and community", description: "Kickoff, halftime and final-whistle forecast for this Friday at home (NWS hourly), with what to wear." },
+    TemplateInfo { key: "set_event__football_square", name: "Friday Night Football Forecast / Square", category: "School and community", description: "Kickoff, halftime and final-whistle forecast for this Friday at home (NWS hourly), with what to wear." },
+    TemplateInfo { key: "set_event__football_portrait", name: "Friday Night Football Forecast / Portrait", category: "School and community", description: "Kickoff, halftime and final-whistle forecast for this Friday at home (NWS hourly), with what to wear." },
+    TemplateInfo { key: "set_event__sunday_morning", name: "Sunday Morning Forecast / 16:9", category: "School and community", description: "Early service, late morning and noon forecast for this Sunday at home (NWS hourly), with what to wear." },
+    TemplateInfo { key: "set_event__sunday_morning_square", name: "Sunday Morning Forecast / Square", category: "School and community", description: "Early service, late morning and noon forecast for this Sunday at home (NWS hourly), with what to wear." },
+    TemplateInfo { key: "set_event__sunday_morning_portrait", name: "Sunday Morning Forecast / Portrait", category: "School and community", description: "Early service, late morning and noon forecast for this Sunday at home (NWS hourly), with what to wear." },
+    TemplateInfo { key: "set_event__school_bus", name: "School Bus Forecast / 16:9", category: "School and community", description: "Early pickup, morning bus and afternoon bus forecast for the next school day at home (NWS hourly), with what to wear." },
+    TemplateInfo { key: "set_event__school_bus_square", name: "School Bus Forecast / Square", category: "School and community", description: "Early pickup, morning bus and afternoon bus forecast for the next school day at home (NWS hourly), with what to wear." },
+    TemplateInfo { key: "set_event__school_bus_portrait", name: "School Bus Forecast / Portrait", category: "School and community", description: "Early pickup, morning bus and afternoon bus forecast for the next school day at home (NWS hourly), with what to wear." },
+    TemplateInfo { key: "set_promo__live_now", name: "Live Now Promo / 16:9", category: "Viewer and social", description: "LIVE NOW badge with the top alert at home (or today's forecast) as the headline, and your YouTube live link." },
+    TemplateInfo { key: "set_promo__live_now_square", name: "Live Now Promo / Square", category: "Viewer and social", description: "LIVE NOW badge with the top alert at home (or today's forecast) as the headline, and your YouTube live link." },
+    TemplateInfo { key: "set_promo__live_now_portrait", name: "Live Now Promo / Portrait", category: "Viewer and social", description: "LIVE NOW badge with the top alert at home (or today's forecast) as the headline, and your YouTube live link." },
+    TemplateInfo { key: "set_promo__youtube_thumbnail", name: "YouTube Thumbnail", category: "Viewer and social", description: "Huge headline (top alert at home, or today's forecast), the station name and current conditions, sized for a YouTube thumbnail." },
+    TemplateInfo { key: "set_headlines", name: "Today's Headlines / 16:9", category: "Station, branding and show", description: "Top alert at home (or none in effect), then today, tonight and the next period from the NWS forecast." },
+    TemplateInfo { key: "set_headlines__square", name: "Today's Headlines / Square", category: "Station, branding and show", description: "Top alert at home (or none in effect), then today, tonight and the next period from the NWS forecast." },
+    TemplateInfo { key: "set_headlines__portrait", name: "Today's Headlines / Portrait", category: "Station, branding and show", description: "Top alert at home (or none in effect), then today, tonight and the next period from the NWS forecast." },
+    TemplateInfo { key: "set_run_trend", name: "Run-to-Run Trend / 16:9", category: "Model output maps", description: "How the last model runs changed tomorrow's snow, rain and high at home: latest value, trending up / down / steady, and a chart of each run." },
+    TemplateInfo { key: "set_run_trend__square", name: "Run-to-Run Trend / Square", category: "Model output maps", description: "How the last model runs changed tomorrow's snow, rain and high at home: latest value, trending up / down / steady, and a chart of each run." },
+    TemplateInfo { key: "set_run_trend__portrait", name: "Run-to-Run Trend / Portrait", category: "Model output maps", description: "How the last model runs changed tomorrow's snow, rain and high at home: latest value, trending up / down / steady, and a chart of each run." },
 ];
 
 /// Build a set template by key (None for keys this module does not own).
@@ -12533,7 +12688,7 @@ pub fn build(key: &str) -> Option<GraphicDoc> {
         "set_holiday_countdown" => reference::countdown(None),
         "set_holiday_countdown__portrait" => reference::countdown(Some(true)),
         "set_holiday_countdown__square" => reference::countdown(Some(false)),
-        _ => catalog_completion::build(key).or_else(|| catalog_model_graphics::build(key)).or_else(|| community_feature_cards::build(key)).or_else(|| producer_story_cards::build(key)).or_else(|| multi_day_forecast_cards::build(key)).or_else(|| season_countdown_cards::build(key)).or_else(|| forecast_editor_cards::build(key)).or_else(|| viewer_cards::build(key)).or_else(|| show_ident::build(key)).or_else(|| show_schedule::build(key)).or_else(|| sponsor_cards::build(key)).or_else(|| model_maps::build(key)).or_else(|| weather_word::build(key)).or_else(|| town_forecast_maps::build(key)).or_else(|| spc_outlook::build(key)).or_else(|| qpf::build(key)).or_else(|| hourly_charts::build(key)).or_else(|| city_forecast::build(key)).or_else(|| five_day::build(key)).or_else(|| holiday_forecast::build(key)).or_else(|| road_closures::build(key)).or_else(|| weather_ticker::build(key)).or_else(|| fire_weather::build(key)).or_else(|| relief::build(key)).or_else(|| forecast_packaging::build(key)).or_else(|| cpc::build(key)).or_else(|| heat_risk::build(key)).or_else(|| social_alert::build(key)).or_else(|| social_forecast::build(key)).or_else(|| show::build(key)).or_else(|| river_crest::build(key)).or_else(|| tornado_monthly::build(key)).or_else(|| mesoscale::build(key)).or_else(|| shelter::build(key))
+        _ => catalog_completion::build(key).or_else(|| catalog_model_graphics::build(key)).or_else(|| community_feature_cards::build(key)).or_else(|| producer_story_cards::build(key)).or_else(|| multi_day_forecast_cards::build(key)).or_else(|| season_countdown_cards::build(key)).or_else(|| forecast_editor_cards::build(key)).or_else(|| viewer_cards::build(key)).or_else(|| show_ident::build(key)).or_else(|| show_schedule::build(key)).or_else(|| sponsor_cards::build(key)).or_else(|| model_maps::build(key)).or_else(|| weather_word::build(key)).or_else(|| town_forecast_maps::build(key)).or_else(|| spc_outlook::build(key)).or_else(|| qpf::build(key)).or_else(|| hourly_charts::build(key)).or_else(|| city_forecast::build(key)).or_else(|| five_day::build(key)).or_else(|| holiday_forecast::build(key)).or_else(|| road_closures::build(key)).or_else(|| weather_ticker::build(key)).or_else(|| fire_weather::build(key)).or_else(|| relief::build(key)).or_else(|| forecast_packaging::build(key)).or_else(|| cpc::build(key)).or_else(|| heat_risk::build(key)).or_else(|| social_alert::build(key)).or_else(|| social_forecast::build(key)).or_else(|| show::build(key)).or_else(|| river_crest::build(key)).or_else(|| tornado_monthly::build(key)).or_else(|| mesoscale::build(key)).or_else(|| shelter::build(key)).or_else(|| year_compare::build(key)).or_else(|| climate_history::build(key)).or_else(|| farm_cards::build(key)).or_else(|| event_forecasts::build(key)).or_else(|| social_promo::build(key)).or_else(|| show_open::build(key)).or_else(|| run_trend::build(key))
             .or_else(|| safety::build(key))
             .or_else(|| cold::build(key))
             .or_else(|| comparison::build(key))
@@ -12550,9 +12705,13 @@ pub fn build(key: &str) -> Option<GraphicDoc> {
 /// `home` = the station's home point). Store results in this module; failures stay quiet here
 /// and show as missing data in the graphics.
 pub async fn refresh(home: crate::config::GeoView) {
+    catalog_completion::refresh_images(home).await;
     report_feed::refresh(home).await;
+    report_archive::refresh(home).await;
     mesoscale::refresh().await;
     tornado_history::refresh().await;
+    year_compare::refresh(home).await;
+    climate_history::refresh(home).await;
     dat_survey::refresh(home).await;
     river_crest::refresh(home).await;
     nwps_gauges::refresh(home).await;
@@ -12569,6 +12728,16 @@ pub async fn refresh(home: crate::config::GeoView) {
     fire_weather::refresh(home).await;
 }
 
+/// The "Data not available yet" default of a catalog binding nothing has set.
+pub fn catalog_default(key: &str) -> Option<&'static str> {
+    catalog_completion::default_binding(key)
+}
+
+/// A catalog graphic's payload (live marker or JSON) as table rows, for "Data as CSV".
+pub fn catalog_table(template: &str, raw: &str) -> Option<Vec<Vec<String>>> {
+    catalog_completion::table(template, raw)
+}
+
 /// Bindings the set templates use, added after the built-in ones.
 pub fn bind(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
     reference::bind(b);
@@ -12576,8 +12745,9 @@ pub fn bind(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
     show_ident::bind(b, settings);
     show_schedule::bind(b, settings);
     sponsor_cards::bind(b, settings);
-    catalog_completion::bind(b);
+    catalog_completion::bind(b, data, settings);
     catalog_model_graphics::bind(b, settings);
+    catalog_model_graphics::live_bind(b, data, settings);
     community_feature_cards::bind(b);
     producer_story_cards::bind(b, settings);
     multi_day_forecast_cards::bind(b, settings);
@@ -12609,6 +12779,13 @@ pub fn bind(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
     tornado_history::bind(b,settings);
     dat_survey::bind(b, settings);
     tornado_monthly::bind(b,settings);
+    year_compare::bind(b, settings);
+    climate_history::bind(b, settings);
+    farm_cards::bind(b, data, settings);
+    event_forecasts::bind(b, data, settings);
+    social_promo::bind(b, data, settings);
+    show_open::bind(b, data, settings);
+    run_trend::bind(b, data, settings);
     mesoscale::bind(b, settings);
     shelter::bind(b, data, settings);
     comparison::bind(b, data, settings);

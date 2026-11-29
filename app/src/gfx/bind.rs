@@ -11,11 +11,24 @@ use crate::{
     map::geo::compass,
 };
 
-#[derive(Clone, Debug, Default)]
+/// The value table is shared between copies: copying a full table (tens of thousands of values)
+/// costs nothing, and a value set on a copy (radar frame time, preview data, a graphic's own
+/// overrides) goes into that copy's small `over` table instead of copying everything.
+#[derive(Debug, Default)]
 pub struct Bindings {
-    values: BTreeMap<String, String>,
+    values: std::sync::Arc<BTreeMap<String, String>>,
+    over: BTreeMap<String, String>,
+    /// `values` with `over` laid on top, made the first time someone asks for the whole table.
+    merged: std::sync::OnceLock<BTreeMap<String, String>>,
     /// Numeric series for chart layers: key -> (label, value) points.
-    series: BTreeMap<String, Vec<(String, f32)>>,
+    series: std::sync::Arc<BTreeMap<String, Vec<(String, f32)>>>,
+}
+
+impl Clone for Bindings {
+    fn clone(&self) -> Self {
+        // The merged table is cheap to make again and expensive to copy.
+        Bindings { values: self.values.clone(), over: self.over.clone(), merged: std::sync::OnceLock::new(), series: self.series.clone() }
+    }
 }
 
 /// Built-in transparent wordmark, resolved only by Image layers.
@@ -31,6 +44,10 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("sponsor", "Sponsor name"),
     ("sponsor_line", "Sponsor line, e.g. Brought to you by …"),
     ("sponsor_logo", "Sponsor logo (use as an Image layer's media)"),
+    ("presenter_name", "Presenter name (Settings > Branding)"),
+    ("presenter_title", "Presenter title, e.g. Meteorologist"),
+    ("presenter_bio", "Presenter short bio"),
+    ("presenter_photo", "Presenter photo (use as an Image layer's media)"),
     ("location", "Home location label"),
     ("time", "Current time"),
     ("date", "Current date"),
@@ -113,6 +130,53 @@ fn short_time(iso: &str, clock_24h: bool) -> String {
 }
 
 impl Bindings {
+    /// The same table as [`Bindings::build`], built once per data snapshot, settings, radar frame
+    /// and clock minute and shared after that. Building it takes tens of milliseconds (thousands
+    /// of graphic values), which is more than a whole frame at 30 fps, so the compositor and the
+    /// studios ask for this instead of rebuilding it every frame. Values with a clock in them
+    /// (time, countdowns) are minute-resolution, so nothing on air goes stale.
+    pub fn shared(data: &std::sync::Arc<WxSnapshot>, settings: &Settings, radar_time: Option<i64>, palette: &str) -> std::sync::Arc<Bindings> {
+        use std::sync::{Arc, Mutex};
+        struct Entry {
+            data: Arc<WxSnapshot>,
+            settings: Settings,
+            radar_time: Option<i64>,
+            palette: String,
+            minute: i64,
+            bindings: Arc<Bindings>,
+        }
+        static SHARED: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+        let minute = Local::now().timestamp().div_euclid(60);
+        let hit = |e: &Entry| Arc::ptr_eq(&e.data, data) && e.minute == minute && e.radar_time == radar_time && e.palette == palette && e.settings == *settings;
+        // The same table for another radar frame or palette only differs in those two values.
+        let sibling = |e: &Entry| Arc::ptr_eq(&e.data, data) && e.minute == minute && e.settings == *settings;
+        let (found, base) = SHARED.lock().ok().map_or((None, None), |cache| {
+            (cache.iter().find(|e| hit(e)).map(|e| e.bindings.clone()), cache.iter().rev().find(|e| sibling(e)).map(|e| e.bindings.clone()))
+        });
+        if let Some(found) = found {
+            return found;
+        }
+        let bindings = Arc::new(match base {
+            Some(base) => {
+                let mut b = base.as_ref().clone();
+                b.set_radar(settings, radar_time, palette);
+                b
+            }
+            None => Bindings::build(data, settings, radar_time, palette),
+        });
+        if let Ok(mut cache) = SHARED.lock() {
+            // Drop entries for snapshots nobody else holds any more, past minutes, and the oldest
+            // beyond a handful (Program, Preview, a placed graphic and the studios).
+            cache.retain(|e| e.minute == minute && Arc::strong_count(&e.data) > 1);
+            if !cache.iter().any(|e| hit(e)) {
+                cache.push(Entry { data: data.clone(), settings: settings.clone(), radar_time, palette: palette.to_string(), minute, bindings: bindings.clone() });
+            }
+            let excess = cache.len().saturating_sub(6);
+            cache.drain(..excess);
+        }
+        bindings
+    }
+
     pub fn build(data: &WxSnapshot, settings: &Settings, radar_time: Option<i64>, palette: &str) -> Self {
         let mut b = Bindings::default();
         let units = settings.units;
@@ -132,6 +196,11 @@ impl Bindings {
             },
         );
         b.set("sponsor_logo", settings.sponsor_logo_media.as_deref().unwrap_or_default());
+        b.set("presenter_name", if settings.presenter_name.trim().is_empty() { "Your Name" } else { settings.presenter_name.trim() });
+        b.set("presenter_title", if settings.presenter_title.trim().is_empty() { "Meteorologist" } else { settings.presenter_title.trim() });
+        b.set("presenter_bio", settings.presenter_bio.trim());
+        // No presenter photo yet: the station logo stands in, so the card never has a hole.
+        b.set("presenter_photo", settings.presenter_photo_media.as_deref().or(settings.brand.logo_media.as_deref()).unwrap_or_default());
         // The station logo replaces the station name on graphics (Settings > Output) when set.
         b.set("station_logo", if settings.logo_on_graphics { settings.brand.logo_media.as_deref().unwrap_or_default() } else { "" });
         b.set("location", &settings.home_label);
@@ -324,21 +393,7 @@ impl Bindings {
             },
         );
 
-        b.set(
-            "radar.time",
-            &radar_time
-                .and_then(|t| DateTime::from_timestamp(t, 0))
-                .map(|t| {
-                    let local = t.with_timezone(&Local);
-                    if settings.clock_24h {
-                        local.format("%H:%M").to_string()
-                    } else {
-                        local.format("%-I:%M %p").to_string()
-                    }
-                })
-                .unwrap_or_else(|| "--".into()),
-        );
-        b.set("radar.palette", palette);
+        b.set_radar(settings, radar_time, palette);
 
         for day in &data.spc {
             let top = day
@@ -399,7 +454,7 @@ impl Bindings {
     }
 
     pub fn set_series(&mut self, key: &str, points: Vec<(String, f32)>) {
-        self.series.insert(key.to_string(), points);
+        std::sync::Arc::make_mut(&mut self.series).insert(key.to_string(), points);
     }
 
     pub fn series(&self, key: &str) -> Option<&[(String, f32)]> {
@@ -411,14 +466,44 @@ impl Bindings {
         self.series.range(prefix.to_string()..).take_while(|(k, _)| k.starts_with(prefix)).map(|(_, v)| v.iter().map(|p| p.1).collect()).collect()
     }
 
+    /// The radar frame's clock time and the radar palette code.
+    fn set_radar(&mut self, settings: &Settings, radar_time: Option<i64>, palette: &str) {
+        let time = radar_time
+            .and_then(|t| DateTime::from_timestamp(t, 0))
+            .map(|t| {
+                let local = t.with_timezone(&Local);
+                if settings.clock_24h {
+                    local.format("%H:%M").to_string()
+                } else {
+                    local.format("%-I:%M %p").to_string()
+                }
+            })
+            .unwrap_or_else(|| "--".into());
+        self.set("radar.time", &time);
+        self.set("radar.palette", palette);
+    }
+
     pub fn set(&mut self, key: &str, value: &str) {
-        self.values.insert(key.to_string(), value.to_string());
+        self.merged = std::sync::OnceLock::new();
+        match std::sync::Arc::get_mut(&mut self.values) {
+            // Our own table (while it's being built): write straight into it.
+            Some(values) => {
+                values.insert(key.to_string(), value.to_string());
+                self.over.remove(key);
+            }
+            // A table shared with other copies: keep the change to this copy.
+            None => {
+                self.over.insert(key.to_string(), value.to_string());
+            }
+        }
     }
 
     /// Same keys with every value transformed (preview modes: missing data, long text).
     pub fn map_values(&self, f: impl Fn(&str) -> String) -> Bindings {
         Bindings {
-            values: self.values.iter().map(|(k, v)| (k.clone(), f(v))).collect(),
+            values: std::sync::Arc::new(self.values().iter().map(|(k, v)| (k.clone(), f(v))).collect()),
+            over: BTreeMap::new(),
+            merged: std::sync::OnceLock::new(),
             series: if f("x").is_empty() { Default::default() } else { self.series.clone() },
         }
     }
@@ -441,11 +526,18 @@ impl Bindings {
 
     /// Every text binding (public data feed).
     pub fn values(&self) -> &BTreeMap<String, String> {
-        &self.values
+        if self.over.is_empty() {
+            return &self.values;
+        }
+        self.merged.get_or_init(|| {
+            let mut all = self.values.as_ref().clone();
+            all.extend(self.over.iter().map(|(k, v)| (k.clone(), v.clone())));
+            all
+        })
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.values.get(key).map(String::as_str)
+        self.over.get(key).or_else(|| self.values.get(key)).map(String::as_str).or_else(|| crate::gfx::sets::catalog_default(key))
     }
 
     /// Replace every `{{key}}` in `text`. Unknown keys render as "--".
@@ -491,7 +583,15 @@ fn countdown(target: &str, now: chrono::NaiveDateTime) -> Option<String> {
             n => plural(n, "day"),
         });
     }
-    let at = NaiveDateTime::parse_from_str(target, "%Y-%m-%d %H:%M").ok()?;
+    // "HH:MM" alone is that time today (tomorrow once it has passed): a show start time.
+    let at = match NaiveDateTime::parse_from_str(target, "%Y-%m-%d %H:%M") {
+        Ok(at) => at,
+        Err(_) => {
+            let time = chrono::NaiveTime::parse_from_str(target, "%H:%M").ok()?;
+            let today = now.date().and_time(time);
+            if today < now - chrono::Duration::minutes(10) { today + chrono::Duration::days(1) } else { today }
+        }
+    };
     let mins = (at - now).num_minutes();
     Some(match mins {
         ..=0 => "Now".to_string(),
@@ -499,6 +599,39 @@ fn countdown(target: &str, now: chrono::NaiveDateTime) -> Option<String> {
         60..=2879 => format!("{} h {} min", mins / 60, mins % 60),
         _ => plural(mins / 1440, "day"),
     })
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::Bindings;
+    use std::sync::Arc;
+
+    #[test]
+    fn shared_table_matches_a_fresh_build() {
+        let data = Arc::new(crate::data::WxSnapshot::default());
+        let settings = crate::config::Settings::default();
+        let a = Bindings::shared(&data, &settings, None, "twc");
+        let b = Bindings::shared(&data, &settings, None, "twc");
+        assert!(Arc::ptr_eq(&a, &b), "second ask reuses the table");
+        // Another radar frame patches only the radar values; everything else matches a build.
+        let t = Some(1_795_000_000);
+        let patched = Bindings::shared(&data, &settings, t, "classic");
+        let fresh = Bindings::build(&data, &settings, t, "classic");
+        for key in ["radar.time", "radar.palette", "station", "temp"] {
+            assert_eq!(patched.get(key), fresh.get(key), "{key}");
+        }
+        // The whole table (public feed, workflows) includes values set on a copy.
+        assert_eq!(patched.values(), fresh.values());
+        let mut copy = a.as_ref().clone();
+        copy.set("station", "Changed");
+        assert_eq!(copy.get("station"), Some("Changed"));
+        assert_eq!(copy.values().get("station").map(String::as_str), Some("Changed"));
+        assert_ne!(a.get("station"), Some("Changed"), "the shared table is untouched");
+        // Different settings never share a table.
+        let mut other = settings.clone();
+        other.station_name = "Other Station".into();
+        assert_eq!(Bindings::shared(&data, &other, None, "twc").get("station"), Some("Other Station"));
+    }
 }
 
 #[cfg(test)]
@@ -517,5 +650,17 @@ mod countdown_tests {
         assert_eq!(countdown("2026-11-18 09:00", now).as_deref(), Some("4 days"));
         assert_eq!(countdown("2026-11-14 08:00", now).as_deref(), Some("Now"));
         assert_eq!(countdown("next week", now), None);
+    }
+}
+
+#[cfg(test)]
+mod time_of_day_countdown {
+    #[test]
+    fn hh_mm_counts_to_today_then_tomorrow() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 11, 26).unwrap().and_hms_opt(18, 30, 0).unwrap();
+        assert_eq!(super::countdown("19:00", now).as_deref(), Some("30 min"));
+        assert_eq!(super::countdown("18:25", now).as_deref(), Some("Now"));
+        assert_eq!(super::countdown("08:00", now).as_deref(), Some("13 h 30 min"));
+        assert_eq!(super::countdown("25:00", now), None);
     }
 }

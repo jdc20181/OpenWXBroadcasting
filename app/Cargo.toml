@@ -1,6 +1,6 @@
 [package]
 name = "openwx-broadcaster"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 license-file = "../LICENSE"
 description = "OpenWX Broadcasting - broadcast weather radar, graphics and presentation studio for community weather stations"
@@ -68,6 +68,7 @@ rfd = "0.18"
 open = "5"
 tokio-tungstenite = "0.30.0"
 flate2 = "1.1"
+png = "0.18"
 geo = "0.33"
 rodio = "0.23"
 # Weather file decoding (GRIB2, NetCDF3/4, HDF5).
@@ -106,6 +107,8 @@ binaries = [
   { path = "openwx", main = false },
 ]
 resources = [{ src = "assets/music/abstraction", target = "assets/music/abstraction" }]
+# Double-clicking a show file opens it in OpenWX Broadcasting.
+file-associations = [{ extensions = ["openwxshow"], name = "OpenWX Show", description = "OpenWX Show", mime-type = "application/x-openwxshow", role = "editor" }]
 
 [package.metadata.packager.macos]
 minimum-system-version = "11.0"

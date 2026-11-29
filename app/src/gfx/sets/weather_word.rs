@@ -270,7 +270,6 @@ impl LayerIcon {
     }
 }
 
-#[cfg(test)]
 pub(super) fn sample(doc: &mut GraphicDoc) {
     let Some(s) = SPECS
         .iter()

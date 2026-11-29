@@ -19,7 +19,7 @@ Each release:
 1. Set the version in `Cargo.toml` and `app/Cargo.toml`, the build number in `app/BUILD_NUMBER`
    (`cargo run -p openwx-broadcaster --bin openwx-release -- bump`), and give the changelog's newest
    section its version heading. Commit and push.
-2. Push a tag that matches the version, e.g. `0.1.3` (or press **Run workflow** on the Release
+2. Push a tag that matches the version, e.g. `0.1.4` (or press **Run workflow** on the Release
    workflow in the Actions tab).
 3. Wait for the run to finish (about 1 to 2 hours; the three builds run side by side).
 4. Open **Releases**, check the draft, and press **Publish release**. Apps see the update from then on.

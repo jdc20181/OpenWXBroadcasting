@@ -517,6 +517,7 @@ impl MapStudio {
                 check("Title", l.show_title, live(|m| m.show_title = !m.show_title)),
                 check("Legend", l.show_legend, live(|m| m.show_legend = !m.show_legend)),
                 check("Clock", l.show_clock, live(|m| m.show_clock = !m.show_clock)),
+                check("Locator map", l.show_locator, live(|m| m.show_locator = !m.show_locator)),
                 check("Time box", l.show_timestamp, live(|m| m.show_timestamp = !m.show_timestamp)),
                 check("OpenWX watermark", l.shows_watermark(), live(|m| m.watermark_visible = Some(!m.shows_watermark()))),
                 check(if has_logo { "Station logo" } else { "Station logo (add one in Settings)" }, l.show_logo, live(|m| { m.watermark_visible = Some(m.shows_watermark()); m.show_logo = !m.show_logo; })),
@@ -681,7 +682,6 @@ impl MapStudio {
             check("Labels", l.labels, live(|m| m.labels = !m.labels)),
             check("Town labels", l.town_labels, live(|m| m.town_labels = !m.town_labels)),
             check("Highway shields", l.highways, live(|m| m.highways = !m.highways)),
-            check("Roads (INDOT)", l.roads, live(|m| m.roads = !m.roads)),
             MItem::Sep,
             MItem::Head("Observations"),
             check("Airport obs", l.metar_plots, live(|m| m.metar_plots = !m.metar_plots)),
@@ -1330,6 +1330,7 @@ impl MapStudio {
                     .child(rcheck("rb-oa-legend", "Legend", l.show_legend).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, _| s.update_live(|m| m.show_legend = !m.show_legend))))))
                 .child(stack()
                     .child(rcheck("rb-oa-clock", "Clock", l.show_clock).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, _| s.update_live(|m| m.show_clock = !m.show_clock)))))
+                    .child(rcheck("rb-oa-locator", "Locator map", l.show_locator).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, _| s.update_live(|m| m.show_locator = !m.show_locator)))))
                     .child(rcheck("rb-oa-time", "Time box", l.show_timestamp).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, _| s.update_live(|m| m.show_timestamp = !m.show_timestamp)))))
                     .child(rsmall("rb-oa-arrange", "drag-move-2-line", "Arrange").on_click(cx.listener(|this, _, _, cx| this.set_tool(Tool::Arrange, cx)))))).into_any_element(),
             group("Graphics", div().flex().gap(px(2.)).child(lower).child(crawl).child(bug)).into_any_element(),

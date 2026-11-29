@@ -101,7 +101,26 @@ pub fn state_rings() -> Vec<Vec<(f64, f64)>> {
 
 /// Return the entire county or state, including detached parts and interior holes.
 pub fn region_at(lat: f64, lon: f64, states: bool) -> Option<SelectedRegion> {
-    let boundaries = get()?;
+    let Some(boundaries) = get() else {
+        // Before the map loads its boundaries (start-up renders, tests): states from the
+        // downloaded file, read once.
+        if !states {
+            return None;
+        }
+        static DISK: OnceLock<Vec<Region>> = OnceLock::new();
+        let disk = DISK.get_or_init(|| {
+            let path = crate::config::tile_cache_dir().join("..").join("boundaries").join("us-states.json");
+            std::fs::read_to_string(path).ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .map(|v| regions(&v))
+                .unwrap_or_default()
+        });
+        let region = disk.iter().find(|region| region.contains(lon, lat))?;
+        return Some(SelectedRegion {
+            name: region.name.clone(),
+            rings: region.rings.iter().map(|ring| ring.points.iter().map(|&(lon, lat)| (lat, lon)).collect()).collect(),
+        });
+    };
     let regions = if states { &boundaries.states } else { &boundaries.counties };
     let region = regions.iter().find(|region| region.contains(lon, lat))?;
     Some(SelectedRegion {

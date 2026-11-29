@@ -28,12 +28,15 @@ fn purpose_contract(s:Spec,f:&Frame)->bool {
 }
 fn daily_cards(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,f:&Frame,r:(f32,f32,f32,f32)) {
     let wide=r.2/r.3>2.;let cols=if wide{f.rows.len()}else if r.3>r.2{1}else{2};let rows=f.rows.len().div_ceil(cols);let cw=r.2/cols as f32;let ch=r.3/rows as f32;
-    for (i,raw_row) in f.rows.iter().enumerate() {let display:Vec<String>=raw_row.iter().map(|v|if v.trim().is_empty(){reference::MISSING.into()}else{v.clone()}).collect();let row=&display;let x=r.0+(i%cols)as f32*cw;let y=r.1+(i/cols)as f32*ch;panel(pm,(x+3.,y+3.,cw-6.,ch-6.),"#19334E");
-        text(pm,g,font,&row[0],(x+12.,y+ch*0.03,cw-24.,ch*0.16),if wide{28.}else{22.},"#70D5EF");
-        let side=if wide{64.}else{(ch*0.29).min(48.)};let ix=if wide{x+(cw-side)*0.5}else{x+12.};let iy=y+ch*0.25;
-        let u=draw_scale();super::city_forecast::draw_map(pm,Transform::from_translate(ix*u,iy*u),None,side*u,side*u,&format!("set:cityforecast-icon:{}",super::weather_word::icon_for(&row[1],false)),1.);
+    for (i,raw_row) in f.rows.iter().enumerate() {let display:Vec<String>=raw_row.iter().map(|v|if v.trim().is_empty(){reference::MISSING.into()}else{v.clone()}).collect();let row=&display;let x=r.0+(i%cols)as f32*cw;let y=r.1+(i/cols)as f32*ch;
+        let side=(ch*0.29).min(48.);
+        if !wide {
+            panel(pm,(x+3.,y+3.,cw-6.,ch-6.),"#19334E");
+            text(pm,g,font,&row[0],(x+12.,y+ch*0.03,cw-24.,ch*0.16),22.,"#70D5EF");
+            let u=draw_scale();super::city_forecast::draw_map(pm,Transform::from_translate((x+12.)*u,(y+ch*0.25)*u),None,side*u,side*u,&format!("set:cityforecast-icon:{}",super::weather_word::icon_for(&row[1],false)),1.);
+        }
         if wide {
-            for (value,fy,fh,size,c) in [(&row[1],0.40,0.12,25.,"#FFFFFF"),(&format!("{} {}",f.columns[2],row[2]),0.57,0.10,34.,"#FFFFFF"),(&format!("{} {}",f.columns[3],row[3]),0.68,0.09,29.,"#B9C9D8"),(&format!("Rain {}",row[4]),0.80,0.07,23.,"#70D5EF"),(&row[5],0.90,0.07,20.,"#B9C9D8")] {text(pm,g,font,value,(x+12.,y+ch*fy,cw-24.,ch*fh),size,c);}
+            daily_card_wide(pm,g,font,f,row,i,(x,y,cw,ch));
         } else {
             text(pm,g,font,&row[1],(x+side+22.,y+ch*0.27,cw*0.51-side-22.,ch*0.31),22.,"#FFFFFF");
             text(pm,g,font,&if f.columns[2]=="Temperature"{format!("Temp {} • Feels {}",row[2],row[3])}else{format!("{} / {}",row[2],row[3])},(x+cw*0.54,y+ch*0.27,cw*0.43-10.,ch*0.30),27.,"#FFFFFF");
@@ -41,6 +44,48 @@ fn daily_cards(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,f:&Frame,r:(f32,f32,f3
             text(pm,g,font,&row[5],(x+cw*0.49,y+ch*0.66,cw*0.48-10.,ch*0.26),18.,"#B9C9D8");
         }
     }
+}
+/// Centred line in a box (day cards).
+fn ctext(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,value:&str,r:(f32,f32,f32,f32),size:f32,c:&str,weight:Weight) {
+    draw_text_box(pm,g,value,scaled_rect(r),&TextStyle{family:font.into(),weight,size:size*draw_scale(),color:color(c),letter_spacing:0.},Align::Center,true,true,true,false,1.);
+}
+/// "52°F" -> "52°" for the big numbers; anything else unchanged.
+fn big_deg(v:&str)->String{v.trim().strip_suffix("°F").map(|n|format!("{n}°")).unwrap_or_else(||v.trim().to_string())}
+/// One wide day card in the built-in 7-Day Forecast template's look (gfx/templates.rs seven_day):
+/// rounded translucent card, day name in cyan caps, Meteocons icon, condition, big shadowed high,
+/// low in grey, RAIN % in light blue. A night-only first column reads TONIGHT with its low.
+fn daily_card_wide(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,f:&Frame,row:&[String],_i:usize,c:(f32,f32,f32,f32)) {
+    let (x,y,cw,ch)=c;let u=draw_scale();
+    let (bx,by,bw,bh)=(x+7.,y+6.,cw-14.,ch-12.);
+    // Card: the template's panel (white at 7% over the background, 22 px corners) with a faint rim.
+    if let Some(path)=crate::gfx::render::rounded_rect(bx,by,bw,bh,22.) {
+        let mut fill=Paint::default();fill.set_color(Color::from_rgba8(255,255,255,18));fill.anti_alias=true;
+        pm.fill_path(&path,&fill,tiny_skia::FillRule::Winding,Transform::from_scale(u,u),None);
+        let mut rim=Paint::default();rim.set_color(Color::from_rgba8(255,255,255,34));rim.anti_alias=true;
+        pm.stroke_path(&path,&rim,&tiny_skia::Stroke{width:2.,..Default::default()},Transform::from_scale(u,u),None);
+    }
+    // Proportions of the template's 760 px card.
+    let at=|v:f32|by+bh*v/760.;let span=|v:f32|bh*v/760.;let k=(bh/760.).min(bw/250.).max(0.45);
+    let night=row[0].ends_with(" night");
+    let day=row[0].trim_end_matches(" night").split(' ').next().unwrap_or("").to_uppercase();
+    ctext(pm,g,font,&if night{"TONIGHT".into()}else{day},(bx,at(20.),bw,span(70.)),54.*k,"#2ED3F3",Weight::Bold);
+    // Icon: Meteocons, as the Modern look draws them.
+    let kind=crate::gfx::icons::IconKind::from_condition(&row[1]);
+    let side=span(180.).min(bw-24.);
+    if let Some(icon)=crate::gfx::meteocons::raster(crate::gfx::meteocons::name(kind,!night,&row[1]),side*u) {
+        let s=side*u/icon.width() as f32;
+        let paint=PixmapPaint{quality:tiny_skia::FilterQuality::Bicubic,..PixmapPaint::default()};
+        pm.draw_pixmap(0,0,(*icon).as_ref(),&paint,Transform::from_row(s,0.,0.,s,(bx+(bw-side)*0.5)*u,at(110.)*u),None);
+    }
+    ctext(pm,g,font,&row[1],(bx+12.,at(305.),bw-24.,span(120.)),30.*k,"#FFFFFF",Weight::SemiBold);
+    let missing=|v:&str|{let v=v.trim();v.is_empty()||v==reference::MISSING||v=="—"};
+    let temps=f.columns.get(2).is_some_and(|c|c=="High");
+    let (big,small)=if temps && (night||missing(&row[2])) {(big_deg(&row[3]),"LOW".to_string())} else if temps {(big_deg(&row[2]),big_deg(&row[3]))} else {(row[2].clone(),row[3].clone())};
+    // Big number with the template's drop shadow.
+    ctext(pm,g,font,&big,(bx+4.,at(444.),bw,span(120.)),104.*k,"#050A14",Weight::Black);
+    ctext(pm,g,font,&big,(bx,at(440.),bw,span(120.)),104.*k,"#FFFFFF",Weight::Black);
+    ctext(pm,g,font,&small,(bx,at(565.),bw,span(80.)),if small=="LOW"{34.*k}else{62.*k},"#9AA9BD",Weight::Bold);
+    ctext(pm,g,font,&format!("RAIN {}",row[4]).to_uppercase(),(bx,at(670.),bw,span(60.)),30.*k,"#5EC8FF",Weight::Bold);
 }
 fn daily_strip(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,f:&Frame,r:(f32,f32,f32,f32)) {
     let cw=r.2/f.rows.len()as f32;
@@ -100,7 +145,6 @@ fn tornado_callout(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,f:&Frame,r:(f32,f3
     text(pm,g,font,"Tornado confirmed",(card.0+16.,card.1+10.,card.2-32.,card.3*0.12),33.,"#FFDA67");let count=f.values.len();let rowh=(card.3*0.82/count.max(1)as f32).min(110.);
     for(i,v)in f.values.iter().enumerate(){let y=card.1+card.3*0.16+i as f32*rowh;text(pm,g,font,&v.label,(card.0+16.,y,card.2-32.,rowh*0.33),20.,"#70D5EF");text(pm,g,font,if v.value.trim().is_empty(){reference::MISSING}else{&v.value},(card.0+16.,y+rowh*0.35,card.2-32.,rowh*0.60),28.,"#FFFFFF");}
 }
-#[cfg(test)]
 fn purpose_sample(s:Spec,f:&mut Frame,page:usize,panel_index:usize,scope:&board::Scope) {
     if s.kind==Kind::Daily {let start=chrono::NaiveDate::from_ymd_opt(2026,11,24).unwrap();f.columns=["Date","Conditions","High","Low","Rain chance","Wind"].into_iter().map(str::to_string).collect();f.values.clear();f.bullets.clear();f.unit="°F • % • mph".into();f.heading="SAMPLE • County representative-point forecast".into();f.rows=(0..daily_count(s)).map(|i|vec![(start+chrono::Duration::days(i as i64)).format("%a %b %d").to_string(),["Mostly sunny","Rain showers","Partly cloudy"][i%3].into(),format!("{}°F",47+i%5),format!("{}°F",31+i%4),format!("{}%",[10,60,20][i%3]),format!("SW {}–{} mph",5+i%4,10+i%6)]).collect();f.valid=format!("SAMPLE • {}–{}, 2026",start.format("%b %d"),(start+chrono::Duration::days(daily_count(s)as i64-1)).format("%b %d"));f.note="SAMPLE ONLY • High/low °F • County conditions vary".into();return;}
     if s.title=="Current conditions (Now)" {f.heading="SAMPLE • Home-area station observation".into();f.note="SAMPLE ONLY • Designated station conditions; conditions vary across the county".into();f.unit="°F • % • mph".into();f.bullets.clear();f.values=[("Conditions","Partly cloudy"),("Temperature","47°F"),("Feels like","43°F"),("Humidity","62%"),("Dew point","35°F"),("Wind","SW 8 mph • Gust 15 mph")].into_iter().map(|(a,b)|Datum{label:a.into(),value:b.into()}).collect();f.valid="SAMPLE • Nov 24, 14:00 UTC".into();}

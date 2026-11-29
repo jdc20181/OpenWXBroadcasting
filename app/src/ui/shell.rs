@@ -14,6 +14,26 @@ use crate::{
     },
 };
 
+/// The waiting update, if any, for the top-row icon and the status bar: (short text, tooltip, colour).
+/// Green while an update waits or is downloaded, cyan while it downloads; a version the user
+/// skipped shows nothing.
+fn update_notice(state: &AppState) -> Option<(String, String, u32)> {
+    match &state.update {
+        UpdateState::Available(m) if state.settings.skipped_version.as_deref() != Some(m.label().as_str()) => Some((
+            format!("Update available: v{}", m.version),
+            format!("Version {} is available. Click for what's new.", m.label()),
+            GREEN,
+        )),
+        UpdateState::Downloading { .. } => Some((state.update.summary(), state.update.summary(), CYAN)),
+        UpdateState::Ready { version, .. } => Some((
+            format!("v{version} ready to install"),
+            format!("Version {version} is downloaded. Click to install it."),
+            GREEN,
+        )),
+        _ => None,
+    }
+}
+
 /// gpui-component's title bar: left padding before our content, and the min/max/close buttons.
 const TITLE_BAR_PADDING: f32 = 12.0;
 const WINDOW_CONTROLS_W: f32 = 3.0 * 34.0 + 2.0;
@@ -51,28 +71,28 @@ pub struct MainView {
 
 impl MainView {
     pub fn new(app: Entity<AppState>, frames: Entity<FrameStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let map = cx.new(|cx| MapStudio::new(app.clone(), frames.clone(), window, cx));
-        let severe = cx.new(|cx| crate::ui::severe_center::SevereCenter::new(app.clone(), frames.clone(), cx));
-        let winter = cx.new(|cx| crate::ui::winter_studio::WinterStudio::new(app.clone(), window, cx));
-        let graphics = cx.new(|cx| GraphicsStudio::new(app.clone(), window, cx));
-        let show = cx.new(|cx| ShowBuilder::new(app.clone(), frames.clone(), window, cx));
-        let data = cx.new(|cx| DataDiscovery::new(app.clone(), window, cx));
-        let media = cx.new(|cx| MediaView::new(app.clone(), window, cx));
-        let settings = cx.new(|cx| SettingsView::new(app.clone(), window, cx));
-        let community = cx.new(|cx| crate::ui::community_board::CommunityBoard::new(app.clone(), window, cx));
-        let forecast_editor = cx.new(|cx| crate::ui::forecast_editor::ForecastEditor::new(app.clone(), window, cx));
-        let desk = cx.new(|cx| crate::ui::desk::DeskView::new(app.clone(), window, cx));
-        let history = cx.new(|cx| crate::ui::history::HistoryView::new(app.clone(), window, cx));
-        let viewers = cx.new(|cx| crate::ui::viewers::ViewersView::new(app.clone(), window, cx));
-        let publishing = cx.new(|cx| crate::ui::publishing::PublishingView::new(app.clone(), window, cx));
-        let eoc = cx.new(|cx| crate::ui::eoc::EocView::new(app.clone(), window, cx));
-        let workflows = cx.new(|cx| crate::ui::workflows::WorkflowsView::new(app.clone(), window, cx));
-        let lab = cx.new(|cx| crate::ui::lab::LabView::new(app.clone(), window, cx));
-        let themes = cx.new(|cx| crate::ui::themes::ThemesView::new(app.clone(), window, cx));
-        let about = cx.new(|cx| AboutView::new(app.clone(), cx));
-        let bug_report = cx.new(|cx| crate::ui::bug_report::BugReportView::new(app.clone(), window, cx));
-        let dev_logs = cx.new(|cx| crate::ui::dev_logs::DevLogs::new(window, cx));
-        let setup_wizard = cx.new(|cx| crate::ui::setup_wizard::SetupWizardView::new(app.clone(), window, cx));
+        let map = crate::perf::timed("map view", || cx.new(|cx| MapStudio::new(app.clone(), frames.clone(), window, cx)));
+        let severe = crate::perf::timed("severe view", || cx.new(|cx| crate::ui::severe_center::SevereCenter::new(app.clone(), frames.clone(), cx)));
+        let winter = crate::perf::timed("winter view", || cx.new(|cx| crate::ui::winter_studio::WinterStudio::new(app.clone(), window, cx)));
+        let graphics = crate::perf::timed("graphics view", || cx.new(|cx| GraphicsStudio::new(app.clone(), window, cx)));
+        let show = crate::perf::timed("show view", || cx.new(|cx| ShowBuilder::new(app.clone(), frames.clone(), window, cx)));
+        let data = crate::perf::timed("data view", || cx.new(|cx| DataDiscovery::new(app.clone(), window, cx)));
+        let media = crate::perf::timed("media view", || cx.new(|cx| MediaView::new(app.clone(), window, cx)));
+        let settings = crate::perf::timed("settings view", || cx.new(|cx| SettingsView::new(app.clone(), window, cx)));
+        let community = crate::perf::timed("community view", || cx.new(|cx| crate::ui::community_board::CommunityBoard::new(app.clone(), window, cx)));
+        let forecast_editor = crate::perf::timed("forecast_editor view", || cx.new(|cx| crate::ui::forecast_editor::ForecastEditor::new(app.clone(), window, cx)));
+        let desk = crate::perf::timed("desk view", || cx.new(|cx| crate::ui::desk::DeskView::new(app.clone(), window, cx)));
+        let history = crate::perf::timed("history view", || cx.new(|cx| crate::ui::history::HistoryView::new(app.clone(), window, cx)));
+        let viewers = crate::perf::timed("viewers view", || cx.new(|cx| crate::ui::viewers::ViewersView::new(app.clone(), window, cx)));
+        let publishing = crate::perf::timed("publishing view", || cx.new(|cx| crate::ui::publishing::PublishingView::new(app.clone(), window, cx)));
+        let eoc = crate::perf::timed("eoc view", || cx.new(|cx| crate::ui::eoc::EocView::new(app.clone(), window, cx)));
+        let workflows = crate::perf::timed("workflows view", || cx.new(|cx| crate::ui::workflows::WorkflowsView::new(app.clone(), window, cx)));
+        let lab = crate::perf::timed("lab view", || cx.new(|cx| crate::ui::lab::LabView::new(app.clone(), window, cx)));
+        let themes = crate::perf::timed("themes view", || cx.new(|cx| crate::ui::themes::ThemesView::new(app.clone(), window, cx)));
+        let about = crate::perf::timed("about view", || cx.new(|cx| AboutView::new(app.clone(), cx)));
+        let bug_report = crate::perf::timed("bug_report view", || cx.new(|cx| crate::ui::bug_report::BugReportView::new(app.clone(), window, cx)));
+        let dev_logs = crate::perf::timed("dev_logs view", || cx.new(|cx| crate::ui::dev_logs::DevLogs::new(window, cx)));
+        let setup_wizard = crate::perf::timed("setup_wizard view", || cx.new(|cx| crate::ui::setup_wizard::SetupWizardView::new(app.clone(), window, cx)));
         // First run: the setup wizard opens over the studio.
         if !app.read(cx).settings.setup_complete {
             app.update(cx, |s, _| s.modal = Modal::Setup);
@@ -81,6 +101,8 @@ impl MainView {
         window.focus(&focus, cx);
 
         let subscriptions = vec![
+            // CWXB-125: remember where the studio window is, for the next start.
+            cx.observe_window_bounds(window, |_, window, cx| crate::window_places::remember("studio", window, cx)),
             cx.observe_in(&app, window, |this, app, window, cx| {
                 // Find anything (Map Studio) asks for a window or a Settings page.
                 if let Some(req) = app.update(cx, |s, _| s.open_request.take()) {
@@ -206,13 +228,15 @@ impl MainView {
         let app = self.app.clone();
         let frames = self.frames.clone();
         let on_top = self.app.read(cx).settings.output_always_on_top;
+        let (bounds, display) = crate::window_places::open_bounds("output", WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(720.)), cx)), cx);
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: Some("OpenWX • Program Output".into()),
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(720.)), cx))),
+            window_bounds: Some(bounds),
+            display_id: display,
             kind: if on_top { WindowKind::Floating } else { WindowKind::Normal },
             app_id: Some("openwx-broadcaster-output".into()),
             ..Default::default()
@@ -245,6 +269,87 @@ impl MainView {
             });
             return;
         }
+        // Settings > Shortcuts: this key press becomes the new shortcut.
+        if let Some(action) = self.app.read(cx).shortcut_capture {
+            if crate::shortcuts::is_modifier_only(ks) {
+                return;
+            }
+            let chord = crate::shortcuts::chord(ks);
+            self.app.update(cx, |s, cx| {
+                s.shortcut_capture = None;
+                if chord == "escape" {
+                    cx.notify();
+                    return;
+                }
+                let mut settings = s.settings.clone();
+                match crate::shortcuts::assign(&mut settings.shortcuts, action, &chord) {
+                    Ok(freed) => {
+                        let msg = match freed.and_then(|f| crate::shortcuts::ACTIONS.iter().find(|a| a.0 == f)) {
+                            Some(other) => format!("{} is now {}. \"{}\" no longer has a key.", crate::shortcuts::label(&chord), crate::shortcuts::ACTIONS.iter().find(|a| a.0 == action).map(|a| a.1).unwrap_or(action), other.1),
+                            None => format!("Shortcut set: {}", crate::shortcuts::label(&chord)),
+                        };
+                        s.apply_settings(settings);
+                        s.toast(ToastKind::Success, msg);
+                    }
+                    Err(e) => s.toast(ToastKind::Error, e),
+                }
+                cx.notify();
+            });
+            return;
+        }
+        let chord = crate::shortcuts::chord(ks);
+        match crate::shortcuts::action_for(&self.app.read(cx).settings.shortcuts, &chord) {
+            Some("take") => {
+                self.app.update(cx, |s, cx| {
+                    s.send_tab_to_air();
+                    cx.notify();
+                });
+                return;
+            }
+            Some("black") => {
+                self.app.update(cx, |s, cx| {
+                    let b = !s.black;
+                    s.set_black(b);
+                    cx.notify();
+                });
+                return;
+            }
+            Some("severe") => {
+                self.app.update(cx, |s, cx| {
+                    let m = if s.severe_mode == crate::app::SevereMode::Off { crate::app::SevereMode::Severe } else { crate::app::SevereMode::Off };
+                    s.set_severe_mode(m, cx);
+                    cx.notify();
+                });
+                return;
+            }
+            Some("bars") => {
+                self.app.update(cx, |s, cx| {
+                    s.toggle_test_pattern();
+                    cx.notify();
+                });
+                return;
+            }
+            Some("record") => {
+                self.app.update(cx, |s, cx| {
+                    s.toggle_recording();
+                    cx.notify();
+                });
+                return;
+            }
+            Some("refresh") => {
+                self.app.update(cx, |s, cx| {
+                    s.refresh_radar(cx);
+                    cx.notify();
+                });
+                return;
+            }
+            Some("output") => {
+                self.toggle_output(cx);
+                return;
+            }
+            // Next / previous belong to the Show Builder and output window.
+            _ => {}
+        }
         match (ctrl, ks.key.as_str()) {
             (true, "1") => self.set_workspace(Workspace::Map, cx),
             (true, "2") => self.set_workspace(Workspace::Graphics, cx),
@@ -254,20 +359,6 @@ impl MainView {
             (true, "6") => self.set_workspace(Workspace::Severe, cx),
             (true, "7") => self.set_workspace(Workspace::Winter, cx),
             (true, ",") => self.open_modal(Modal::Settings, window, cx),
-            (true, "r") => self.app.update(cx, |s, cx| {
-                s.toggle_recording();
-                cx.notify();
-            }),
-            (true, "b") => self.app.update(cx, |s, cx| {
-                let b = !s.black;
-                s.set_black(b);
-                cx.notify();
-            }),
-            (false, "f10") => self.toggle_output(cx),
-            (false, "f5") => self.app.update(cx, |s, cx| {
-                s.refresh_radar(cx);
-                cx.notify();
-            }),
             (false, "escape") => self.app.update(cx, |s, cx| {
                 s.modal = Modal::None;
                 cx.notify();
@@ -288,8 +379,10 @@ impl MainView {
         let workspace = state.workspace;
         let recording = state.recording.as_ref().map(|r| r.started.elapsed().as_secs());
         let black = state.black;
+        let bars = state.test_pattern_on();
+        let radio = state.radio;
         let output_open = state.output_window.is_some();
-        let update_ready = matches!(state.update, UpdateState::Available(_) | UpdateState::Ready { .. });
+        let update_badge = update_notice(state).map(|(_, tip, color)| (tip, color));
 
         // The window controls (min/max/close, 3 x 34 px) sit to the right of this content and the
         // title bar does not shrink its content, so size it to exactly what is left; anything
@@ -350,21 +443,17 @@ impl MainView {
                         row()
                             .flex_shrink_0()
                             .gap(px(8.))
-                            .child(
-                                row()
-                                    .font_family(DISPLAY_FONT)
-                                    .font_weight(FontWeight::BLACK)
-                                    .text_size(px(17.))
-                                    .child(div().text_color(c(0xFEFEFE)).child("OPEN"))
-                                    .child(div().text_color(c(crate::ui::BRAND)).child("WX")),
-                            )
-                            .when(wide, |d| {
+                            // The owner's logo artwork (orange WX); narrow windows get the
+                            // OPEN|WX letters alone in the same colours.
+                            .when(wide, |d| d.child(crate::ui::logo(26.)))
+                            .when(!wide, |d| {
                                 d.child(
-                                    div()
+                                    row()
                                         .font_family(DISPLAY_FONT)
-                                        .text_size(px(11.))
-                                        .text_color(c(0x9AA0AA))
-                                        .child("BROADCASTING"),
+                                        .font_weight(FontWeight::BLACK)
+                                        .text_size(px(17.))
+                                        .child(div().text_color(c(0xFEFEFE)).child("OPEN"))
+                                        .child(div().text_color(c(crate::ui::BRAND)).child("WX")),
                                 )
                             }),
                     )
@@ -394,6 +483,31 @@ impl MainView {
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_output(cx))),
                             )
                             .child(
+                                button_small("bars", if bars { "BARS ON" } else { "BARS" })
+                                    .when(bars, |b| b.bg(c(0x3A2A05)).border_color(c(AMBER)).text_color(c(AMBER)))
+                                    .tooltip(|_, cx| cx.new(|_| crate::ui::graphics_studio::TooltipText("Line-up test: colour bars and a 1 kHz tone at -20 dBFS on Program. Press again to go back to the map.".into())).into())
+                                    .occlude()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app.update(cx, |s, cx| {
+                                            s.toggle_test_pattern();
+                                            cx.notify();
+                                        });
+                                    })),
+                            )
+                            .child(
+                                button_small("nwr", match radio { Some(true) => "NWR ON AIR", Some(false) => "NWR ON", None => "NWR" })
+                                    .when(radio == Some(false), |b| b.border_color(c(GREEN)).text_color(c(GREEN)))
+                                    .when(radio == Some(true), |b| b.bg(c(0x3A2A05)).border_color(c(AMBER)).text_color(c(AMBER)))
+                                    .tooltip(|_, cx| cx.new(|_| crate::ui::graphics_studio::TooltipText("NOAA Weather Radio: listen to your local transmitter's stream on the alert output (not on air). Set the stream link in Settings > Audio. Press again to stop.".into())).into())
+                                    .occlude()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app.update(cx, |s, cx| {
+                                            s.toggle_radio();
+                                            cx.notify();
+                                        });
+                                    })),
+                            )
+                            .child(
                                 button_small("black", if black { "■ BLACK ON" } else { "BLACK" })
                                     .when(black, |b| b.bg(c(0x3A2A05)).border_color(c(AMBER)).text_color(c(AMBER)))
                                     .occlude()
@@ -413,15 +527,6 @@ impl MainView {
                                         .text_color(c(TEXT))
                                         .px(px(6.))
                                         .child(clock),
-                                )
-                            })
-                            .when(update_ready, |d| {
-                                d.child(
-                                    button_small("update-badge", "⬆ Update")
-                                        .border_color(c(CYAN))
-                                        .text_color(c(CYAN))
-                                        .occlude()
-                                        .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Updates, window, cx))),
                                 )
                             })
                             .child(
@@ -461,7 +566,28 @@ impl MainView {
                                 button_small("about", if medium { "About" } else { "?" })
                                     .occlude()
                                     .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::About, window, cx))),
-                            ),
+                            )
+                            // Like Discord: a download icon at the end of the top row while an
+                            // update is waiting (green) or downloading (cyan); click for details.
+                            .when_some(update_badge, |d, (tip, color)| {
+                                d.child(
+                                    div()
+                                        .id("update-badge")
+                                        .size(px(26.))
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .bg(ca(color, 0.14))
+                                        .hover(move |s| s.bg(ca(color, 0.3)))
+                                        .child(crate::ui::icons::ri("download-2-line", 17., color))
+                                        .tooltip(move |_, cx| cx.new(|_| crate::ui::graphics_studio::TooltipText(tip.clone().into())).into())
+                                        .occlude()
+                                        .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Updates, window, cx))),
+                                )
+                            }),
                     ),
             )
     }
@@ -550,6 +676,20 @@ impl MainView {
             })
             .child(div().child(state.settings.api_base.clone()))
             .child(div().text_color(c(MUTED)).child(format!("v{APP_VERSION} • build {}", crate::config::APP_BUILD)))
+            .when_some(update_notice(state).map(|(short, _, color)| (short, color)), |d, (short, color)| {
+                d.child(
+                    div()
+                        .id("status-update")
+                        .px(px(8.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_color(c(color))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .hover(move |s| s.bg(ca(color, 0.18)))
+                        .child(short)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Updates, window, cx))),
+                )
+            })
     }
 
     fn modal_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -709,6 +849,15 @@ impl MainView {
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let workspace = self.app.read(cx).workspace;
+        crate::perf::doing(match workspace {
+            Workspace::Map => "drawing Map Studio",
+            Workspace::Severe => "drawing Severe Center",
+            Workspace::Winter => "drawing Winter Studio",
+            Workspace::Graphics => "drawing Graphics Studio",
+            Workspace::Show => "drawing Show Studio",
+            Workspace::Data => "drawing Data",
+            Workspace::Media => "drawing Media",
+        });
         let title_bar = self.title_bar(window, cx);
         let status = self.status_bar(cx);
         let modal = self.modal_layer(window, cx);

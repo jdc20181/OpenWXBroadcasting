@@ -421,11 +421,9 @@ impl WinterMap {
         let span = |start: u32, hours: u32| if start == 0 { format!("next {hours} h") } else { format!("{start}-{} h ahead", start + hours) };
         match &self.grid {
             Some(g) if !g.note.is_empty() => format!("{}, {}", g.note, span(g.start, g.hours)),
-            Some(g) if g.model.is_noaa() => format!("Model: NOAA {}, {}", g.model.label(), span(g.start, g.hours)),
-            Some(g) => format!("Model: NOAA {}, {}", g.model.label(), span(g.start, g.hours)),
+            Some(g) => format!("Model: {}, {}", g.model.credit(), span(g.start, g.hours)),
             // Not loaded yet: credit the model that is loading, not a bare "Forecast".
-            None if self.model.is_noaa() => format!("Model: NOAA {}, {}", self.model.label(), span(self.start, self.hours)),
-            None => format!("Model: NOAA GFS, {}", span(self.start, self.hours)),
+            None => format!("Model: {}, {}", self.model.credit(), span(self.start, self.hours)),
         }
     }
 
@@ -719,24 +717,25 @@ pub async fn fetch(state: String, focus: Option<Focus>, kind: WinterKind, model:
     let reach = model.max_hours().max(6);
     let start = start.min(reach.saturating_sub(6));
     let hours = hours.clamp(6, (reach - start).max(6));
-    // Winter maps read NOAA's own model files only (no Open-Meteo: its free tier answered 429 and
-    // blanked the maps). HRRR where it covers the area, else GFS; other models show GFS and say so.
+    // Every model is read from its maker's own files (never Open-Meteo: its free tier answered
+    // 429 and blanked the maps). A model that doesn't cover the area, or fails to load, shows
+    // NOAA GFS and says so.
     let bounds = (north, south, west, east);
-    let noaa_model = if model == GridModel::Hrrr && crate::grid::noaa_fits(model, bounds) { GridModel::Hrrr } else { GridModel::Gfs };
+    let used = if crate::grid::noaa_fits(model, bounds) { model } else { GridModel::Gfs };
     let substitute = |mut grid: WinterGrid, used: GridModel| {
         if used != model {
-            grid.note = format!("{} shown: {} isn't read from NOAA here", used.label(), model.label());
+            grid.note = format!("{} shown: {} couldn't be read for this area", used.label(), model.label());
         }
         grid
     };
-    match fetch_noaa(bounds, aspect, kind, noaa_model, start, hours).await {
-        Ok(grid) => return Ok(substitute(grid, noaa_model)),
-        Err(e) if noaa_model == GridModel::Hrrr => {
-            log::warn!("NOAA HRRR winter grid: {e:#}; using NOAA GFS");
+    match fetch_noaa(bounds, aspect, kind, used, start, hours).await {
+        Ok(grid) => Ok(substitute(grid, used)),
+        Err(e) if used != GridModel::Gfs => {
+            log::warn!("{} winter grid: {e:#}; using NOAA GFS", used.credit());
             let grid = fetch_noaa(bounds, aspect, kind, GridModel::Gfs, start, hours.min(GridModel::Gfs.max_hours())).await?;
-            return Ok(substitute(grid, GridModel::Gfs));
+            Ok(substitute(grid, GridModel::Gfs))
         }
-        Err(e) => return Err(e),
+        Err(e) => Err(e),
     }
 }
 
@@ -843,10 +842,10 @@ mod tests {
         let b = WinterGrid { model: GridModel::Nam, values: vec![4.0, 4.0, 8.0, 8.0], ..a.clone() };
         let avg = WinterGrid::average(&[&a, &b]).unwrap();
         assert_eq!(avg.values, vec![3.0, 3.0, 6.0, 6.0]);
-        assert_eq!(avg.note, "Average of GFS and NAM");
+        assert_eq!(avg.note, "Average of GFS and RRFS");
         let mut m = WinterMap::new(WinterKind::Snow, "18");
         m.grid = Some(avg);
-        assert!(m.source_text().starts_with("Average of GFS and NAM, "), "{}", m.source_text());
+        assert!(m.source_text().starts_with("Average of GFS and RRFS, "), "{}", m.source_text());
     }
 
     #[test]
