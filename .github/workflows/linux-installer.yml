@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04 # standard x86-64 runner; larger, paid runners are never used
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           lfs: true
 
@@ -52,7 +52,7 @@ jobs:
           ls -la out
 
       - name: Keep the installers (Actions tab, 14 days)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Linux Installer
           path: out/*

@@ -16,7 +16,7 @@ jobs:
     runs-on: macos-15 # standard runner (Apple Silicon); larger, paid runners are never used
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           lfs: true
 
@@ -26,12 +26,15 @@ jobs:
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
 
-      - name: Use only the PNG icon (the Windows .ico can't go into a Mac icon - "No matching IconType")
+      - name: Use the Mac icon file (brand/openwx.icns)
+        # The packager can't turn the Windows .ico, or a 1024 px PNG at normal density, into a Mac
+        # icon ("No matching IconType"). A listed .icns is used as it is, so give it only that.
         # perl, not sed: the runner's sed may be GNU or BSD, and they take -i differently.
         run: |
-          perl -pi -e 's#"\.\./brand/openwx\.ico", ##' app/Cargo.toml
+          test -s brand/openwx.icns
+          perl -pi -e 's#^icons = \[.*\]$#icons = ["../brand/openwx.icns"]#' app/Cargo.toml
           grep -n '^icons' app/Cargo.toml
-          if grep -q 'openwx\.ico' app/Cargo.toml; then echo "::error::The .ico is still in app/Cargo.toml icons"; exit 1; fi
+          grep -qx 'icons = \["../brand/openwx.icns"\]' app/Cargo.toml || { echo "::error::Could not set the Mac icon in app/Cargo.toml"; exit 1; }
 
       - name: Build the app
         run: cargo packager --release -p openwx-broadcaster --formats app
@@ -54,7 +57,7 @@ jobs:
           echo "file=$out" >> "$GITHUB_OUTPUT"
 
       - name: Keep the installer (Actions tab, 14 days)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MacOS Installer
           path: ${{ steps.name.outputs.file }}

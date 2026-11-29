@@ -31,7 +31,7 @@ jobs:
     outputs:
       version: ${{ steps.name.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           lfs: true
 
@@ -75,7 +75,7 @@ jobs:
           ls -la dist
 
       - name: Keep the installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Windows Installer
           path: |
@@ -101,7 +101,7 @@ jobs:
     permissions:
       contents: write # creates the draft release; never pushes code
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: files
           merge-multiple: true
