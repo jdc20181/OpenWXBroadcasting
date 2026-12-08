@@ -3,7 +3,7 @@ fn snow_range(s:Spec)->bool {s.title.starts_with("Snow range (low / likely / hig
 fn dayparts(s:Spec)->bool {s.title.starts_with("Morning / afternoon / evening")}
 fn cloud_hours(s:Spec)->Option<usize> {if !s.title.starts_with("Cloud cover timeline"){return None;}s.period.split_whitespace().find_map(|v|v.parse().ok())}
 fn closeout_contract(s:Spec,f:&Frame)->bool {
-    if !purpose4_contract(s,f)||!tally_contract(s,f){return false;}
+    if !purpose4_contract(s,f)||!tally_contract(s,f)||!finish_scalar_contract(s,f){return false;}
     if s.title=="Snow timeline" && ["Starts","Peaks","Ends"].iter().any(|label|!f.values.iter().any(|v|v.label==*label&&!v.value.trim().is_empty())){return false;}
     if snow_range(s) {
         if f.unit!="in" || f.columns.len()!=4 || f.rows.is_empty() || !f.amount_axis_max.is_finite() || f.amount_axis_max<=0. {return false;}

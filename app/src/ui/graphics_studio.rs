@@ -149,6 +149,13 @@ pub struct GraphicsStudio {
     slot: Rc<ImageSlot>,
     render_gen: u64,
     rendering: bool,
+    /// What the preview was last drawn from (data snapshot, its update time, the minute for
+    /// clock text, and the settings), so app updates that change none of it don't redraw it.
+    live_inputs: Option<(usize, Option<chrono::DateTime<chrono::Local>>, i64, crate::config::Settings)>,
+    /// Last time an app update redrew this view.
+    app_seen: Instant,
+    /// Side-panel thumbnails known to exist on disk, and when that was last re-checked.
+    thumb_seen: (Instant, std::collections::HashMap<String, bool>),
     playing: Option<Instant>,
     drag: Option<GDrag>,
     syncing: bool,
@@ -212,6 +219,9 @@ pub struct GraphicsStudio {
     menu_closed: Option<(GMenu, Instant)>,
     /// Rendered template thumbnails for the landing page, keyed by "look:key".
     thumbs: std::collections::HashMap<String, Arc<RenderImage>>,
+    /// Tile ids oldest first: the cache keeps the newest THUMB_CAP tiles (each ~330 KB plus its
+    /// GPU copy; browsing the whole catalog used to keep every tile for the session).
+    thumb_order: std::collections::VecDeque<String>,
     thumbs_pending: std::collections::HashSet<String>,
     /// Right-click menu on a gallery card: what it's for and where it opened (window pixels).
     card_menu: Option<(CardTarget, Point<Pixels>)>,
@@ -228,6 +238,9 @@ fn display_hex(token: &str, brand: &crate::config::Brand) -> String {
 }
 
 /// Thumbnail render size that keeps the graphic's own shape (portrait, square or wide), 384 px on the long side.
+/// Graphics library preview tiles kept in memory (newest first out of the cache last).
+const THUMB_CAP: usize = 300;
+
 fn thumb_dims(width: u32, height: u32) -> (u32, u32) {
     let (w, h) = (width.max(1) as f32, height.max(1) as f32);
     let scale = 384. / w.max(h);
@@ -288,8 +301,28 @@ impl GraphicsStudio {
                     return;
                 }
             }
-            // Live data changed: re-render so bindings stay current.
-            this.request_render(cx);
+            // The app notifies every second (clock) and every frame of a playing loop. Redraw the
+            // preview only when what it is drawn from changed: new data, new settings, or a new
+            // minute (clock text). Redrawing on every notify kept a full-size render going
+            // nonstop and made the app lag.
+            let s = app.read(cx);
+            let key = (
+                Arc::as_ptr(&s.data) as usize,
+                s.data.updated_at,
+                chrono::Local::now().timestamp().div_euclid(60),
+                s.settings.clone(),
+            );
+            let changed = this.live_inputs.as_ref() != Some(&key);
+            if changed {
+                this.live_inputs = Some(key);
+                this.request_render(cx);
+            }
+            // Toolbar and panels read app state: keep them current, at most once a second
+            // unless the inputs changed (a playing map loop notifies every frame).
+            if changed || this.app_seen.elapsed() >= std::time::Duration::from_secs(1) {
+                this.app_seen = Instant::now();
+                cx.notify();
+            }
         })];
 
         subscriptions.push(cx.subscribe_in(&folder_input, window, |this, state, e: &InputEvent, _, cx| {
@@ -393,6 +426,9 @@ impl GraphicsStudio {
             slot: ImageSlot::new(),
             render_gen: 0,
             rendering: false,
+            live_inputs: None,
+            app_seen: Instant::now(),
+            thumb_seen: (Instant::now(), std::collections::HashMap::new()),
             playing: None,
             drag: None,
             syncing: false,
@@ -433,6 +469,7 @@ impl GraphicsStudio {
             open_menu: None,
             menu_closed: None,
             thumbs: Default::default(),
+            thumb_order: Default::default(),
             thumbs_pending: Default::default(),
             card_menu: None,
             social: social::SocialState::new(window, cx),
@@ -1433,7 +1470,15 @@ impl GraphicsStudio {
 
     fn library_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let q = self.lib_query.clone();
-        let graphics: Vec<GraphicDoc> = self
+        // Only the few fields the rows show (whole graphics were cloned twice per redraw).
+        struct Row {
+            id: String,
+            name: String,
+            folder: String,
+            category: String,
+            overlay: bool,
+        }
+        let graphics: Vec<Row> = self
             .app
             .read(cx)
             .graphics
@@ -1445,8 +1490,13 @@ impl GraphicsStudio {
                     || g.category.to_lowercase().contains(&q)
                     || g.tags.iter().any(|t| t.contains(&q))
             })
-            .cloned()
+            .map(|g| Row { id: g.id.clone(), name: g.name.clone(), folder: g.folder.clone(), category: g.category.clone(), overlay: g.is_overlay() })
             .collect();
+        // Which thumbnails exist, re-checked on disk at most every 3 seconds (was a disk check
+        // per graphic per redraw).
+        if self.thumb_seen.0.elapsed() >= std::time::Duration::from_secs(3) {
+            self.thumb_seen = (Instant::now(), std::collections::HashMap::new());
+        }
         let current = self.doc.id.clone();
 
         // Group by folder: named folders A-Z, then unfiled graphics.
@@ -1457,7 +1507,7 @@ impl GraphicsStudio {
         let mut items: Vec<AnyElement> = Vec::new();
         let mut n = 0usize;
         for folder in folders {
-            let in_folder: Vec<GraphicDoc> = graphics.iter().filter(|g| g.folder == folder).cloned().collect();
+            let in_folder: Vec<&Row> = graphics.iter().filter(|g| g.folder == folder).collect();
             let collapsed = self.collapsed.contains(&folder);
             let key = folder.clone();
             if !(folder.is_empty() && items.is_empty()) || !folder.is_empty() {
@@ -1486,8 +1536,10 @@ impl GraphicsStudio {
                 n += 1;
                 let i = n;
                 let active = g.id == current;
-                let doc = g.clone();
+                let open_id = g.id.clone();
                 let del_id = g.id.clone();
+                let thumb = library::thumb_path(&g.id);
+                let has_thumb = *self.thumb_seen.1.entry(g.id.clone()).or_insert_with(|| thumb.exists());
                 let confirming = confirm.as_deref() == Some(g.id.as_str());
                 items.push(
                     row()
@@ -1499,13 +1551,10 @@ impl GraphicsStudio {
                         .cursor_pointer()
                         .bg(if active { c(crate::ui::CYAN_DIM) } else { c(PANEL_2) })
                         .hover(|s| s.bg(c(crate::ui::HOVER)))
-                        .child({
-                            let thumb = library::thumb_path(&g.id);
-                            if thumb.exists() {
-                                img(thumb).w(px(64.)).h(px(36.)).rounded(px(3.)).into_any_element()
-                            } else {
-                                badge(if g.is_overlay() { "Overlay" } else { "Full" }, if g.is_overlay() { 0xB48CFF } else { CYAN }).into_any_element()
-                            }
+                        .child(if has_thumb {
+                            img(thumb).w(px(64.)).h(px(36.)).rounded(px(3.)).into_any_element()
+                        } else {
+                            badge(if g.overlay { "Overlay" } else { "Full" }, if g.overlay { 0xB48CFF } else { CYAN }).into_any_element()
                         })
                         .child(
                             col()
@@ -1546,16 +1595,26 @@ impl GraphicsStudio {
                                     cx.notify();
                                 })),
                         )
-                        .on_click(cx.listener(move |this, _, window, cx| this.open(doc.clone(), window, cx)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let doc = this.app.read(cx).graphics.iter().find(|d| d.id == open_id).cloned();
+                            if let Some(doc) = doc {
+                                this.open(doc, window, cx);
+                            }
+                        }))
                         .into_any_element(),
                 );
             }
         }
 
-        let template_items = templates::all()
-            .filter(|t| {
-                q.is_empty() || t.name.to_lowercase().contains(&q) || t.category.to_lowercase().contains(&q) || t.description.to_lowercase().contains(&q)
-            })
+        // Templates in the editor's side panel: matches for the search box only, at most 40. This
+        // listed all ~12,000 catalog templates and rebuilt them on every keystroke and cursor
+        // blink in the editor (a UI-thread profile showed layout of this list as the main cost:
+        // selecting or deleting text took 30-60 s). The full catalog is on the library page.
+        let template_items = (if q.is_empty() { None } else { Some(nav::index().all.iter().copied()) })
+            .into_iter()
+            .flatten()
+            .filter(|t| t.name.to_lowercase().contains(&q) || t.category.to_lowercase().contains(&q) || t.description.to_lowercase().contains(&q))
+            .take(40)
             .enumerate()
             .map(|(i, t)| {
                 let key = t.key;
@@ -1672,7 +1731,13 @@ impl GraphicsStudio {
                             }))),
                     ),
             )
-            .child(section("Templates").gap(px(5.)).children(template_items))
+            .child(
+                section("Templates")
+                    .gap(px(5.))
+                    .when(q.is_empty(), |s| s.child(muted("Type in the search box to find a template, or go back to the library to browse them all.")))
+                    .when(!q.is_empty() && template_items.is_empty(), |s| s.child(muted("No templates match.")))
+                    .children(template_items),
+            )
     }
 
     /// A toolbar menu: the button stays in the bar, the panel floats under it.
@@ -2057,7 +2122,14 @@ impl GraphicsStudio {
             let _ = this.update(cx, |this, cx| {
                 for (id, image) in done {
                     this.thumbs_pending.remove(&id);
+                    this.thumb_order.retain(|k| *k != id);
+                    this.thumb_order.push_back(id.clone());
                     this.thumbs.insert(id, image);
+                    while this.thumb_order.len() > THUMB_CAP {
+                        if let Some(old) = this.thumb_order.pop_front() {
+                            this.thumbs.remove(&old);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -2186,9 +2258,22 @@ impl GraphicsStudio {
             let s = &self.app.read(cx).settings;
             (s.graphics_favorites.clone(), s.graphics_recent_templates.clone())
         };
-        let mut recent: Vec<GraphicDoc> = self.app.read(cx).graphics.clone();
-        recent.sort_by_key(|g| std::cmp::Reverse(g.updated));
-        let all: Vec<&'static templates::TemplateInfo> = templates::all().collect();
+        // Only the recent graphics shown are cloned (the whole workspace was cloned per redraw).
+        let recent: Vec<GraphicDoc> = {
+            let searching = !q.is_empty();
+            let mut list: Vec<&GraphicDoc> = self
+                .app
+                .read(cx)
+                .graphics
+                .iter()
+                .filter(|g| !searching || g.name.to_lowercase().contains(&q) || g.category.to_lowercase().contains(&q) || g.tags.iter().any(|t| t.contains(&q)))
+                .collect();
+            list.sort_by_key(|g| std::cmp::Reverse(g.updated));
+            list.into_iter().take(if searching { 24 } else { 8 }).cloned().collect()
+        };
+        // The catalog index is built once (about 12,000 templates); this used to rebuild it per redraw.
+        let index = nav::index();
+        let all: &[&'static templates::TemplateInfo] = &index.all;
         let searching = !q.is_empty();
         let (fmt, live) = (self.home_format, self.home_live);
         let pass = |t: &&'static templates::TemplateInfo| fmt.is_none_or(|f| nav::format_of(t) == f) && live.is_none_or(|l| nav::is_live(t) == l);
@@ -2199,7 +2284,7 @@ impl GraphicsStudio {
             match self.home_category {
                 Some(HOME_FAV) => by_keys(&favs),
                 Some(HOME_USED) => by_keys(&used),
-                Some(cat) => all.iter().copied().filter(|t| templates::in_category(t, cat)).collect(),
+                Some(cat) => index.in_cat(cat).to_vec(),
                 None => Vec::new(),
             }
         };
@@ -2209,16 +2294,16 @@ impl GraphicsStudio {
         let mut subs: Vec<String> = Vec::new();
         if in_category {
             for t in &shown {
-                let s = nav::subgroup(t, &all);
+                let s = nav::subgroup_cached(t).to_string();
                 if !subs.contains(&s) {
                     subs.push(s);
                 }
             }
             if let Some(sub) = &self.home_sub {
-                shown.retain(|t| &nav::subgroup(t, &all) == sub);
+                shown.retain(|t| nav::subgroup_cached(t) == sub.as_str());
             }
             // Keep sub-groups together, in first-seen order.
-            shown.sort_by_key(|t| subs.iter().position(|s| *s == nav::subgroup(t, &all)).unwrap_or(0));
+            shown.sort_by_key(|t| subs.iter().position(|s| s.as_str() == nav::subgroup_cached(t)).unwrap_or(0));
         }
         let total = shown.len();
         let limited: Vec<&'static templates::TemplateInfo> = shown.iter().copied().take(self.home_limit).collect();
@@ -2250,11 +2335,9 @@ impl GraphicsStudio {
         };
 
         // Recent graphics from the workspace.
-        self.ensure_doc_thumbs(recent.iter().take(if searching { 24 } else { 8 }).cloned().collect(), cx);
+        self.ensure_doc_thumbs(recent.clone(), cx);
         let recent_cards = recent
             .iter()
-            .filter(|g| !searching || g.name.to_lowercase().contains(&q) || g.category.to_lowercase().contains(&q) || g.tags.iter().any(|t| t.contains(&q)))
-            .take(if searching { 24 } else { 8 })
             .enumerate()
             .map(|(i, g)| {
                 let thumb = library::thumb_path(&g.id);
@@ -2275,8 +2358,8 @@ impl GraphicsStudio {
         // Category tiles (landing, nothing picked yet). Social Graphics comes first.
         let social_open = self.home_category == Some(social::CATEGORY);
         let mut categories = vec![social::CATEGORY];
-        categories.extend(templates::categories().iter().copied());
-        let count_of = |cat: &str| all.iter().filter(|t| templates::in_category(t, cat)).count();
+        categories.extend(index.categories.iter().copied());
+        let count_of = |cat: &str| index.count(cat);
         let tiles = categories
             .iter()
             .enumerate()
@@ -2340,7 +2423,7 @@ impl GraphicsStudio {
                     cx.notify();
                 }))
                 .into_any_element();
-            let heading = if in_category && subs.len() > 1 && self.home_sub.is_none() { nav::subgroup(t, &all) } else { String::new() };
+            let heading = if in_category && subs.len() > 1 && self.home_sub.is_none() { nav::subgroup_cached(t).to_string() } else { String::new() };
             match grid_sections.last_mut() {
                 Some((h, items)) if *h == heading => items.push(el),
                 _ => grid_sections.push((heading, vec![el])),
@@ -2376,6 +2459,7 @@ impl GraphicsStudio {
                     cx.notify();
                 });
                 this.thumbs.clear();
+                this.thumb_order.clear();
                 this.request_render(cx);
                 cx.notify();
             }))
@@ -2437,7 +2521,7 @@ impl GraphicsStudio {
                     for (j, s) in subs.iter().enumerate() {
                         let s2 = s.clone();
                         let label = if s.is_empty() { "Other".to_string() } else { s.clone() };
-                        let count = all.iter().filter(|t| templates::in_category(t, cat) && nav::subgroup(t, &all) == *s).count();
+                        let count = index.in_cat(cat).iter().filter(|t| nav::subgroup_cached(t) == s.as_str()).count();
                         side.push(side_item(("home-side-sub", j).into(), "", label, count.to_string(), self.home_sub.as_deref() == Some(s.as_str()), true)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.home_sub = if this.home_sub.as_deref() == Some(s2.as_str()) { None } else { Some(s2.clone()) };

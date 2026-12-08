@@ -27,14 +27,102 @@ pub struct Inspect {
     pub elevation_ft: Option<f64>,
     /// The storm cell clicked on (when storm cells are shown), for its details.
     pub cell: Option<crate::data::StormCell>,
+    /// The storm track cone clicked on, and the minutes until the storm reaches this spot.
+    pub track: Option<(crate::map::scene::StormTrack, f64)>,
 }
 
 impl Inspect {
     pub fn at(lat: f64, lon: f64, map_alerts: &[Alert], serial: u64) -> Self {
         let mut alerts: Vec<Alert> = map_alerts.iter().filter(|a| a.contains(lat, lon)).cloned().collect();
         alerts.sort_by_key(|a| a.priority());
-        Self { lat, lon, place: nearest_place(lat, lon), alerts, current: None, loading: true, error: None, serial, elevation_ft: None, cell: None }
+        Self { lat, lon, place: nearest_place(lat, lon), alerts, current: None, loading: true, error: None, serial, elevation_ft: None, cell: None, track: None }
     }
+}
+
+/// The storm cell section of the inspector: kind, strength, hail, lightning, motion, distance,
+/// the towns in its path with arrival times, and a button to put a storm track on it.
+fn cell_block(cell: &crate::data::StormCell, app: &Entity<AppState>, kv: impl Fn(&str, String) -> Div) -> Div {
+    let motion = cell.motion.as_ref().map(|m| format!("{} at {:.0} mph", m.toward, m.speed_mph)).unwrap_or_else(|| "Nearly stationary".into());
+    let lightning = if cell.lightning.strikes > 0 { format!("{} strikes in {} min", cell.lightning.strikes, cell.lightning.minutes.max(1)) } else { "None recently".into() };
+    let path: Vec<(String, f64)> = cell
+        .motion
+        .as_ref()
+        .filter(|m| m.speed_mph >= 3.0)
+        .map(|m| {
+            let track = crate::map::scene::StormTrack { lat: cell.lat, lon: cell.lon, heading_deg: m.heading_deg, speed_mph: m.speed_mph, ..Default::default() };
+            crate::map::overlays::storm_track_etas(&track).into_iter().take(5).map(|(town, minutes, _)| (town, minutes)).collect()
+        })
+        .unwrap_or_default();
+    let level_color = crate::map::overlays::cell_color(cell.intensity.level);
+    let to8 = |v: f32| (v * 255.0).round() as u32;
+    let accent = c(to8(level_color.red()) << 16 | to8(level_color.green()) << 8 | to8(level_color.blue()));
+    let track_app = app.clone();
+    let track_cell = cell.clone();
+    col()
+        .gap(px(4.))
+        .p(px(8.))
+        .rounded(px(6.))
+        .bg(c(PANEL_2))
+        .border_l_4()
+        .border_color(accent)
+        .child(row().justify_between().items_center()
+            .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(c(TEXT)).child(format!("Storm cell: {}", cell.calm_label())))
+            .child(muted(format!("Level {}", cell.intensity.level))))
+        .child(kv("Strength", format!("{:.0} dBZ", cell.max_dbz)))
+        .when_some(cell.intensity.hail.clone().filter(|h| !h.is_empty()), |d, hail| d.child(kv("Hail", hail)))
+        .child(kv("Lightning", lightning))
+        .child(kv("Moving", motion))
+        .child(kv("From home", format!("{:.0} mi {}", cell.distance_mi, cell.direction)))
+        .when(cell.area_sq_mi > 0.0, |d| d.child(kv("Size", format!("{:.0} sq mi", cell.area_sq_mi))))
+        .when(!cell.tags.is_empty(), |d| d.child(muted(cell.tags.join(" • "))))
+        .when(!path.is_empty(), |d| {
+            d.child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(MUTED)).child("In its path"))
+                .children(path.into_iter().map(|(town, minutes)| {
+                    let at = chrono::Local::now() + chrono::Duration::minutes(minutes.round() as i64);
+                    kv(&town, format!("{} ({:.0} min)", at.format("%-I:%M %p"), minutes))
+                }))
+        })
+        .when(cell.motion.as_ref().is_some_and(|m| m.speed_mph >= 3.0), |d| {
+            d.child(button_small("insp-cell-track", "Track this storm").on_click(move |_, _, cx| {
+                track_app.update(cx, |s, cx| {
+                    s.track_cell(&track_cell);
+                    cx.notify();
+                });
+            }))
+        })
+}
+
+/// The storm track section: when the storm reaches the clicked spot, its motion, and the towns
+/// in the cone with arrival times.
+fn track_block(track: &crate::map::scene::StormTrack, minutes: f64, app: &Entity<AppState>, kv: impl Fn(&str, String) -> Div) -> Div {
+    let remove_app = app.clone();
+    let remove_track = track.clone();
+    let at = |m: f64| (chrono::Local::now() + chrono::Duration::minutes(m.round() as i64)).format("%-I:%M %p").to_string();
+    let here = if minutes < 1.0 { "Now".to_string() } else { format!("{} ({:.0} min)", at(minutes), minutes) };
+    let towns = crate::map::overlays::storm_track_etas(track);
+    col()
+        .gap(px(4.))
+        .p(px(8.))
+        .rounded(px(6.))
+        .bg(c(PANEL_2))
+        .border_l_4()
+        .border_color(hex_color(&track.color))
+        .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(c(TEXT)).child(format!("Storm track: {}", track.label)))
+        .child(kv("Reaches this spot", here))
+        .child(kv("Moving", format!("{} at {:.0} mph", compass(track.heading_deg), track.speed_mph)))
+        .when(!track.is_freeform(), |d| d.child(kv("Cone", format!("±{:.0}° over {} min", track.cone_deg, track.minutes))))
+        .when(!towns.is_empty(), |d| {
+            d.child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(MUTED)).child("Towns in the path"))
+                .children(towns.into_iter().take(8).map(|(town, m, mi)| kv(&town, format!("{} • {:.0} mi away", at(m), mi))))
+        })
+        // Clears only this cone; other tracks and any alert call-out stay as they are.
+        .child(button_small("insp-track-remove", "Remove this track").on_click(move |_, _, cx| {
+            remove_app.update(cx, |s, cx| {
+                s.remove_track(&remove_track);
+                s.toast(crate::app::ToastKind::Info, "Storm track removed (close this card when done)");
+                cx.notify();
+            });
+        }))
 }
 
 /// "3 mi NE of Huntingburg, IN" (public for saved places).
@@ -243,6 +331,10 @@ pub fn card<V: 'static>(
                 )
                 .child(button_small("insp-close", "✕").on_click(cx.listener(move |this, _, _, cx| on_close(this, cx)))),
         )
+        // A clicked storm cell comes first: what the storm is doing and where it goes next.
+        // The spot's conditions and alerts follow below.
+        .when_some(inspect.cell.clone(), |d, cell| d.child(cell_block(&cell, app, kv)))
+        .when_some(inspect.track.clone(), |d, (track, minutes)| d.child(track_block(&track, minutes, app, kv)))
         .child(conditions)
         .child({
             // Model forecast for this exact spot (neighborhood level).
@@ -288,17 +380,6 @@ pub fn card<V: 'static>(
                     cx.notify();
                 });
             })
-        })
-        .when_some(inspect.cell.clone(), |d, cell| {
-            let motion = cell.motion.as_ref().map(|m| format!("Moving {} at {:.0} mph", m.toward, m.speed_mph)).unwrap_or_else(|| "Nearly stationary".into());
-            let lightning = if cell.lightning.strikes > 0 { format!("{} lightning strikes in {} min", cell.lightning.strikes, cell.lightning.minutes.max(1)) } else { "No recent lightning".into() };
-            d.child(div().h(px(1.)).bg(c(BORDER)))
-                .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(c(TEXT)).child(cell.calm_label()))
-                .child(kv("Strength", format!("{:.0} dBZ", cell.max_dbz)))
-                .child(kv("Movement", motion))
-                .child(kv("Lightning", lightning))
-                .when_some(cell.intensity.hail.clone().filter(|h| !h.is_empty()), |d, hail| d.child(kv("Hail", hail)))
-                .child(kv("From home", format!("{:.0} mi {}", cell.distance_mi, cell.direction)))
         })
         .child(div().h(px(1.)).bg(c(BORDER)))
         .when(alerts.is_empty(), |d| d.child(muted("No alerts in effect here.")))

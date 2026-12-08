@@ -305,6 +305,7 @@ pub(super) fn sample(doc: &mut GraphicDoc) {
                 (-88., 37.8),
             ]],
             url: None,
+            ..Default::default()
         }],
     };
     let mut settings = Settings::default();

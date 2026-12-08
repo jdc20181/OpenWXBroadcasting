@@ -37,6 +37,8 @@ pub struct SevereCenter {
     slot: Rc<ImageSlot>,
     /// An emergency mode waiting for its confirming second click (CWXB-50).
     armed: Option<(SevereMode, std::time::Instant)>,
+    /// The mesoscale discussion whose full text is open (CWXB-224).
+    md_open: Option<u32>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -47,6 +49,7 @@ impl SevereCenter {
             app,
             frames,
             armed: None,
+            md_open: None,
             slot: ImageSlot::new(),
             _subscriptions: subscriptions,
         }
@@ -539,6 +542,14 @@ impl SevereCenter {
             .cloned()
             .collect();
         reports.sort_by(|a, b| b.time.cmp(&a.time));
+        // CWXB-224: active SPC mesoscale discussions, the ones touching the coverage area first.
+        let now = chrono::Utc::now().timestamp();
+        let reach_km = state.settings.coverage_miles * KM_PER_MILE;
+        let mut mds: Vec<(crate::data::MesoDiscussion, bool)> =
+            state.data.mesoscale.iter().filter(|m| m.active_at(now)).map(|m| (m.clone(), m.near(home.lat, home.lon, reach_km))).collect();
+        mds.sort_by_key(|(m, here)| (!*here, std::cmp::Reverse(m.number)));
+        let md_on = state.live.mesoscale;
+        let md_open = self.md_open;
         let log = state.event_log.clone();
         let lightning_on = state.live.lightning;
         let reports_on = state.live.reports;
@@ -624,6 +635,92 @@ impl SevereCenter {
             })
             .collect::<Vec<_>>();
 
+        let md_count = mds.len();
+        let md_rows = mds
+            .into_iter()
+            .map(|(m, here)| {
+                let n = m.number;
+                let id = n as usize;
+                let open = md_open == Some(n);
+                let until = m
+                    .valid_to
+                    .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                    .map(|t| format!("Valid until {}", t.with_timezone(&chrono::Local).format("%-I:%M %p")))
+                    .unwrap_or_default();
+                let (prob, prob_color) = match m.watch_prob {
+                    Some(p) => (format!("{p}% watch chance"), if p >= 60 { RED } else if p >= 30 { AMBER } else { MUTED }),
+                    None => (String::new(), MUTED),
+                };
+                let sub = [m.concerning.clone(), until].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" • ");
+                let center = {
+                    let pts: Vec<(f64, f64)> = m.rings.iter().flatten().copied().collect();
+                    (!pts.is_empty()).then(|| {
+                        let k = pts.len() as f64;
+                        (pts.iter().map(|p| p.1).sum::<f64>() / k, pts.iter().map(|p| p.0).sum::<f64>() / k)
+                    })
+                };
+                let url = m.url.clone();
+                let text_lines: Vec<String> = if open { m.text.lines().map(|l| l.trim_end().to_string()).collect() } else { Vec::new() };
+                col()
+                    .id(("md", id))
+                    .gap(px(4.))
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .bg(c(PANEL_2))
+                    .border_1()
+                    .border_color(c(if here { AMBER } else { BORDER }))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(crate::ui::icons::ri("error-warning-line", 14., if here { AMBER } else { CYAN }))
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::BOLD).text_color(c(TEXT)).child(if m.name.is_empty() { "Mesoscale discussion".to_string() } else { m.name.clone() }))
+                            .when(here, |d| d.child(badge("In your area", AMBER)))
+                            .child(div().flex_1())
+                            .child(div().text_size(px(12.)).font_weight(FontWeight::BOLD).text_color(c(prob_color)).child(prob)),
+                    )
+                    .when(!m.areas.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(c(TEXT)).child(m.areas.clone())))
+                    .when(!sub.is_empty(), |d| d.child(muted(sub)))
+                    .when(!m.summary.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(c(MUTED)).child(m.summary.clone())))
+                    .when(open, |d| {
+                        d.child(
+                            col()
+                                .id(("md-text", id))
+                                .max_h(px(320.))
+                                .overflow_y_scroll()
+                                .p(px(6.))
+                                .rounded(px(4.))
+                                .bg(c(BG))
+                                .children(text_lines.into_iter().map(|l| div().min_h(px(14.)).text_size(px(11.)).text_color(c(TEXT)).child(l))),
+                        )
+                    })
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .flex_wrap()
+                            .when(!m.text.is_empty(), |d| {
+                                d.child(button_small(("md-full", id), if open { "Hide text" } else { "Full text" }).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.md_open = if this.md_open == Some(n) { None } else { Some(n) };
+                                    cx.notify();
+                                })))
+                            })
+                            .when_some(center, |d, (lat, lon)| {
+                                d.child(button_small(("md-map", id), "Show on map").on_click(cx.listener(move |this, _, _, cx| {
+                                    this.act(cx, |s, _| {
+                                        s.update_live(|l| l.mesoscale = true);
+                                        s.fly_to(crate::config::GeoView { lat, lon, zoom: 6.5 }, 1.4);
+                                    })
+                                })))
+                            })
+                            .when_some(url, |d, u| {
+                                d.child(button_small(("md-spc", id), "Open at SPC").on_click(move |_, _, _| {
+                                    let _ = open::that(&u);
+                                }))
+                            }),
+                    )
+            })
+            .collect::<Vec<_>>();
+
         col()
             .id("severe-side")
             .w(px(440.))
@@ -645,6 +742,13 @@ impl SevereCenter {
                             })))
                             .child(button_small("want-output", "Output window").on_click(cx.listener(|this, _, _, cx| this.act(cx, |s, _| s.want_output = true)))),
                     ),
+            )
+            .child(
+                section(if md_count > 0 { format!("Mesoscale discussions • {md_count} active") } else { "Mesoscale discussions".to_string() })
+                    .gap(px(6.))
+                    .child(toggle("sc-md", "Outline them on the map", md_on).on_click(cx.listener(|this, _, _, cx| this.act(cx, |s, _| s.update_live(|l| l.mesoscale = !l.mesoscale)))))
+                    .when(md_rows.is_empty(), |d| d.child(muted("No active SPC mesoscale discussions.")))
+                    .children(md_rows),
             )
             .child(
                 section("Layers")

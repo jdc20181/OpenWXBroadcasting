@@ -2,6 +2,85 @@
 
 ## Unreleased
 
+## v0.1.5 build 120820261 · December 8, 2026 · alpha
+
+### New
+
+- **Warning call-outs, TV style:** clicking a warning titles the map with it ("TORNADO WARNING"
+  in the warning's colour) and points a small Type / Until box (with time left, threat and areas)
+  at the polygon with an arrow, placed clear of the polygon, the title and the crawl. The lower
+  third no longer pops up on its own, so it doesn't sit on the crawl: Show lower third / Hide
+  lower third in the Severe Weather Center adds it for that call-out, and "Always add the
+  warning's lower third" brings back the old way. The large card is still there (turn off "Small
+  Type / Until box").
+- **Right-click menu on the map:** right-click to see everything under the pointer (storm cells
+  and their path wedges, storm track cones, each alert, most dangerous first) and pick one. Only
+  picking an alert calls it out on air; a storm or cone just opens its card.
+- **Storm cell card and storm tracks:** clicking a storm cell or its path wedge shows that storm
+  (strength, hail, lightning, motion, towns in its path with arrival times) with "Track this
+  storm". Storm track cones are rounded, widen with distance and have dashed time bands with
+  arrival times beside the cone; their card has "Remove this track", and tracking the same storm
+  again replaces its cone. Cones made from a warning follow the warning's latest motion when it
+  is updated or reissued.
+- **Live alert cut-in:** while you're live, a new warning or watch in your coverage area cuts
+  the stream to its full-screen alert graphic for 10-30 seconds, then goes back. Settings >
+  Integrations > Go Live.
+- **Go Live stream music:** play a music folder under the stream (volume, shuffle), in Settings
+  and on the On-Air tab.
+- **Crawl sponsor:** the alert crawl's label box now and then becomes a "BROUGHT TO YOU BY" card
+  with the sponsor's logo; a new alert always wins. Settings > Branding & sponsors.
+- **Current conditions box** on the map (On-Air tab) and an AM/PM clock.
+- **Mesoscale discussions in the Severe Weather Center:** active SPC discussions at a glance
+  (areas, concerning, watch chance, valid time, summary, full text), the ones touching your
+  coverage area first and highlighted, with Show on map and Open at SPC.
+- **FUTURE RADAR** label on nowcast and model radar frames, so a forecast frame is never taken
+  for the current radar.
+- **Hatched significant-severe areas:** tornado, wind and hail risk maps now hatch the areas the
+  SPC marks for higher-end storms, with a small key. Settings > Weather turns it off. These are
+  read straight from the SPC, including its new Conditional Intensity Groups (CIG 1-3: denser
+  hatching for group 2, cross-hatching for group 3).
+- **Go Live without OBS:** a GO LIVE button in the title bar streams Program straight to
+  Facebook Live (or any RTMP/RTMPS server such as YouTube) with your stream key from Settings >
+  Integrations > Go Live. Picture only: a silent audio track is sent, never your microphone or
+  computer sound. The key is never written to logs or messages.
+- **Scheduled and automatic Go Live:** set a start time (and optional length) for a stream that
+  starts by itself, and/or go live with the radar when severe weather starts (Severe Mode, or a
+  tornado or severe thunderstorm warning in your coverage area), ending by itself once it has
+  been quiet for 5 to 60 minutes. All off by default.
+- **Quick-take bar:** a thin strip under the title bar on every tab shows what is on air, a MAP
+  TO AIR button and your last five graphics aired, each one click from air. Ctrl+M puts the map
+  on air, Alt+1 to Alt+5 retake those graphics, F8 shows or hides the bar.
+- **Brand kit:** Media > Brand kit imports your logos and colours from a .zip or a folder.
+  Graphics show your logo in place of the station name (the horizontal logo in wide boxes, the
+  stacked one elsewhere), blocks behind it take the kit's dark colour, and any graphic layer can
+  use a kit colour as `$kit.<name>`. The app's own look doesn't change.
+- **Name your risk days:** Settings > Branding has a "Name for a day with a severe weather risk"
+  field (for example Weather Aware Day). The risk-day graphics use it in their titles.
+- **More catalog graphics** (from CrowdedWX build 120520261): more SPC and long-range outlook
+  layouts, a county risk map that fills each county with its SPC category, rain, snow and
+  viewer report maps, hail size and rotation track maps, and reference cards.
+
+### Fixed
+
+- **Highest threat wins:** where alerts overlap, the more dangerous one is drawn on top (a Flood
+  Watch no longer sits over a Severe Thunderstorm Watch), drawn once per threat level so the map
+  stays smooth with many alerts up.
+- **Warning call-out card** wraps its counties (whole names, "+N more") and grows to fit.
+- **Dragging the time box, legend or clock** with a lower third or crawl up grabs them where they
+  are drawn; the legend hides under a full lower third.
+- **A feed host that stops answering** is skipped for 5 minutes after 3 failures, with one log
+  line instead of a flood of errors.
+- **Faster catalog:** the Graphics library sorts the catalog once instead of on every redraw, so
+  scrolling and switching groups no longer stall for 2 to 4 seconds.
+- **Typing in the graphics editor is instant again:** selecting or deleting text in a graphic
+  could take up to a minute, because the editor's side panel rebuilt the whole template catalog
+  on every keystroke. Its template list now shows search matches only.
+- **Storm timing on severe graphics** describes the day the graphic shows and no longer says "no
+  thunderstorms expected" while the SPC has a risk at home.
+- **Smoother and lighter:** the app no longer freezes for seconds at a time in the Graphics
+  library, studios without live video stop redrawing on every frame, and the graphics preview and
+  library use less memory.
+
 ## v0.1.4 build 112820261 · November 28, 2026 · alpha
 
 A big step up: a new look, faster start-up, long-range forecasts, hundreds more graphics filled

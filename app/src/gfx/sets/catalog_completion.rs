@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tiny_skia::{Color, Mask, Paint, Pixmap, PixmapPaint, Rect, Transform};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind { Map, Imagery, Line, Bars, Table, Cards, Calendar, Photo, Timeline, Compare, MultiImagery, Matrix, Daily, Tornado }
+enum Kind { Map, SnowIceMap, Imagery, Line, Bars, Table, Cards, Calendar, Photo, Timeline, Compare, CriteriaCompare, MultiImagery, Matrix, Daily, Tornado }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format { Wide, Portrait, Square, Lower, Overlay, Ticker, Bug }
 #[derive(Clone, Copy)]
@@ -28,7 +28,7 @@ struct MoonDay { day: u8, phase: Option<f32>, label: String }
 struct Frame {
     valid: String, heading: String, note: String, unit: String,
     values: Vec<Datum>, columns: Vec<String>, rows: Vec<Vec<String>>, bullets: Vec<String>,
-    scene: Option<Scene>, media: String, credit: String, series: Vec<Series>,
+    scene: Option<Scene>, media: String, credit: String, image_legend: Vec<board::Band>, series: Vec<Series>,
     days: Vec<MoonDay>, first_weekday: u8,
     snow_threshold_in: u8, page: usize, first_hour: usize, total_hours: usize, amount_axis_max: f32, track: Vec<[f64;2]>, ahead: Vec<board::ReportPoint>,
 }
@@ -41,6 +41,12 @@ struct Input {
 include!("catalog_reference_tables.rs");
 include!("catalog_purpose_repairs.rs");
 include!("catalog_closeout_repairs.rs");
+include!("catalog_finish_scalars.rs");
+include!("catalog_finish_references.rs");
+include!("catalog_finish_supplied.rs");
+include!("catalog_finish_reports.rs");
+include!("catalog_finish_outlooks.rs");
+include!("catalog_finish_spc.rs");
 include!("catalog_live.rs");
 fn prefix(s: Spec) -> String { format!("set.catalog.{}",s.id) }
 fn token(s: Spec,field:&str) -> String { format!("{{{{{}.{field}}}}}",prefix(s)) }
@@ -50,17 +56,17 @@ fn checked(s:Spec,raw:&str) -> Option<Input> {
     let p:Input=serde_json::from_str(raw).ok()?;
     if !p.reviewed || p.id!=s.id || p.scope!=s.scope || p.period!=s.period
         || p.source.trim().is_empty() || !short(&p.source,240) || p.issued.trim().is_empty()
-        || !short(&p.issued,100) || p.frames.len()!=if matches!(s.kind,Kind::Timeline|Kind::MultiImagery){4}else if s.kind==Kind::Compare{2}else{1} {return None;}
+        || !short(&p.issued,100) || p.frames.len()!=if matches!(s.kind,Kind::Timeline|Kind::MultiImagery){4}else if matches!(s.kind,Kind::Compare|Kind::CriteriaCompare){2}else{1} {return None;}
     for f in &p.frames {
         if f.valid.trim().is_empty() || !short(&f.valid,100) || !short(&f.heading,160)
-            || !short(&f.note,400) || !short(&f.unit,80) || f.values.len()>6 || f.rows.len()>if s.kind==Kind::Matrix{24}else if s.kind==Kind::Daily{14}else if ranked(s){10}else{8}
+            || !short(&f.note,400) || !short(&f.unit,80) || f.values.len()>6 || f.rows.len()>if s.kind==Kind::Matrix{24}else if s.kind==Kind::Daily{14}else if ranked(s)||finish_report_top(s){10}else{8}
             || f.columns.len()>if s.kind==Kind::Matrix{20}else{6} || f.bullets.len()>4 || f.series.len()>8 || f.days.len()>31
             || f.values.iter().any(|d|!short(&d.label,60)||!short(&d.value,140))
             || f.columns.iter().any(|c|!short(c,60)) || f.rows.iter().any(|row|row.len()!=f.columns.len()||row.iter().any(|c|!short(c,180)))
             || f.bullets.iter().any(|b|!short(b,350)) { return None; }
-        if !purpose_contract(s,f) || !closeout_contract(s,f){return None;}
+        if !purpose_contract(s,f) || !closeout_contract(s,f) || !finish_planner_contract(s,f) || !finish_report_contract(s,f) || !finish_outlook_contract(s,f){return None;}
         match s.kind {
-            Kind::Map | Kind::Timeline | Kind::Compare | Kind::Tornado => {
+            Kind::Map | Kind::SnowIceMap | Kind::Timeline | Kind::Compare | Kind::CriteriaCompare | Kind::Tornado => {
                 let sc=f.scene.as_ref()?;
                 if !sc.reviewed || sc.panels.len()!=1 || !sc.panels[0].available()
                     || sc.panels[0].valid!=f.valid || sc.legend_title.trim().is_empty()
@@ -90,7 +96,7 @@ fn checked(s:Spec,raw:&str) -> Option<Input> {
             Kind::Cards => {if f.values.is_empty() && f.bullets.is_empty(){return None;}},
         }
     }
-    if s.kind==Kind::Compare {
+    if matches!(s.kind,Kind::Compare|Kind::CriteriaCompare) {
         let a=p.frames[0].scene.as_ref()?;let b=p.frames[1].scene.as_ref()?;
         if serde_json::to_string(&a.scope).ok()!=serde_json::to_string(&b.scope).ok()
             || serde_json::to_string(&board::bands(a)).ok()!=serde_json::to_string(&board::bands(b)).ok()
@@ -153,18 +159,18 @@ pub(super) fn build(key:&str)->Option<GraphicDoc> {
     let rect=match s.format {
         Format::Portrait=>(54.,242.,972.,1400.),Format::Square=>(54.,205.,972.,700.),
         Format::Lower|Format::Ticker=>(80.,870.,1760.,118.),
-        Format::Overlay if radar_rain(s)=>(82.,428.,1132.,510.),
-        Format::Overlay if observed_point_product(s)=>(82.,638.,1132.,300.),
+        Format::Overlay if radar_rain(s)||finish_scalar_imagery(s)||s.kind==Kind::SnowIceMap=>(82.,428.,1132.,510.),
+        Format::Overlay if observed_point_product(s)||finish_scalar(s).is_some()||finish_report(s).is_some()=>(82.,638.,1132.,300.),
         Format::Overlay=>(82.,698.,1132.,240.),
         Format::Bug=>(1400.,155.,440.,130.),Format::Wide=>(70.,205.,1780.,715.),
     };
     if s.format==Format::Overlay {
         d.layers.retain(|l|!matches!(l.kind,LayerKind::RiskMap{..}));
-        if observed_point_product(s){for layer in &mut d.layers {match layer.name.as_str(){
+        if observed_point_product(s)||(finish_scalar(s).is_some()&&!finish_scalar_imagery(s))||finish_report(s).is_some(){for layer in &mut d.layers {match layer.name.as_str(){
             "Product overlay card"|"Product overlay accent"=>{layer.y=615.;layer.h=414.;},
             "Product overlay station"=>layer.y=622.,_=>{}
         }}}
-        if radar_rain(s){for layer in &mut d.layers {match layer.name.as_str(){
+        if radar_rain(s)||finish_scalar_imagery(s)||s.kind==Kind::SnowIceMap{for layer in &mut d.layers {match layer.name.as_str(){
             "Product overlay card"|"Product overlay accent"=>{layer.y=405.;layer.h=624.;},
             "Product overlay station"=>layer.y=412.,_=>{}
         }}}
@@ -206,7 +212,7 @@ fn text(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,value:&str,r:(f32,f32,f32,f32
     draw_text_box(pm,g,value,scaled_rect(r),&TextStyle{family:font.into(),weight:Weight::SemiBold,size:size*draw_scale(),color:color(c),letter_spacing:0.},Align::Left,true,true,true,false,1.);
 }
 fn image(pm:&mut Pixmap,f:&Frame,r:(f32,f32,f32,f32))->bool {
-    let img=if let Some(live)=live_image(&f.media){live}else{
+    let img=if let Some(live)=live_image(&f.media).or_else(||finish_scalar_image(&f.media)){live}else{
         let Some(root)=crate::config::portable_root()else{return false;};
         let path=root.join("Library").join("Media").join(&f.media);
         let Some(img)=crate::gfx::render::load_image_pixmap(&path)else{return false;};
@@ -251,9 +257,12 @@ fn calendar(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,f:&Frame,r:(f32,f32,f32,f
     }
 }
 fn content(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,s:Spec,f:&Frame,r:(f32,f32,f32,f32),compact:bool) {
+    if finish_planner(s){finish_planner_draw(pm,g,font,f,r,compact);return;}
+    if compact && finish_report(s).is_some(){finish_report_strip(pm,g,font,f,r);return;}
     if snow_range(s){snow_range_draw(pm,g,font,f,r,compact);return;}
     if tornado_tally(s){tally_draw(pm,g,font,f,r);return;}
     if radar_rain(s)&&s.format==Format::Overlay {rain_overlay_draw(pm,g,font,f,r);return;}
+    if finish_scalar_imagery(s)&&s.format==Format::Overlay {finish_scalar_overlay_draw(pm,g,font,f,r);return;}
     if compact && s.kind==Kind::Tornado {tornado_callout(pm,g,font,f,r);return;}
     if compact && s.kind==Kind::Daily {daily_strip(pm,g,font,f,r);return;}
     if compact && hourly_count(s).is_some() {hourly_strip(pm,g,font,f,r);return;}
@@ -268,9 +277,9 @@ fn content(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,s:Spec,f:&Frame,r:(f32,f32
     match s.kind {
         Kind::Daily=>daily_cards(pm,g,font,f,r),
         Kind::Tornado=>tornado_callout(pm,g,font,f,r),
-        Kind::Map|Kind::Timeline|Kind::Compare=>{if let Some(sc)=&f.scene {
+        Kind::Map|Kind::SnowIceMap|Kind::Timeline|Kind::Compare|Kind::CriteriaCompare=>{if let Some(sc)=&f.scene {
             let raw=serde_json::to_string(sc).unwrap();
-            if s.format==Format::Overlay {super::product_overlay::draw(pm,g,Transform::from_translate(r.0*draw_scale(),r.1*draw_scale()).pre_scale(draw_scale(),draw_scale()),None,r.2,r.3,&format!("set:{}:{raw}",if sc.panels[0].points.is_some(){"reportoverlay"}else{"productoverlay"}),1.,font);}
+            if s.format==Format::Overlay && s.kind!=Kind::SnowIceMap {super::product_overlay::draw(pm,g,Transform::from_translate(r.0*draw_scale(),r.1*draw_scale()).pre_scale(draw_scale(),draw_scale()),None,r.2,r.3,&format!("set:{}:{raw}",if sc.panels[0].points.is_some(){"reportoverlay"}else{"productoverlay"}),1.,font);}
             else {board::draw(pm,g,Transform::from_translate(r.0*draw_scale(),r.1*draw_scale()).pre_scale(draw_scale(),draw_scale()),None,r.2,r.3,&format!("set:board:single:{raw}"),1.,font);}
         }},
         Kind::Imagery|Kind::Photo|Kind::MultiImagery=>{if !image(pm,f,(r.0,r.1,r.2,r.3-60.)){text(pm,g,font,reference::MISSING,r,30.,"#FFFFFF");}text(pm,g,font,&f.credit,(r.0,r.1+r.3-50.,r.2,45.),20.,"#B9C9D8");},
@@ -282,7 +291,7 @@ fn content(pm:&mut Pixmap,g:&mut GlyphCache,font:&str,s:Spec,f:&Frame,r:(f32,f32
             for (i,row) in f.rows.iter().enumerate(){let y=r.1+(i+1) as f32*rh;panel(pm,(r.0,y,r.2,rh-5.),if i%2==0{"#19334E"}else{"#142B43"});hourly_bars(pm,s,f,row,(r.0,y,r.2,rh-5.));for (j,c) in row.iter().enumerate(){text(pm,g,font,if c.trim().is_empty(){reference::MISSING}else{c},(r.0+j as f32*cw+8.,y+3.,cw-16.,rh-10.),24.,"#FFFFFF");}}
         },
         Kind::Cards=>{let portrait=r.3>r.2;let count=f.values.len();let cols=if portrait{1}else{2};let rows=count.div_ceil(cols).max(1);let value_h=if f.bullets.is_empty(){r.3}else{r.3*0.55};let cw=r.2/cols as f32;let ch=value_h/rows as f32;
-            for(i,d)in f.values.iter().enumerate(){let x=r.0+(i%cols) as f32*cw;let y=r.1+(i/cols) as f32*ch;panel(pm,(x+3.,y+3.,cw-6.,ch-6.),"#19334E");text(pm,g,font,&d.label,(x+18.,y+if heat_alert(s){ch*0.04}else{8.},cw-36.,ch*if heat_alert(s){0.26}else{0.30}),22.,"#70D5EF");text(pm,g,font,&if d.value.trim().is_empty(){reference::MISSING.into()}else{d.value.clone()},(x+18.,y+ch*if heat_alert(s){0.36}else{0.34},cw-36.,ch*0.58),if portrait{40.}else{45.},"#FFFFFF");}
+            for(i,d)in f.values.iter().enumerate(){let x=r.0+(i%cols) as f32*cw;let y=r.1+(i/cols) as f32*ch;panel(pm,(x+3.,y+3.,cw-6.,ch-6.),"#19334E");text(pm,g,font,&d.label,(x+18.,y+if heat_alert(s){ch*0.04}else{8.},cw-36.,ch*if heat_alert(s){0.26}else{0.30}),22.,"#70D5EF");text(pm,g,font,&if d.value.trim().is_empty(){reference::MISSING.into()}else{d.value.clone()},(x+18.,y+ch*if heat_alert(s){0.36}else{0.34},cw-36.,ch*0.58),if s.title.starts_with("Current conditions (high contrast)"){60.}else if portrait{40.}else{45.},"#FFFFFF");}
             let start=if count==0{r.1}else{r.1+value_h+8.};let bh=(r.1+r.3-start)/f.bullets.len().max(1) as f32;
             for(i,b)in f.bullets.iter().enumerate(){text(pm,g,font,b,(r.0+15.,start+i as f32*bh,r.2-30.,bh-6.),30.,"#FFFFFF");}
         },
@@ -296,7 +305,7 @@ pub(super) fn draw(pm:&mut Pixmap,g:&mut GlyphCache,local:Transform,mask:Option<
     if !open_days {out.fill(Color::from_rgba8(16,36,58,255));}
     let _scale_guard=CanvasScale::new(dw as f32/w);let lw=w;let lh=dh as f32/draw_scale();
     if let Some(p)=if raw.starts_with("live:"){live_resolve(s,raw)}else{checked(s,raw)} {
-        if s.kind==Kind::Compare {
+        if matches!(s.kind,Kind::Compare|Kind::CriteriaCompare) {
             let mut sc=p.frames[0].scene.as_ref().unwrap().clone();
             sc.panels=vec![p.frames[0].scene.as_ref().unwrap().panels[0].clone(),p.frames[1].scene.as_ref().unwrap().panels[0].clone()];
             board::draw(&mut out,g,Transform::from_scale(draw_scale(),draw_scale()),None,lw,lh-40.,&format!("set:board:compare:{}",serde_json::to_string(&sc).unwrap()),1.,font);
@@ -320,6 +329,11 @@ pub(super) fn draw(pm:&mut Pixmap,g:&mut GlyphCache,local:Transform,mask:Option<
 }
 pub(super) fn sample(d:&mut GraphicDoc) {
     let Some(&s)=SPECS.iter().find(|s|Some(s.key)==d.template.as_deref())else{return;};
+    if finish_reference_sample(s,d){return;}
+    if finish_supplied_sample(s,d){return;}
+    if finish_reports_sample(s,d){return;}
+    if finish_outlooks_sample(s,d){return;}
+    if finish_spc_sample(s,d){return;}
     if s.kind==Kind::Matrix {
         let p=reference_input(s);
         d.data_overrides.extend([(format!("{}.payload",prefix(s)),serde_json::to_string(&p).unwrap()),(format!("{}.source",prefix(s)),p.source),(format!("{}.subtitle",prefix(s)),"Educational reference • °F".into()),(format!("{}.note",prefix(s)),p.frames[0].note.clone())]);return;
@@ -327,11 +341,11 @@ pub(super) fn sample(d:&mut GraphicDoc) {
     let settings=Settings::default();let scope=default_scope(s,&settings);
     for phase in 0..s.pages{
         let mut p=Input{id:s.id.into(),scope:s.scope.into(),period:s.period.into(),reviewed:true,source:"SAMPLE ONLY • Synthetic layout fixture".into(),issued:"SAMPLE issue • Nov 23,2026".into(),frames:Vec::new()};
-        for i in 0..if matches!(s.kind,Kind::Timeline|Kind::MultiImagery){4}else if s.kind==Kind::Compare{2}else{1}{
+        for i in 0..if matches!(s.kind,Kind::Timeline|Kind::MultiImagery){4}else if matches!(s.kind,Kind::Compare|Kind::CriteriaCompare){2}else{1}{
             let mut f=Frame{valid:format!("SAMPLE • Frame {}",i+phase+1),heading:s.title.into(),note:"SAMPLE ONLY • Synthetic values • Not for broadcast".into(),unit:"SAMPLE units".into(),..Default::default()};
             f.values=s.fields.iter().take(6).enumerate().map(|(i,label)|Datum{label:(*label).into(),value:format!("SAMPLE value {}",i+1)}).collect();
             match s.kind {
-                Kind::Map|Kind::Timeline|Kind::Compare|Kind::Tornado=>{let mut sc=board::empty(Layout::Single);sc.reviewed=true;sc.scope=scope.clone();sc.legend_title=format!("SAMPLE • {} • Supplied units",s.title);sc.palette=match s.palette{1=>board::Palette::RainTotal,2=>board::Palette::SnowTotal,_=>board::Palette::Category};sc.legend=["#3855B8","#387DD0","#28B8D2","#37BE83","#D6DB45","#F5A332","#EB5538","#B52643"].iter().enumerate().map(|(i,c)|board::Band{label:format!("SAMPLE class {}",i+1),color:(*c).into()}).collect();sc.panels[0].title=s.title.chars().take(80).collect();sc.panels[0].valid=f.valid.clone();sc.panels[0].detail="SAMPLE ONLY • Synthetic county categories".into();let bins=board::bands(&sc).len();if let Some(all)=crate::map::boundaries::counties_named(){sc.panels[0].counties=Some(board::selected(&all,&scope).iter().enumerate().map(|(j,c)|(c.fips.clone(),(j+i+phase)%bins)).collect());}f.scene=Some(sc);},
+                Kind::Map|Kind::SnowIceMap|Kind::Timeline|Kind::Compare|Kind::CriteriaCompare|Kind::Tornado=>{let mut sc=board::empty(Layout::Single);sc.reviewed=true;sc.scope=scope.clone();sc.legend_title=format!("SAMPLE • {} • Supplied units",s.title);sc.palette=match s.palette{1=>board::Palette::RainTotal,2=>board::Palette::SnowTotal,_=>board::Palette::Category};sc.legend=["#3855B8","#387DD0","#28B8D2","#37BE83","#D6DB45","#F5A332","#EB5538","#B52643"].iter().enumerate().map(|(i,c)|board::Band{label:format!("SAMPLE class {}",i+1),color:(*c).into()}).collect();sc.panels[0].title=s.title.chars().take(80).collect();sc.panels[0].valid=f.valid.clone();sc.panels[0].detail="SAMPLE ONLY • Synthetic county categories".into();let bins=board::bands(&sc).len();if let Some(all)=crate::map::boundaries::counties_named(){sc.panels[0].counties=Some(board::selected(&all,&scope).iter().enumerate().map(|(j,c)|(c.fips.clone(),(j+i+phase)%bins)).collect());}f.scene=Some(sc);},
                 Kind::Imagery|Kind::Photo|Kind::MultiImagery=>{f.media="sets-qa-image.png".into();f.credit="SAMPLE IMAGE • Synthetic fixture • Not source imagery".into();},
                 Kind::Line|Kind::Bars=>{f.series=vec![Series{name:s.title.chars().take(65).collect(),unit:"SAMPLE units".into(),color:"#70D5EF".into(),labels:(0..8).map(|j|format!("SAMPLE {j}")).collect(),values:(0..8).map(|j|if j==4{None}else{Some((j*3+phase) as f32)}).collect()}];},
                 Kind::Calendar=>{f.first_weekday=2;f.days=(1..=30).map(|day|MoonDay{day,phase:Some(day as f32/30.),label:"SAMPLE phase".into()}).collect();},
@@ -339,7 +353,7 @@ pub(super) fn sample(d:&mut GraphicDoc) {
                 Kind::Daily=>{},
                 Kind::Table=>{f.columns=s.fields.iter().take(6).map(|c|(*c).into()).collect();f.rows=(0..5).map(|i|f.columns.iter().map(|_|format!("SAMPLE {}",i+1)).collect()).collect();},
                 Kind::Cards=>{f.bullets=vec!["SAMPLE ONLY • Producer-supplied copy appears here".into(),"Synthetic text exercises wrapping and spacing".into()];},
-            }purpose_sample(s,&mut f,phase,i,&scope);closeout_sample(s,&mut f,i);p.frames.push(f);
+            }purpose_sample(s,&mut f,phase,i,&scope);closeout_sample(s,&mut f,i);finish_scalar_sample(s,&mut f);finish_cold_compare_sample(s,&mut f,i);p.frames.push(f);
         }
         closeout_metadata(s,&mut p);
         let field=if s.pages>1{format!("payload_{phase}")}else{"payload".into()};d.data_overrides.push((format!("{}.{field}",prefix(s)),serde_json::to_string(&p).unwrap()));
@@ -388,7 +402,7 @@ mod contract_tests {
     }
     #[test]
     fn product_identity_review_and_timestamps_are_required() {
-        for kind in [Kind::Map,Kind::Imagery,Kind::Line,Kind::Bars,Kind::Table,Kind::Cards,Kind::Calendar,Kind::Timeline,Kind::Compare,Kind::MultiImagery,Kind::Matrix,Kind::Daily,Kind::Tornado] {
+        for kind in [Kind::Map,Kind::SnowIceMap,Kind::Imagery,Kind::Line,Kind::Bars,Kind::Table,Kind::Cards,Kind::Calendar,Kind::Timeline,Kind::Compare,Kind::CriteriaCompare,Kind::MultiImagery,Kind::Matrix,Kind::Daily,Kind::Tornado] {
             let Some(&s)=SPECS.iter().find(|s|s.kind==kind && s.pages==1)else{continue;};
             let mut d=build(s.key).unwrap();sample(&mut d);
             let raw=&d.data_overrides.iter().find(|(k,_)|k==&format!("{}.payload",prefix(s))).unwrap().1;
@@ -427,7 +441,7 @@ mod reference_contract_tests {
     }
     #[test]
     fn comparison_rejects_different_geography_or_legend() {
-        let &s=SPECS.iter().find(|s|s.kind==Kind::Compare).unwrap();let mut d=build(s.key).unwrap();sample(&mut d);
+        let &s=SPECS.iter().find(|s|matches!(s.kind,Kind::Compare|Kind::CriteriaCompare)).unwrap();let mut d=build(s.key).unwrap();sample(&mut d);
         let raw=&d.data_overrides.iter().find(|(k,_)|k==&format!("{}.payload",prefix(s))).unwrap().1;
         let valid=checked(s,raw).unwrap();let mut wrong=valid.clone();wrong.frames[1].scene.as_mut().unwrap().legend[0].label="Other units".into();assert!(checked(s,&serde_json::to_string(&wrong).unwrap()).is_none());
         let mut wrong=valid;wrong.frames[1].scene.as_mut().unwrap().scope.bbox=Some([-88.,37.,-86.,39.]);assert!(checked(s,&serde_json::to_string(&wrong).unwrap()).is_none());

@@ -278,6 +278,39 @@ impl Alert {
         }
     }
 
+    /// Threat rank for the map (higher = more dangerous). Where alerts overlap, the higher one
+    /// is the one drawn there, like the warning polygons: a Severe Thunderstorm Watch shows over a
+    /// Flood Watch instead of the two tints mixing. Lists and county clicks still show every alert.
+    pub fn threat_rank(&self) -> u8 {
+        let e = self.event.to_lowercase();
+        let emergency = self.threat_tag().is_some();
+        if e.contains("tornado warning") {
+            if emergency { 100 } else { 95 }
+        } else if e.contains("extreme wind warning") {
+            94
+        } else if e.contains("flash flood warning") {
+            if emergency { 92 } else { 88 }
+        } else if e.contains("severe thunderstorm warning") {
+            if emergency { 91 } else { 90 }
+        } else if e.contains("warning") {
+            70
+        } else if e.contains("tornado watch") {
+            60
+        } else if e.contains("severe thunderstorm watch") {
+            55
+        } else if e.contains("flash flood watch") {
+            45
+        } else if e.contains("flood watch") {
+            42
+        } else if e.contains("watch") {
+            40
+        } else if e.contains("advisory") {
+            20
+        } else {
+            10
+        }
+    }
+
     pub fn from_feature(feature: &serde_json::Value) -> Option<Alert> {
         let props = feature.get("properties")?;
         let s = |key: &str| {
@@ -547,6 +580,42 @@ pub struct SpcArea {
     pub rings: Vec<Vec<(f64, f64)>>,
 }
 
+impl SpcArea {
+    /// SPC's hatched "higher intensity" areas, which are not probabilities: the older SIGN
+    /// (significant severe) areas, and the Conditional Intensity Groups CIG1-CIG3 that replaced
+    /// them on the tornado / wind / hail outlooks. Returns the group (SIGN counts as 1).
+    pub fn intensity(&self) -> Option<u8> {
+        let label = self.label.trim().to_ascii_uppercase();
+        if let Some(n) = label.strip_prefix("CIG") {
+            return Some(n.trim().parse::<u8>().unwrap_or(1).clamp(1, 3));
+        }
+        label.contains("SIG").then_some(1)
+    }
+
+    pub fn is_intensity(&self) -> bool {
+        self.intensity().is_some()
+    }
+}
+
+/// The hatched areas of one SPC intensity file (`dayNotlk_cigtorn.lyr.geojson`,
+/// `day3otlk_sigprob.lyr.geojson`, ...). Empty days come as an empty GeometryCollection.
+pub fn parse_spc_intensity(value: &serde_json::Value) -> Vec<SpcArea> {
+    let mut out = Vec::new();
+    for feature in value.get("features").and_then(|f| f.as_array()).into_iter().flatten() {
+        let label = feature.get("properties").and_then(|p| p.get("LABEL")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let mut rings = Vec::new();
+        if let Some(g) = feature.get("geometry") {
+            collect_rings(g, &mut rings);
+        }
+        rings.retain(|r| r.len() >= 3);
+        let area = SpcArea { label, rank: 0, stroke: "#000000".into(), fill: "#000000".into(), fill_opacity: 0.0, rings };
+        if let Some(level) = area.intensity().filter(|_| !area.rings.is_empty()) {
+            out.push(SpcArea { rank: 100 + level as i32, ..area });
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SpcDay {
     pub day: u8,
@@ -714,6 +783,170 @@ pub struct MesoDiscussion {
     /// Link to the full discussion on spc.noaa.gov, when given.
     pub url: Option<String>,
     pub rings: Vec<Vec<(f64, f64)>>,
+    /// Discussion number (2525), 0 when unknown.
+    pub number: u32,
+    /// "North FL into southeast GA".
+    pub areas: String,
+    /// "Severe potential...Watch unlikely".
+    pub concerning: String,
+    /// Probability of watch issuance, percent.
+    pub watch_prob: Option<u8>,
+    /// Valid window, Unix seconds (UTC).
+    pub valid_from: Option<i64>,
+    pub valid_to: Option<i64>,
+    /// "1227 PM CST Mon Dec 07 2026".
+    pub issued: String,
+    pub summary: String,
+    /// The whole discussion as SPC wrote it.
+    pub text: String,
+}
+
+impl MesoDiscussion {
+    /// Still in effect at `now` (no valid time = trust the map service that listed it).
+    pub fn active_at(&self, now: i64) -> bool {
+        self.valid_to.is_none_or(|t| t > now)
+    }
+
+    /// Any part of the outline within `km` of a point (or the point inside it).
+    pub fn near(&self, lat: f64, lon: f64, km: f64) -> bool {
+        self.rings.iter().any(|r| {
+            point_in_ring(r, lon, lat) || r.iter().any(|(x, y)| crate::map::geo::haversine_km(lat, lon, *y, *x) <= km)
+        })
+    }
+}
+
+/// The text between `<pre>` and `</pre>` of an SPC product page.
+pub fn spc_pre_text(html: &str) -> Option<String> {
+    let start = html.find("<pre>")? + 5;
+    let end = start + html[start..].find("</pre>")?;
+    let raw = &html[start..end];
+    // Drop any inline tags and decode the few entities SPC uses.
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    Some(out.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").trim_matches('\n').to_string())
+}
+
+/// MD numbers linked from the SPC mesoscale discussion page (newest first, no repeats).
+pub fn spc_md_numbers(html: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (i, _) in html.match_indices("/md") {
+        let digits: String = html[i + 3..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 4 && html[i + 3 + digits.len()..].starts_with(".html") {
+            if let Ok(n) = digits.parse::<u32>() {
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    out.sort_unstable_by(|a, b| b.cmp(a));
+    out
+}
+
+/// One SPC mesoscale discussion's text into its fields (number, areas, concerning, watch
+/// probability, valid window, summary, LAT...LON outline).
+pub fn parse_md_text(text: &str) -> MesoDiscussion {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    // A labelled paragraph: "Areas affected...north FL" plus its wrapped lines up to a blank.
+    let field = |label: &str| -> String {
+        let Some(i) = lines.iter().position(|l| l.to_uppercase().starts_with(label)) else { return String::new() };
+        let mut out = lines[i][label.len()..].trim_start_matches('.').trim().to_string();
+        for l in &lines[i + 1..] {
+            if l.is_empty() {
+                break;
+            }
+            out.push(' ');
+            out.push_str(l);
+        }
+        out.trim().to_string()
+    };
+    let number = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("Mesoscale Discussion").and_then(|r| r.trim().parse::<u32>().ok()))
+        .unwrap_or(0);
+    let issued = lines.iter().position(|l| l.starts_with("NWS Storm Prediction Center")).and_then(|i| lines.get(i + 1)).map(|s| s.to_string()).unwrap_or_default();
+    let watch_prob = field("PROBABILITY OF WATCH ISSUANCE").split_whitespace().next().and_then(|n| n.parse::<u8>().ok());
+    let (valid_from, valid_to) = parse_md_valid(&field("VALID"), &issued);
+    // LAT...LON   29908140 29638216 ... : LLLLOOOO, longitude west; below 50 means 1xx.
+    let mut ring = Vec::new();
+    if let Some(i) = lines.iter().position(|l| l.starts_with("LAT...LON")) {
+        let mut tokens: Vec<&str> = lines[i]["LAT...LON".len()..].split_whitespace().collect();
+        for l in &lines[i + 1..] {
+            if l.is_empty() || !l.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                break;
+            }
+            tokens.extend(l.split_whitespace());
+        }
+        for t in tokens.into_iter().filter(|t| t.len() == 8 && t.chars().all(|c| c.is_ascii_digit())) {
+            let lat = t[..4].parse::<f64>().unwrap_or(0.0) / 100.0;
+            let mut lon = t[4..].parse::<f64>().unwrap_or(0.0) / 100.0;
+            if lon < 50.0 {
+                lon += 100.0;
+            }
+            ring.push((-lon, lat));
+        }
+    }
+    MesoDiscussion {
+        name: if number > 0 { format!("MD {number}") } else { String::new() },
+        url: (number > 0).then(|| format!("https://www.spc.noaa.gov/products/md/md{number:04}.html")),
+        rings: if ring.len() >= 3 { vec![ring] } else { Vec::new() },
+        number,
+        areas: field("AREAS AFFECTED"),
+        concerning: field("CONCERNING"),
+        watch_prob,
+        valid_from,
+        valid_to,
+        issued,
+        summary: field("SUMMARY"),
+        text: text.to_string(),
+    }
+}
+
+/// "071827Z - 072130Z" (DDHHMM UTC) with the month and year from the issue line
+/// ("1227 PM CST Mon Dec 07 2026").
+pub fn parse_md_valid(valid: &str, issued: &str) -> (Option<i64>, Option<i64>) {
+    use chrono::{Datelike, NaiveDate, TimeZone};
+    let words: Vec<&str> = issued.split_whitespace().collect();
+    let n = words.len();
+    let base = (n >= 3)
+        .then(|| {
+            let year: i32 = words[n - 1].parse().ok()?;
+            let day: u32 = words[n - 2].parse().ok()?;
+            let month = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"].iter().position(|m| words[n - 3].eq_ignore_ascii_case(m))? as u32 + 1;
+            NaiveDate::from_ymd_opt(year, month, day)
+        })
+        .flatten();
+    let Some(base) = base else { return (None, None) };
+    let stamp = |s: &str| -> Option<i64> {
+        let s = s.trim().trim_end_matches('Z');
+        if s.len() != 6 {
+            return None;
+        }
+        let (d, h, m) = (s[..2].parse::<u32>().ok()?, s[2..4].parse::<u32>().ok()?, s[4..].parse::<u32>().ok()?);
+        // The valid day is near the issue day; it can roll into the next (or previous) month.
+        let mut date = base.with_day(d.min(28)).and_then(|_| base.with_day(d));
+        if d + 15 < base.day() {
+            let next = if base.month() == 12 { NaiveDate::from_ymd_opt(base.year() + 1, 1, 1) } else { NaiveDate::from_ymd_opt(base.year(), base.month() + 1, 1) };
+            date = next.and_then(|n| n.with_day(d));
+        } else if d > base.day() + 15 {
+            let prev = base.with_day(1).and_then(|f| f.pred_opt());
+            date = prev.and_then(|p| p.with_day(d));
+        }
+        let t = date?.and_hms_opt(h, m, 0)?;
+        Some(chrono::Utc.from_utc_datetime(&t).timestamp())
+    };
+    let mut parts = valid.split('-');
+    let from = parts.next().and_then(stamp);
+    let to = parts.next().and_then(stamp);
+    (from, to)
 }
 
 pub fn parse_mesoscale(value: &serde_json::Value) -> Vec<MesoDiscussion> {
@@ -736,7 +969,7 @@ pub fn parse_mesoscale(value: &serde_json::Value) -> Vec<MesoDiscussion> {
                 .map(str::to_string);
             let mut rings = Vec::new();
             collect_rings(feature.get("geometry")?, &mut rings);
-            Some(MesoDiscussion { name, url, rings })
+            Some(MesoDiscussion { name, url, rings, ..Default::default() })
         })
         .collect()
 }
@@ -1534,6 +1767,46 @@ pub fn parse_road_events(value: &serde_json::Value) -> Vec<RoadEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MD_PAGE: &str = "<html><body><center><a href=\"/products/md/md2525.html\">Most recently issued Mesoscale Discussion #2525.</a></center>\n<a href=\"/products/md/md2524.html\">x</a><a href=\"/products/md/md2525.html\">again</a>\n<pre>\n\n   Mesoscale Discussion 2525\n   NWS Storm Prediction Center Norman OK\n   1227 PM CST Mon Dec 07 2026\n\n   Areas affected...North FL into southeast GA\n\n   Concerning...Severe potential...Watch unlikely \n\n   Valid 071827Z - 072130Z\n\n   Probability of Watch Issuance...5 percent\n\n   SUMMARY...Localized damaging winds are possible this\n   afternoon.\n\n   DISCUSSION...A cold front will continue moving across north FL.\n\n   ATTN...WFO...CHS...JAX...TAE...\n\n   LAT...LON   29908140 29638216 29578333 30058401 31338220 31828116\n               31708075 30858127 29908140 \n\n   MOST PROBABLE PEAK WIND GUST...UP TO 60 MPH\n\n</pre></body></html>";
+
+    #[test]
+    fn spc_md_text_parses_every_field() {
+        assert_eq!(spc_md_numbers(MD_PAGE), vec![2525, 2524]);
+        let text = spc_pre_text(MD_PAGE).unwrap();
+        let md = parse_md_text(&text);
+        assert_eq!(md.number, 2525);
+        assert_eq!(md.name, "MD 2525");
+        assert_eq!(md.areas, "North FL into southeast GA");
+        assert_eq!(md.concerning, "Severe potential...Watch unlikely");
+        assert_eq!(md.watch_prob, Some(5));
+        assert_eq!(md.issued, "1227 PM CST Mon Dec 07 2026");
+        assert_eq!(md.summary, "Localized damaging winds are possible this afternoon.");
+        assert_eq!(md.url.as_deref(), Some("https://www.spc.noaa.gov/products/md/md2525.html"));
+        let from = chrono::DateTime::from_timestamp(md.valid_from.unwrap(), 0).unwrap();
+        let to = chrono::DateTime::from_timestamp(md.valid_to.unwrap(), 0).unwrap();
+        assert_eq!(from.to_rfc3339(), "2026-12-07T18:27:00+00:00");
+        assert_eq!(to.to_rfc3339(), "2026-12-07T21:30:00+00:00");
+        assert!(md.active_at(md.valid_to.unwrap() - 60) && !md.active_at(md.valid_to.unwrap() + 60));
+        let ring = &md.rings[0];
+        assert_eq!(ring.len(), 9);
+        assert_eq!(ring[0], (-81.40, 29.90));
+        assert!(md.near(30.5, -82.5, 1.0), "Lake City FL is inside");
+        assert!(!md.near(38.4, -86.9, 50.0), "southern Indiana is not");
+    }
+
+    #[test]
+    fn spc_md_valid_rolls_over_month_and_year_and_far_west_lon() {
+        let (from, to) = parse_md_valid("312330Z - 010130Z", "0520 PM CST Thu Dec 31 2026");
+        let f = chrono::DateTime::from_timestamp(from.unwrap(), 0).unwrap().to_rfc3339();
+        let t = chrono::DateTime::from_timestamp(to.unwrap(), 0).unwrap().to_rfc3339();
+        assert_eq!(f, "2026-12-31T23:30:00+00:00");
+        assert_eq!(t, "2027-01-01T01:30:00+00:00");
+        let md = parse_md_text("Mesoscale Discussion 0042\nLAT...LON   35000150 36000150 36000250 35000150\n");
+        assert_eq!(md.number, 42);
+        assert_eq!(md.rings[0][0], (-101.50, 35.0));
+        assert_eq!(md.watch_prob, None);
+    }
 
     #[test]
     fn spc_day48_reads_areas_and_spc_notes() {

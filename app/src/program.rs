@@ -245,6 +245,8 @@ pub struct Compositor {
     onair_map: Arc<Mutex<Option<BusFrame>>>,
     recorder: Arc<Mutex<Option<SyncSender<RecordFrame>>>>,
     map_recorder: Arc<Mutex<Option<SyncSender<RecordFrame>>>>,
+    /// Go Live: Program frames for the stream sender (separate from recording).
+    streamer: Arc<Mutex<Option<SyncSender<RecordFrame>>>>,
     serial: Arc<AtomicU64>,
     pub engine: MapEngine,
     pub stats: Arc<Mutex<FrameStats>>,
@@ -263,6 +265,7 @@ impl Compositor {
             onair_map: Arc::new(Mutex::new(None)),
             recorder: Arc::new(Mutex::new(None)),
             map_recorder: Arc::new(Mutex::new(None)),
+            streamer: Arc::new(Mutex::new(None)),
             serial: Arc::new(AtomicU64::new(0)),
             engine,
             stats: Arc::new(Mutex::new(FrameStats::default())),
@@ -389,6 +392,11 @@ impl Compositor {
         if let Ok(mut slot) = self.map_recorder.lock() { *slot = tx; }
     }
 
+    /// Go Live feed (Program frames, alongside any recording).
+    pub fn set_streamer(&self, tx: Option<SyncSender<RecordFrame>>) {
+        if let Ok(mut slot) = self.streamer.lock() { *slot = tx; }
+    }
+
     pub fn stats(&self) -> FrameStats {
         self.stats.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -416,7 +424,7 @@ impl Compositor {
         // The last picture each recorder was given: an unchanged frame isn't sent again (the
         // encoder stretches the previous one to its real duration), so a still map or graphic
         // costs the encoder nothing and the compositor keeps its frame rate.
-        let mut last_recorded: [Option<Arc<Pixmap>>; 2] = [None, None];
+        let mut last_recorded: [Option<Arc<Pixmap>>; 3] = [None, None, None];
         let mut clip_cache: Option<(Arc<crate::clip::Clip>, usize, Arc<Pixmap>)> = None;
         let mut frame_time = Duration::from_secs_f64(1.0 / FPS as f64);
         let mut whole_fps = FPS as u64;
@@ -654,7 +662,7 @@ impl Compositor {
             }
 
             // Separate recorders keep a replay export off Program.
-            for (n, (slot, image)) in [(&self.recorder, &program_pm), (&self.map_recorder, &map_pm)].into_iter().enumerate() {
+            for (n, (slot, image)) in [(&self.recorder, &program_pm), (&self.map_recorder, &map_pm), (&self.streamer, &program_pm)].into_iter().enumerate() {
             if let Ok(mut recorder) = slot.lock() {
                 if recorder.is_none() {
                     last_recorded[n] = None;
@@ -794,21 +802,31 @@ impl Compositor {
             };
             let vp = Viewport::new(view, FRAME_W, FRAME_H);
             let data_time = draw_data_under(pm, glyphs, &vp, scene, state, particles, None);
+            let radar_forecast = radar_frame_is_forecast(scene, state);
             overlays::draw_scene_layers(pm, glyphs, &vp, scene, &state.data, &settings.brand, state.radar_time);
             draw_data_over(pm, glyphs, &vp, scene, state, stage != BusStage::Base);
             overlays::draw_raised_area(pm, &vp, scene, state.radar_time);
+            // A warning call-out titles the map with the warning ("TORNADO WARNING").
+            let headlined = callout_headline(scene, state);
+            let scene = headlined.as_ref().unwrap_or(scene);
             // A lower third on the map (warning call-out, overlay graphic) takes the bottom of
             // the frame: lift the legend, time box and clock above it instead of under it.
             match overlay_bottom_lift(state) {
                 Some(lift) => {
                     let mut lifted = scene.clone();
+                    // A full lower third (not just a crawl) hides the legend while it is up:
+                    // lifted that far it would float over the radar. The time box and clock
+                    // still move above the bar.
+                    if lift > LEGEND_AUTOHIDE_LIFT {
+                        lifted.show_legend = false;
+                    }
                     for key in ["legend", "time", "clock"] {
                         let (dx, dy) = lifted.onair_offsets.get(key).copied().unwrap_or((0.0, 0.0));
                         lifted.onair_offsets.insert(key.to_string(), (dx, dy - lift));
                     }
-                    overlays::draw_onair(pm, glyphs, &lifted, settings, state.radar_time, data_time, logo, sponsor_logo);
+                    overlays::draw_onair(pm, glyphs, &lifted, settings, state.radar_time, radar_forecast, data_time, logo, sponsor_logo);
                 }
-                None => overlays::draw_onair(pm, glyphs, scene, settings, state.radar_time, data_time, logo, sponsor_logo),
+                None => overlays::draw_onair(pm, glyphs, scene, settings, state.radar_time, radar_forecast, data_time, logo, sponsor_logo),
             }
         } else {
             let (pw, ph) = layout.panel_size();
@@ -914,7 +932,7 @@ impl Compositor {
             chrome.show_title = false;
             chrome.show_legend = false;
             chrome.show_timestamp = false;
-            overlays::draw_onair(pm, glyphs, &chrome, settings, state.radar_time, None, logo, sponsor_logo);
+            overlays::draw_onair(pm, glyphs, &chrome, settings, state.radar_time, false, None, logo, sponsor_logo);
         }
 
         if stage != BusStage::Base {
@@ -930,6 +948,9 @@ impl Compositor {
         let slots = state.map_overlay_slots.iter().map(|slot| slot.as_ref().map(|(doc, started)| (doc, *started)));
         for (key, overlay) in MapScene::OVERLAY_POSITIONS.into_iter().zip(std::iter::once(primary).chain(slots)) {
             let Some((doc, started)) = overlay else { continue };
+            // Alert crawl: "SPONSORED BY" in the label box now and then (crawl_sponsor.rs).
+            let blended = crate::crawl_sponsor::apply(doc);
+            let doc = blended.as_ref().unwrap_or(doc);
             let ctx = RenderCtx {
                 bindings,
                 brand: &settings.brand,
@@ -998,15 +1019,40 @@ pub fn forecast_span(scene: &MapScene, snapshot: &WxSnapshot) -> u32 {
 
 /// How far (frame px) to lift the bottom on-air elements so they clear an overlay graphic's
 /// lower third: None when no overlay reaches into the bottom of the frame.
+/// True when the radar frame on screen is a nowcast (forecast) frame, so the time box reads
+/// FUTURE RADAR instead of RADAR.
+fn radar_frame_is_forecast(scene: &MapScene, state: &ProgramState) -> bool {
+    let Some(radar) = state.data.radar.as_ref() else { return false };
+    nowcast_frame(scene.radar.enabled && scene.radar.include_nowcast, state.radar_time, &radar.radar)
+}
+
+pub(crate) fn nowcast_frame(nowcast_on: bool, shown: Option<i64>, frames: &crate::data::RadarFrames) -> bool {
+    let Some(t) = shown else { return false };
+    if !nowcast_on {
+        return false;
+    }
+    frames.nowcast.iter().any(|f| f.time == t) || frames.past.last().is_some_and(|last| t > last.time && !frames.nowcast.is_empty())
+}
+
+/// A lift bigger than this (px) means a full lower third is up, not a crawl: the legend hides.
+pub(crate) const LEGEND_AUTOHIDE_LIFT: f32 = 180.0;
+
 fn overlay_bottom_lift(state: &ProgramState) -> Option<f32> {
-    let docs = state.map_overlay.iter().chain(state.map_overlay_slots.iter().flatten().map(|(doc, _)| doc));
+    bottom_lift(state.map_overlay.iter().chain(state.map_overlay_slots.iter().flatten().map(|(doc, _)| doc)))
+}
+
+/// How far a lower third on the map lifts the legend, time box and clock. Shared with Map
+/// Studio's Arrange hit-test so the boxes are grabbed where they are drawn.
+pub(crate) fn bottom_lift<'a>(docs: impl Iterator<Item = &'a GraphicDoc>) -> Option<f32> {
     let mut top: Option<f32> = None;
     for doc in docs {
         let scale = FRAME_H as f32 / doc.height.max(1) as f32;
         for layer in doc.layers.iter().filter(|l| l.visible && l.h > 0.0) {
             let (y, bottom, width) = (layer.y * scale, (layer.y + layer.h) * scale, layer.w * scale);
-            // Wide bars in the bottom third (a lower third), not small corner bugs.
-            if y > FRAME_H as f32 * 0.55 && bottom > FRAME_H as f32 * 0.8 && width > FRAME_W as f32 * 0.3 {
+            // Wide bars in the bottom part of the frame (a lower third's bars and panels, a crawl),
+            // not small corner bugs. Every such bar counts, so the topmost one (a warning lower
+            // third's event bar at 770 px) sets the lift, not the panel under it.
+            if y > FRAME_H as f32 * 0.55 && bottom > y && width > FRAME_W as f32 * 0.3 {
                 top = Some(top.map_or(y, |t: f32| t.min(y)));
             }
         }
@@ -1115,14 +1161,39 @@ fn draw_data_over(pm: &mut Pixmap, glyphs: &mut crate::gfx::text::GlyphCache, vp
     }
 }
 
+/// The called-out alert, if it is drawn on this map (it follows the alert switches).
+fn called_out_alert<'a>(scene: &MapScene, state: &'a ProgramState) -> Option<&'a crate::data::Alert> {
+    let id = scene.selected_alert.as_ref()?;
+    state
+        .data
+        .map_alerts
+        .iter()
+        .chain(state.data.local_alerts.iter())
+        .find(|a| &a.id == id)
+        .filter(|a| scene.warnings && scene.alert_kinds.allows(a))
+}
+
+/// The scene with its title replaced by the called-out warning's name, in the warning's colour
+/// (setting "Title the map with the warning's name"). None when nothing is called out.
+fn callout_headline(scene: &MapScene, state: &ProgramState) -> Option<MapScene> {
+    if !state.settings.callout_headline {
+        return None;
+    }
+    let alert = called_out_alert(scene, state)?;
+    let c = crate::gfx::parse_hex(alert.color())?;
+    let mut titled = scene.clone();
+    titled.title = alert.event.to_uppercase();
+    titled.custom_title = true;
+    titled.show_title = true;
+    titled.title_accent = Some([(c.red() * 255.0).round() as u8, (c.green() * 255.0).round() as u8, (c.blue() * 255.0).round() as u8]);
+    Some(titled)
+}
+
 /// The called-out alert's pulsing marker.
 fn draw_alert_pulse(pm: &mut Pixmap, glyphs: &mut crate::gfx::text::GlyphCache, vp: &Viewport, scene: &MapScene, state: &ProgramState) {
-    let Some(id) = &scene.selected_alert else { return };
-    let Some(alert) = state.data.map_alerts.iter().chain(state.data.local_alerts.iter()).find(|a| &a.id == id) else { return };
-    if !(scene.warnings && scene.alert_kinds.allows(alert)) {
-        return;
-    }
-    overlays_layers::draw_alert_blip(pm, glyphs, vp, alert, state.blip_started.elapsed().as_secs_f32(), &state.settings.brand, state.settings.clock_24h);
+    let Some(alert) = called_out_alert(scene, state) else { return };
+    let s = &state.settings;
+    overlays_layers::draw_alert_blip(pm, glyphs, vp, alert, state.blip_started.elapsed().as_secs_f32(), &s.brand, s.clock_24h, s.callout_compact);
 }
 
 /// Conditions ticker: a dark band along the bottom with the text crawling right to left.
@@ -1403,5 +1474,32 @@ mod output_rate_tests {
         assert_eq!(output_fps(144.0), 30.0);
         assert_eq!(output_fps_whole(59.94), 60);
         assert_eq!(output_fps_whole(29.97), 30);
+    }
+
+    #[test]
+    fn future_radar_kicker_only_for_forecast_frames() {
+        use crate::data::{RadarFrame, RadarFrames};
+        use crate::map::overlays::{futurecast_kicker, radar_kicker};
+        let f = |time| RadarFrame { time, path: String::new() };
+        let frames = RadarFrames { past: vec![f(100), f(200)], nowcast: vec![f(300), f(400)] };
+        // Observed frames stay RADAR, also with the nowcast switched on.
+        assert!(!nowcast_frame(true, Some(200), &frames));
+        assert!(!nowcast_frame(true, Some(100), &frames));
+        // Nowcast frames are FUTURE RADAR.
+        assert!(nowcast_frame(true, Some(300), &frames));
+        assert!(nowcast_frame(true, Some(400), &frames));
+        // Nowcast off, or no frame shown: observed.
+        assert!(!nowcast_frame(false, Some(300), &frames));
+        assert!(!nowcast_frame(true, None, &frames));
+        assert_eq!(radar_kicker(false), "RADAR");
+        assert_eq!(radar_kicker(true), "FUTURE RADAR");
+        assert_eq!(futurecast_kicker(crate::futurecast::Product::HrrrReflectivity), "HRRR FUTURE RADAR");
+        assert_eq!(futurecast_kicker(crate::futurecast::Product::GfsReflectivity), "GFS FUTURE RADAR");
+        assert!(!futurecast_kicker(crate::futurecast::Product::Temperature).contains("RADAR"));
+        assert!(futurecast_kicker(crate::futurecast::Product::Temperature).contains("FORECAST"));
+        assert_eq!(futurecast_kicker(crate::futurecast::Product::Precipitation), "GFS FUTURECAST");
+        let t = chrono::NaiveTime::from_hms_opt(17, 48, 0).unwrap();
+        assert_eq!(crate::map::overlays::clock_label(t, false), "5:48 PM");
+        assert_eq!(crate::map::overlays::clock_label(t, true), "17:48");
     }
 }

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 /// (action id, label, default chord, where it works).
-pub const ACTIONS: [(&str, &str, &str, &str); 9] = [
+pub const ACTIONS: [(&str, &str, &str, &str); 16] = [
     ("next", "Next scene", "space", "Show Builder and output window"),
     ("prev", "Previous scene", "left", "Show Builder and output window"),
     ("take", "Take to air (same as the Take button)", "ctrl+enter", "Anywhere"),
@@ -14,6 +14,13 @@ pub const ACTIONS: [(&str, &str, &str, &str); 9] = [
     ("record", "Record on / off", "ctrl+r", "Anywhere"),
     ("refresh", "Refresh radar", "f5", "Anywhere"),
     ("output", "Open or close the output window", "f10", "Anywhere"),
+    ("map", "Live map to air", "ctrl+m", "Anywhere"),
+    ("quick1", "Quick take 1 (newest graphic aired)", "alt+1", "Anywhere"),
+    ("quick2", "Quick take 2", "alt+2", "Anywhere"),
+    ("quick3", "Quick take 3", "alt+3", "Anywhere"),
+    ("quick4", "Quick take 4", "alt+4", "Anywhere"),
+    ("quick5", "Quick take 5", "alt+5", "Anywhere"),
+    ("quickbar", "Show or hide the quick-take bar", "f8", "Anywhere"),
 ];
 
 /// Keys the app keeps for itself (workspaces, settings, developer and bug-report keys).
@@ -113,6 +120,20 @@ pub fn assign(overrides: &mut BTreeMap<String, String>, action: &str, chord: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_keys_are_unique_and_not_reserved() {
+        let mut seen = std::collections::HashSet::new();
+        for (id, _, chord, _) in ACTIONS {
+            assert!(!RESERVED.contains(&chord), "{id} uses a reserved key");
+            assert!(chord.is_empty() || seen.insert(chord), "{id}: {chord} used twice");
+        }
+        let none = BTreeMap::new();
+        assert_eq!(action_for(&none, "ctrl+m"), Some("map"));
+        assert_eq!(action_for(&none, "alt+3"), Some("quick3"));
+        assert_eq!(action_for(&none, "f8"), Some("quickbar"));
+    }
+
     #[test]
     fn reassigning_moves_the_key_and_frees_clashes() {
         let mut o = BTreeMap::new();

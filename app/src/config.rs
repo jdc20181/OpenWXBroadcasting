@@ -159,8 +159,39 @@ pub struct Brand {
     pub warning: String,
     pub font_display: String,
     pub font_body: String,
-    /// Optional logo image (a file in the media library).
+    /// Optional logo image (a file in the media library). With a brand kit, the horizontal logo.
     pub logo_media: Option<String>,
+    /// Brand kit: stacked (square-ish) logo, used where the station-name box is not wide.
+    pub logo_stacked_media: Option<String>,
+    /// Brand kit: the emblem / icon on its own.
+    pub emblem_media: Option<String>,
+    /// Brand kit colours, e.g. [("navy", "#132f42")]; graphics use them as `$kit.navy`.
+    pub kit_colors: Vec<(String, String)>,
+    /// Colour for blocks behind the station logo (`$stationblock`); blank keeps each template's own.
+    pub station_block: String,
+    /// The station's name for a day with a severe weather risk (`{{dayname}}` on the risk-day
+    /// cards). Its own term, not another station's ("Alert Day" and the like).
+    pub day_name: String,
+}
+
+/// Default risk-day name (Settings > Branding).
+pub const DEFAULT_DAY_NAME: &str = "Weather Aware Day";
+
+impl Brand {
+    /// This brand with a colour theme's colours, keeping the station's identity: fonts, logos and
+    /// brand kit (picking a theme used to drop anything it didn't copy back by hand).
+    pub fn themed(&self, theme: &Brand) -> Brand {
+        Brand {
+            primary: theme.primary.clone(),
+            secondary: theme.secondary.clone(),
+            panel: theme.panel.clone(),
+            text: theme.text.clone(),
+            muted: theme.muted.clone(),
+            alert: theme.alert.clone(),
+            warning: theme.warning.clone(),
+            ..self.clone()
+        }
+    }
 }
 
 impl Default for Brand {
@@ -176,6 +207,11 @@ impl Default for Brand {
             font_display: "Bahnschrift".into(),
             font_body: "Segoe UI".into(),
             logo_media: None,
+            logo_stacked_media: None,
+            emblem_media: None,
+            kit_colors: Vec::new(),
+            station_block: String::new(),
+            day_name: DEFAULT_DAY_NAME.into(),
         }
     }
 }
@@ -227,7 +263,7 @@ pub struct Sponsor {
 }
 
 /// Current settings layout version (see `Settings::migrate`).
-pub const SETTINGS_VERSION: u32 = 2;
+pub const SETTINGS_VERSION: u32 = 3;
 
 /// An extra spot watched for warnings besides home (a second town, a school, an event venue).
 /// Settings > Coverage area: the counties the station covers (like the website's Admin >
@@ -312,6 +348,9 @@ pub struct Settings {
     pub brand: Brand,
     pub units: Units,
     pub clock_24h: bool,
+    /// Hatch the SPC "significant severe" areas (EF2+ tornado, 75 mph+ wind, 2 in+ hail) on
+    /// tornado / wind / hail risk maps, as the SPC does.
+    pub spc_sig_hatch: bool,
 
     // Map defaults
     pub basemap: Basemap,
@@ -388,6 +427,44 @@ pub struct Settings {
     pub obs_enabled: bool,
     pub obs_url: String,
     pub obs_password: String,
+    /// Go Live: RTMP(S) server address (Facebook by default) and stream key. The key is a
+    /// secret: never logged or shown in messages.
+    pub stream_url: String,
+    pub stream_key: String,
+    /// Go Live schedule: local date and time to start ("2026-12-06 19:00"; empty = none) and
+    /// how long to stay live in minutes (0 = until stopped by hand).
+    pub golive_schedule_at: String,
+    pub golive_schedule_minutes: u32,
+    /// Go Live automatically when severe weather starts (Severe Mode turns on, or a tornado or
+    /// severe thunderstorm warning is active in the coverage area), with the live radar map on
+    /// Program. Off by default.
+    pub golive_auto_severe: bool,
+    /// End an automatic stream once things have been quiet for `golive_auto_stop_minutes`.
+    pub golive_auto_stop: bool,
+    pub golive_auto_stop_minutes: u32,
+    /// While live (Go Live or OBS streaming), a new warning or watch in the coverage area cuts
+    /// Program to its full-screen alert graphic (the same one published to Facebook) for
+    /// `alert_cutin_seconds`, then returns to what was on air. Only Program changes: the app's
+    /// own tabs and the map being edited are never touched. On by default (does nothing unless live).
+    pub alert_cutin: bool,
+    pub alert_cutin_seconds: u32,
+    /// The quick-take strip under the title bar (map to air and recent graphics on every tab).
+    pub quick_bar: bool,
+    /// Background music on the Go Live stream only (never the speakers). Off by default.
+    pub golive_music: bool,
+    pub golive_music_volume: f32,
+    /// Folder of mp3/wav/flac/ogg/m4a; empty = the library's Media folder.
+    pub golive_music_folder: String,
+    pub golive_music_shuffle: bool,
+    /// The alert crawl's label box eases into a "BROUGHT TO YOU BY" card with the sponsor's logo (or name) now and then. Off by default.
+    pub crawl_sponsor: bool,
+    pub crawl_sponsor_every_minutes: u32,
+    pub crawl_sponsor_seconds: u32,
+    /// On-map current conditions box: city (empty = home) and saved favourites "Name|lat|lon".
+    pub conditions_city: String,
+    pub conditions_lat: f64,
+    pub conditions_lon: f64,
+    pub conditions_favorites: Vec<String>,
     pub obs_severe_scene: String,
     pub obs_normal_scene: String,
 
@@ -541,8 +618,13 @@ pub struct Settings {
     pub adaptive_quality: bool,
     /// Graphics must be approved (Graphics Studio > Approve) before they can go to air.
     pub require_approval: bool,
-    /// Calling out a warning also puts its lower third on the map.
+    /// Calling out a warning also puts its lower third on the map automatically. Off by default
+    /// (the side panel's Show lower third button adds it for one call-out).
     pub callout_lower_third: bool,
+    /// A call-out turns the map title into the warning's name ("TORNADO WARNING") in its colour.
+    pub callout_headline: bool,
+    /// The call-out box is the small Type / Until box with an arrow; off = the large card.
+    pub callout_compact: bool,
     /// When warnings end: clear an expired call-out and leave severe mode once none remain.
     pub return_after_warning: bool,
     /// Publishing targets (folders, CDN / storage uploads, Discord, Slack) and schedules.
@@ -678,6 +760,15 @@ impl Settings {
             self.settings_version = 2;
             log::info!("settings migrated to version {SETTINGS_VERSION}");
         }
+        if self.settings_version < 3 {
+            // Build 120820262: a call-out now titles the map with the warning and points a small
+            // box at it, so the lower third (which sat on the crawler) is opt-in from the side
+            // panel instead of automatic.
+            self.callout_lower_third = false;
+            self.callout_headline = true;
+            self.callout_compact = true;
+            self.settings_version = 3;
+        }
         // Builds 1-3 pointed at a repository address that doesn't exist (OpenWX-Broadcasting) and
         // at GitHub's "latest" link, which skips the alpha prereleases. Read the repository instead.
         if self.update_feed.contains("/OpenWX-Broadcasting") || self.update_feed.trim().is_empty() {
@@ -722,6 +813,7 @@ impl Default for Settings {
             brand: Brand::default(),
             units: Units::Imperial,
             clock_24h: false,
+            spc_sig_hatch: true,
             basemap: Basemap::BroadcastDark,
             radar_palette: "4".into(),
             radar_opacity: 0.85,
@@ -766,6 +858,27 @@ impl Default for Settings {
             obs_enabled: false,
             obs_url: "ws://127.0.0.1:4455".into(),
             obs_password: String::new(),
+            stream_url: crate::golive::FACEBOOK_URL.into(),
+            stream_key: String::new(),
+            golive_schedule_at: String::new(),
+            golive_schedule_minutes: 0,
+            golive_auto_severe: false,
+            golive_auto_stop: true,
+            golive_auto_stop_minutes: 15,
+            alert_cutin: true,
+            alert_cutin_seconds: 15,
+            quick_bar: true,
+            golive_music: false,
+            golive_music_volume: 0.5,
+            golive_music_folder: String::new(),
+            golive_music_shuffle: true,
+            crawl_sponsor: false,
+            crawl_sponsor_every_minutes: 3,
+            crawl_sponsor_seconds: 12,
+            conditions_city: String::new(),
+            conditions_lat: 0.0,
+            conditions_lon: 0.0,
+            conditions_favorites: Vec::new(),
             obs_severe_scene: "Severe Weather".into(),
             obs_normal_scene: "Weather".into(),
             update_feed: crate::updater::DEFAULT_FEED.into(),
@@ -817,7 +930,9 @@ impl Default for Settings {
             no_redistribute: Vec::new(),
             switcher_profiles: Vec::new(),
             require_approval: false,
-            callout_lower_third: true,
+            callout_lower_third: false,
+            callout_headline: true,
+            callout_compact: true,
             return_after_warning: true,
             publish_targets: Vec::new(),
             caption_templates: Vec::new(),
@@ -1038,7 +1153,15 @@ pub struct LibraryPaths {
 }
 
 impl LibraryPaths {
+    /// The library folders, worked out (and created) once per run. This used to recreate all
+    /// six folders on disk on every call, and the Graphics Studio called it for every graphic
+    /// on every redraw: a profile of the UI thread showed it as the top disk cost while typing.
     pub fn get() -> Self {
+        static PATHS: std::sync::OnceLock<LibraryPaths> = std::sync::OnceLock::new();
+        PATHS.get_or_init(Self::create).clone()
+    }
+
+    fn create() -> Self {
         let root = match portable_root() {
             Some(r) => r.join("Library"),
             None => dirs::document_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_NAME),

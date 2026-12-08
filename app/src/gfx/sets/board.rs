@@ -104,6 +104,8 @@ pub(super) struct Panel {
     pub detail: String,
     /// None is missing. Some(empty) is an explicitly reviewed empty result.
     pub counties: Option<BTreeMap<String, usize>>,
+    /// Supplied ice-glaze mask; None is missing, Some(empty) is reviewed no ice.
+    pub ice_hatch_counties: Option<Vec<String>>,
     pub zones: Option<Vec<Zone>>,
     pub points: Option<Vec<ReportPoint>>,
     /// Optional ranked place/value sidebar for point-report and cold maps.
@@ -176,6 +178,7 @@ pub(super) fn parse(raw: &str, layout: Layout) -> Option<Scene> {
     }
     if !s.reviewed {
         for p in &mut s.panels {
+            p.ice_hatch_counties = None;
             p.counties = None;
             p.zones = None;
             p.points = None;
@@ -202,6 +205,10 @@ pub(super) fn parse(raw: &str, layout: Layout) -> Option<Scene> {
         }
         if s.reviewed && p.available() && layout == Layout::Timeline && p.valid.trim().is_empty() {
             return None;
+        }
+        if let Some(ids) = &p.ice_hatch_counties {
+            let mut seen = std::collections::HashSet::new();
+            if ids.len()>3500 || ids.iter().any(|id| !digits(id,5) || !seen.insert(id)) {return None;}
         }
         if let Some(values) = &p.counties {
             if values.len() > 3500
@@ -755,6 +762,18 @@ fn map_impl(
             }
         }
     }
+    // One combined mask clips the independently supplied ice field over snow fills.
+    if let Some(ids) = &panel.ice_hatch_counties {
+        if !ids.is_empty() {
+            let mut mask = Mask::new(width,height)?;
+            for (c,p) in counties.iter().zip(paths.iter()) {
+                if ids.contains(&c.fips) {if let Some(p)=p {mask.fill_path(p,FillRule::EvenOdd,true,Transform::identity());}}
+            }
+            let mut stripes=PathBuilder::new();let step=13.*u;let mut x=-(height as f32);
+            while x<width as f32 {stripes.move_to(x,height as f32);stripes.line_to(x+height as f32,0.);x+=step;}
+            if let Some(p)=stripes.finish(){out.stroke_path(&p,&paint("#FF85D1"),&Stroke{width:3.*u,..Default::default()},Transform::identity(),Some(&mask));}
+        }
+    }
     let edge = Stroke {
         width: (0.8 * u).max(0.5),
         ..Default::default()
@@ -1104,6 +1123,28 @@ mod geometry_cache_tests {
             render(&state, 520, 340, true),
             render(&state, 520, 340, false)
         );
+    }
+
+    #[test]
+    fn ice_hatch_is_visible_only_in_supplied_counties_and_does_not_stale_the_cache() {
+        let Some(all)=crate::map::boundaries::counties_named() else{return;};
+        if !all.iter().any(|c|c.fips=="18019"){return;}
+        let mut sc=colored_scene(scope(Some("18019"),"18"),0);
+        let plain=render(&sc,420,260,true);
+        sc.panels[0].ice_hatch_counties=Some(vec![]);
+        assert_eq!(plain,render(&sc,420,260,true));
+        sc.panels[0].ice_hatch_counties=Some(vec!["18019".into()]);
+        let hatched=render(&sc,420,260,true);assert_ne!(plain,hatched);
+        assert_eq!(hatched,render(&sc,420,260,false));
+        // The surrounding counties and sea must never receive the ice stripes.
+        let geo=cached_map_geometry(&all,&sc.scope,420,260,false,0.8,true).unwrap();
+        let mut mask=Mask::new(420,260).unwrap();
+        for (&i,p) in geo.county_indices.iter().zip(geo.paths.iter()) {
+            if geo.boundaries[i].fips=="18019" {if let Some(p)=p {mask.fill_path(p,FillRule::EvenOdd,true,Transform::identity());}}
+        }
+        for (i,(a,b)) in plain.chunks_exact(4).zip(hatched.chunks_exact(4)).enumerate(){if mask.data()[i]==0{assert_eq!(a,b,"stripe escaped mask at {i}");}}
+        sc.panels[0].ice_hatch_counties=None;
+        assert_eq!(plain,render(&sc,420,260,true));
     }
 
     #[test]

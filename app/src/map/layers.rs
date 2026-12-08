@@ -13,7 +13,7 @@ use crate::{
     gfx::{
         parse_color, parse_hex,
         render::rounded_rect,
-        text::{draw_line, measure, GlyphCache, Weight},
+        text::{draw_line, measure, wrap, GlyphCache, Weight},
         with_alpha,
     },
     grid::{self, PrecipKind, Var, WxGrid},
@@ -773,7 +773,14 @@ pub fn draw_warning_labels(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewpo
 
 /// The TV-style alert call-out: pulsing outline on the polygon and an animated card with the
 /// event, areas, threat tag and an expiry countdown, tied to the polygon by a leader line.
-pub fn draw_alert_blip(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, alert: &Alert, seconds: f32, brand: &Brand, clock_24h: bool) {
+/// `compact`: the small Type / Until box with an arrow (the map title carries the warning name);
+/// otherwise the large card.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_alert_blip(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, alert: &Alert, seconds: f32, brand: &Brand, clock_24h: bool, compact: bool) {
+    if compact {
+        draw_alert_pointer(pm, glyphs, vp, alert, seconds, brand, clock_24h);
+        return;
+    }
     let color = parse_hex(alert.color()).unwrap_or(Color::WHITE);
     // Pulsing outline.
     let pulse = 0.5 + 0.5 * (seconds * 5.0).sin();
@@ -790,18 +797,47 @@ pub fn draw_alert_blip(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, 
     // Card slides/scales in over 0.45 s.
     let t = (seconds / 0.45).clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - t).powi(3);
-    let card_w = 640.0;
+    let alpha = ease;
     let tag = alert.threat_tag();
-    let card_h = if tag.is_some() { 250.0 } else { 210.0 };
+    let text_color = parse_color("$text", brand);
+    let dark_text = (color.red() * 0.299 + color.green() * 0.587 + color.blue() * 0.114) > 0.62;
+    let title_color = if dark_text { Color::from_rgba8(10, 10, 10, 255) } else { Color::WHITE };
+    let title = style(&brand.font_display, Weight::Black, 36.0, with_alpha(title_color, alpha));
+    let body = style(&brand.font_body, Weight::SemiBold, 24.0, with_alpha(text_color, alpha));
+    let info = style(&brand.font_display, Weight::Bold, 28.0, with_alpha(text_color, alpha));
+    let cs = style(&brand.font_display, Weight::Black, 32.0, with_alpha(parse_color("$primary", brand), alpha));
+    let event = alert.event.to_uppercase();
+    let until = alert.expires_label(clock_24h).map(|l| l.to_uppercase()).unwrap_or_else(|| alert.sender.clone());
+    let count = alert.minutes_left().filter(|m| *m >= 0).map(|m| format!("{} LEFT", crate::data::duration_words(m).to_uppercase()));
+
+    // Layout first, then draw: the card widens to fit the title (within the frame) and grows
+    // taller for every wrapped line, so no text is shrunk, cut or overlapped.
+    let pad = 22.0;
+    let max_w = (vp.width as f32 - 60.0).min(860.0);
+    let card_w = (measure(&event, &title) + 2.0 * pad).clamp(640.0, max_w.max(640.0));
+    let inner = card_w - 2.0 * pad;
+    let (title_lh, body_lh, info_lh) = (42.0, 30.0, 36.0);
+    let title_lines = wrap(&event, &title, inner);
+    let header_h = 22.0 + title_lh * title_lines.len() as f32;
+    let tag_h = if tag.is_some() { 40.0 } else { 0.0 };
+    // Areas: up to 3 lines; anything past that is summed up as "+N more".
+    let areas_all: Vec<String> = alert.area_desc.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let area_lines = area_rows(&areas_all, &body, inner, 3);
+    // "Until" and the time left share a row when they fit; otherwise the time left gets its own.
+    let count_w = count.as_ref().map(|c| measure(c, &cs)).unwrap_or(0.0);
+    let same_row = count.is_none() || measure(&until, &info) + 24.0 + count_w <= inner;
+    let until_lines = if same_row { vec![until.clone()] } else { wrap(&until, &info, inner) };
+    let info_rows = until_lines.len() + usize::from(!same_row && count.is_some());
+    let card_h = header_h + tag_h + 14.0 + body_lh * area_lines.len() as f32 + 10.0 + info_lh * info_rows as f32 + 16.0;
+
     // Put the card on the side of the polygon with more room.
     let right_side = ax < vp.width as f32 * 0.55;
     let cx = if right_side { (ax + 120.0).min(vp.width as f32 - card_w - 30.0) } else { (ax - 120.0 - card_w).max(30.0) };
-    let cy = (ay - card_h / 2.0).clamp(150.0, vp.height as f32 - card_h - 160.0);
+    let cy = (ay - card_h / 2.0).clamp(150.0, (vp.height as f32 - card_h - 160.0).max(150.0));
     let slide = (1.0 - ease) * if right_side { 60.0 } else { -60.0 };
-    let alpha = ease;
 
     // Leader line + anchor dot.
-    let (lx, ly) = (if right_side { cx } else { cx + card_w }, cy + 40.0);
+    let (lx, ly) = (if right_side { cx } else { cx + card_w }, cy + header_h / 2.0);
     let mut pb = PathBuilder::new();
     pb.move_to(ax, ay);
     pb.line_to(lx + slide, ly);
@@ -820,60 +856,251 @@ pub fn draw_alert_blip(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, 
     if let Some(path) = rounded_rect(x, cy, card_w, card_h, 14.0) {
         pm.fill_path(&path, &paint(panel_color(brand, 0.94 * alpha)), FillRule::Winding, Transform::identity(), None);
     }
-    if let Some(rect) = Rect::from_xywh(x, cy, card_w, 64.0) {
+    if let Some(rect) = Rect::from_xywh(x, cy, card_w, header_h) {
         pm.fill_rect(rect, &paint(with_alpha(color, alpha)), Transform::identity(), None);
     }
-    let dark_text = {
-        let c = color;
-        (c.red() * 0.299 + c.green() * 0.587 + c.blue() * 0.114) > 0.62
-    };
-    let title_color = if dark_text { Color::from_rgba8(10, 10, 10, 255) } else { Color::WHITE };
-    let title = style(&brand.font_display, Weight::Black, 36.0, with_alpha(title_color, alpha));
-    draw_line(pm, glyphs, &alert.event.to_uppercase(), x + 22.0, cy + 46.0, &title, 1.0, None);
-
-    let mut y = cy + 64.0;
+    let mut y = cy;
+    for line in &title_lines {
+        y += title_lh;
+        draw_line(pm, glyphs, line, x + pad, y + 4.0, &title, 1.0, None);
+    }
+    let mut y = cy + header_h;
     if let Some(tag) = tag {
-        if let Some(rect) = Rect::from_xywh(x, y, card_w, 40.0) {
+        if let Some(rect) = Rect::from_xywh(x, y, card_w, tag_h) {
             let flash = if (seconds * 2.0) as i32 % 2 == 0 { 1.0 } else { 0.75 };
             pm.fill_rect(rect, &paint(with_alpha(Color::from_rgba8(150, 0, 170, 255), alpha * flash)), Transform::identity(), None);
         }
         let ts = style(&brand.font_display, Weight::Black, 26.0, with_alpha(Color::WHITE, alpha));
-        draw_line(pm, glyphs, tag, x + 22.0, y + 30.0, &ts, 1.0, None);
-        y += 40.0;
+        draw_line(pm, glyphs, tag, x + pad, y + 30.0, &ts, 1.0, None);
+        y += tag_h;
+    }
+    y += 14.0;
+    for line in &area_lines {
+        y += body_lh;
+        draw_line(pm, glyphs, line, x + pad, y - 6.0, &body, 1.0, None);
+    }
+    y += 10.0;
+    for (i, line) in until_lines.iter().enumerate() {
+        y += info_lh;
+        draw_line(pm, glyphs, line, x + pad, y - 8.0, &info, 1.0, None);
+        if same_row && i == 0 {
+            if let Some(count) = &count {
+                draw_line(pm, glyphs, count, x + card_w - pad - count_w, y - 8.0, &cs, 1.0, None);
+            }
+        }
+    }
+    if !same_row {
+        if let Some(count) = &count {
+            y += info_lh;
+            draw_line(pm, glyphs, count, x + pad, y - 8.0, &cs, 1.0, None);
+        }
+    }
+}
+
+/// Rows of the compact call-out box: (label, value lines). Values wrap to `max_value_w`; areas
+/// keep whole counties and sum up the rest as "+N more".
+fn pointer_rows(alert: &Alert, clock_24h: bool, value: &crate::gfx::text::TextStyle, max_value_w: f32) -> Vec<(&'static str, Vec<String>)> {
+    let mut rows: Vec<(&'static str, Vec<String>)> = Vec::new();
+    rows.push(("Type:", wrap(&alert.event, value, max_value_w)));
+    if let Some(until) = alert.expires_label(clock_24h) {
+        let until = until.strip_prefix("until ").map(str::to_string).unwrap_or(until);
+        let mut chars = until.chars();
+        let until = chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default();
+        rows.push(("Until:", wrap(&until, value, max_value_w)));
+    }
+    if let Some(m) = alert.minutes_left().filter(|m| *m >= 0) {
+        rows.push(("Left:", vec![crate::data::duration_words(m)]));
+    }
+    if let Some(tag) = alert.threat_tag() {
+        rows.push(("Threat:", wrap(&title_case(tag), value, max_value_w)));
+    }
+    let areas: Vec<String> = alert.area_desc.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    if !areas.is_empty() {
+        rows.push(("Areas:", area_rows(&areas, value, max_value_w, 2)));
+    }
+    rows
+}
+
+fn title_case(s: &str) -> String {
+    s.split(' ')
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase()).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Where the compact box goes: beside the polygon, on whichever diagonal has room and doesn't
+/// cover it, kept under the title row (y >= 150) and above the bottom bars (crawler, legend).
+pub fn pointer_box_origin(vp: &Viewport, anchor: (f32, f32), poly: (f32, f32, f32, f32), size: (f32, f32)) -> (f32, f32) {
+    let (w, h) = (vp.width as f32, vp.height as f32);
+    let (ax, ay) = anchor;
+    let (bw, bh) = size;
+    let (px0, py0, px1, py1) = poly;
+    let (top, bottom) = (150.0, (h - 190.0).max(150.0 + bh));
+    let fit = |x: f32, y: f32| (x.clamp(40.0, (w - bw - 40.0).max(40.0)), y.clamp(top, (bottom - bh).max(top)));
+    let gap = 140.0;
+    // Prefer the side with more room, below first (the reference look), then above.
+    let left_first = ax > w * 0.5;
+    let xs = if left_first { [px0 - gap - bw, px1 + gap] } else { [px1 + gap, px0 - gap - bw] };
+    let candidates = [(xs[0], ay + 40.0), (xs[0], ay - 40.0 - bh), (xs[1], ay + 40.0), (xs[1], ay - 40.0 - bh)];
+    let overlap = |x: f32, y: f32| x < px1 && x + bw > px0 && y < py1 && y + bh > py0;
+    candidates
+        .iter()
+        .map(|&(x, y)| fit(x, y))
+        .find(|&(x, y)| !overlap(x, y))
+        .unwrap_or_else(|| fit(candidates[0].0, candidates[0].1))
+}
+
+/// The compact call-out: pulsing polygon, a small box in the warning's colour with Type / Until
+/// (and time left, threat, areas) rows, and an arrow from the box to the polygon.
+fn draw_alert_pointer(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, alert: &Alert, seconds: f32, brand: &Brand, clock_24h: bool) {
+    let color = parse_hex(alert.color()).unwrap_or(Color::WHITE);
+    let pulse = 0.5 + 0.5 * (seconds * 5.0).sin();
+    let (mut px0, mut py0, mut px1, mut py1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for ring in &alert.polygons {
+        if let Some(path) = ring_path(vp, ring, true) {
+            pm.fill_path(&path, &paint(with_alpha(color, 0.18 + 0.15 * pulse)), FillRule::Winding, Transform::identity(), None);
+            pm.stroke_path(&path, &paint(with_alpha(color, 0.35)), &stroke(10.0 + 10.0 * pulse), Transform::identity(), None);
+            pm.stroke_path(&path, &paint(Color::WHITE), &stroke(3.0), Transform::identity(), None);
+        }
+        for (lon, lat) in ring {
+            let (x, y) = vp.to_screen(*lat, *lon);
+            px0 = px0.min(x);
+            py0 = py0.min(y);
+            px1 = px1.max(x);
+            py1 = py1.max(y);
+        }
+    }
+    let Some((lat, lon)) = alert.centroid() else { return };
+    let (ax, ay) = vp.to_screen(lat, lon);
+    if px0 > px1 {
+        (px0, py0, px1, py1) = (ax - 1.0, ay - 1.0, ax + 1.0, ay + 1.0);
     }
 
-    let body = style(&brand.font_body, Weight::SemiBold, 24.0, with_alpha(parse_color("$text", brand), alpha));
-    let areas: String = {
-        let mut s = alert.area_desc.replace(';', ",");
-        if s.chars().count() > 52 {
-            s = s.chars().take(50).collect::<String>() + "…";
-        }
-        s
-    };
-    draw_line(pm, glyphs, &areas, x + 22.0, y + 40.0, &body, 1.0, None);
+    let t = (seconds / 0.4).clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let alpha = ease;
+    let light = color.red() * 0.299 + color.green() * 0.587 + color.blue() * 0.114 > 0.62;
+    let ink = if light { Color::from_rgba8(10, 10, 10, 255) } else { Color::WHITE };
+    let label = style(&brand.font_display, Weight::Bold, 26.0, with_alpha(ink, alpha));
+    let value = style(&brand.font_body, Weight::SemiBold, 26.0, with_alpha(ink, alpha));
 
-    let until = alert.expires_at().map(|t| {
-        let local = t.with_timezone(&chrono::Local);
-        if clock_24h {
-            local.format("%H:%M").to_string()
-        } else {
-            local.format("%-I:%M %p").to_string()
+    // Layout: a label column sized to the widest label, values wrapped within the frame.
+    let (pad, lh, col_gap) = (22.0, 34.0, 16.0);
+    let max_box_w = (vp.width as f32 * 0.42).clamp(360.0, 720.0);
+    let label_w = ["Type:", "Until:", "Left:", "Threat:", "Areas:"].iter().map(|l| measure(l, &label)).fold(0.0, f32::max);
+    let max_value_w = max_box_w - 2.0 * pad - label_w - col_gap;
+    let rows = pointer_rows(alert, clock_24h, &value, max_value_w);
+    let value_w = rows.iter().flat_map(|(_, lines)| lines.iter()).map(|l| measure(l, &value)).fold(0.0, f32::max);
+    let bw = (2.0 * pad + label_w + col_gap + value_w).min(max_box_w);
+    let line_count: usize = rows.iter().map(|(_, lines)| lines.len().max(1)).sum();
+    let bh = 2.0 * pad - 6.0 + lh * line_count as f32;
+    let (bx, by) = pointer_box_origin(vp, (ax, ay), (px0, py0, px1, py1), (bw, bh));
+
+    // Arrow from the box edge nearest the warning to the polygon's centre.
+    let (sx, sy) = (ax.clamp(bx, bx + bw), ay.clamp(by, by + bh));
+    let (dx, dy) = (ax - sx, ay - sy);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len > 30.0 {
+        let (ux, uy) = (dx / len, dy / len);
+        let tip_len = len * ease;
+        let (tx, ty) = (sx + ux * tip_len, sy + uy * tip_len);
+        let head = 22.0;
+        let (hx, hy) = (tx - ux * head, ty - uy * head);
+        let mut pb = PathBuilder::new();
+        pb.move_to(sx, sy);
+        pb.line_to(hx, hy);
+        if let Some(path) = pb.finish() {
+            pm.stroke_path(&path, &paint(Color::from_rgba8(0, 0, 0, (150.0 * alpha) as u8)), &stroke(9.0), Transform::identity(), None);
+            pm.stroke_path(&path, &paint(with_alpha(Color::WHITE, alpha)), &stroke(5.0), Transform::identity(), None);
         }
-    });
-    let minutes = alert.minutes_left();
-    let _ = until;
-    let line = alert
-        .expires_label(clock_24h)
-        .map(|l| l.to_uppercase())
-        .unwrap_or_else(|| alert.sender.clone());
-    let info = style(&brand.font_display, Weight::Bold, 28.0, with_alpha(parse_color("$text", brand), alpha));
-    draw_line(pm, glyphs, &line, x + 22.0, y + 92.0, &info, 1.0, None);
-    if let Some(m) = minutes.filter(|m| *m >= 0) {
-        let count = format!("{} LEFT", crate::data::duration_words(m).to_uppercase());
-        let cs = style(&brand.font_display, Weight::Black, 32.0, with_alpha(parse_color("$primary", brand), alpha));
-        let w = measure(&count, &cs);
-        draw_line(pm, glyphs, &count, x + card_w - 22.0 - w, y + 92.0, &cs, 1.0, None);
+        let mut pb = PathBuilder::new();
+        pb.move_to(tx, ty);
+        pb.line_to(hx - uy * head * 0.6, hy + ux * head * 0.6);
+        pb.line_to(hx + uy * head * 0.6, hy - ux * head * 0.6);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            pm.stroke_path(&path, &paint(Color::from_rgba8(0, 0, 0, (150.0 * alpha) as u8)), &stroke(4.0), Transform::identity(), None);
+            pm.fill_path(&path, &paint(with_alpha(Color::WHITE, alpha)), FillRule::Winding, Transform::identity(), None);
+        }
     }
+
+    // Box: drop shadow, white frame, warning-colour fill, a thin inner rule.
+    let grow = 0.92 + 0.08 * ease;
+    let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
+    let (fx, fy, fw, fh) = (cx - bw * grow / 2.0, cy - bh * grow / 2.0, bw * grow, bh * grow);
+    if let Some(path) = rounded_rect(fx, fy, fw, fh, 6.0) {
+        pm.fill_path(&path, &paint(Color::from_rgba8(0, 0, 0, (140.0 * alpha) as u8)), FillRule::Winding, Transform::from_translate(4.0, 5.0), None);
+        pm.fill_path(&path, &paint(with_alpha(color, alpha)), FillRule::Winding, Transform::identity(), None);
+        pm.stroke_path(&path, &paint(with_alpha(Color::WHITE, alpha)), &stroke(4.0), Transform::identity(), None);
+    }
+    if let Some(path) = rounded_rect(fx + 7.0, fy + 7.0, fw - 14.0, fh - 14.0, 3.0) {
+        pm.stroke_path(&path, &paint(with_alpha(ink, 0.35 * alpha)), &stroke(1.5), Transform::identity(), None);
+    }
+    // Text appears once the box has nearly grown in, so it never draws outside it.
+    if t < 0.6 {
+        return;
+    }
+    let mut y = by + pad - 6.0;
+    for (name, lines) in &rows {
+        y += lh;
+        draw_line(pm, glyphs, name, bx + pad, y - 8.0, &label, 1.0, None);
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                y += lh;
+            }
+            draw_line(pm, glyphs, line, bx + pad + label_w + col_gap, y - 8.0, &value, 1.0, None);
+        }
+    }
+}
+
+/// Lay out `items` ("Gibson, IN", ...) as comma-separated rows that fit `max_w`, whole items only
+/// (a county is never split across rows). Past `max_rows`, the last row ends in "+N more".
+pub fn area_rows(items: &[String], st: &crate::gfx::text::TextStyle, max_w: f32, max_rows: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    let mut placed = 0;
+    for item in items {
+        let candidate = match rows.last() {
+            Some(last) => format!("{last}, {item}"),
+            None => item.clone(),
+        };
+        if rows.is_empty() || measure(&candidate, st) > max_w {
+            if rows.len() == max_rows {
+                break;
+            }
+            if !rows.is_empty() {
+                if let Some(last) = rows.last_mut() {
+                    last.push(',');
+                }
+            }
+            rows.push(item.clone());
+        } else if let Some(last) = rows.last_mut() {
+            *last = candidate;
+        }
+        placed += 1;
+    }
+    let more = items.len() - placed;
+    if more > 0 {
+        // Make room on the last row for "+N more", dropping whole items from its end.
+        let tail = |n: usize| format!(" +{n} more");
+        let mut n = more;
+        if let Some(last) = rows.last_mut() {
+            while measure(&format!("{last}{}", tail(n)), st) > max_w {
+                match last.rfind(", ") {
+                    Some(i) => {
+                        last.truncate(i);
+                        n += 1;
+                    }
+                    None => break,
+                }
+            }
+            let t = tail(n);
+            last.push_str(&t);
+        }
+    }
+    rows
 }
 
 /// Outlook legend (bottom left): the SPC risk levels 1-5 with general thunderstorms, a hazard's
@@ -1200,8 +1427,69 @@ fn nws_site_color(d: f32) -> [u8; 3] {
 }
 
 #[cfg(test)]
+mod callout_tests {
+    use super::*;
+
+    #[test]
+    fn area_rows_wrap_whole_items_and_count_the_rest() {
+        let brand = crate::config::Settings::default().brand;
+        let st = style(&brand.font_body, Weight::SemiBold, 24.0, Color::WHITE);
+        let items: Vec<String> = ["Gibson, IN", "Pike, IN", "Posey, IN", "Spencer, IN", "Vanderburgh, IN", "Warrick, IN", "Daviess, KY", "Henderson, KY", "Hopkins, KY", "McLean, KY", "Muhlenberg, KY", "Union, KY", "Webster, KY", "Ohio, KY"]
+            .iter().map(|s| s.to_string()).collect();
+        let rows = area_rows(&items, &st, 596.0, 3);
+        assert!(rows.len() <= 3);
+        for r in &rows {
+            assert!(measure(r, &st) <= 596.0, "row too wide: {r}");
+        }
+        // No county split across rows; the last row says how many are left.
+        assert!(rows.iter().all(|r| !r.starts_with(' ') && !r.starts_with("IN") && !r.starts_with("KY")));
+        let last = rows.last().unwrap();
+        assert!(last.contains("more"), "{last}");
+        let shown: usize = rows.iter().map(|r| r.matches(", IN").count() + r.matches(", KY").count()).sum();
+        let more: usize = last.rsplit('+').next().unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert_eq!(shown + more, items.len());
+        // Short lists fit on one row with no "+N more".
+        let few = area_rows(&items[..2], &st, 596.0, 3);
+        assert_eq!(few, vec!["Gibson, IN, Pike, IN".to_string()]);
+    }
+}
+
+#[cfg(test)]
 mod twc_qa {
     use super::*;
+
+    /// Rain / snow / mix map with town plates from the live NOAA grid (CWX_QA_NEW_DIR set):
+    /// plates must read RAIN, MIX or SNOW, never a 0/1 category code.
+    #[test]
+    fn qa_precip_type_plates() {
+        let Some(dir) = std::env::var_os("CWX_QA_NEW_DIR").map(std::path::PathBuf::from) else { return };
+        let view = crate::config::GeoView { lat: 38.9, lon: -85.9, zoom: 6.3 };
+        let grid = crate::net::runtime()
+            .block_on(crate::grid::fetch(view, crate::map::scene::DataField::PrecipType.needs_upper_air(), false, crate::grid::GridModel::Hrrr, false))
+            .expect("NOAA grid");
+        let vp = crate::map::geo::Viewport::new(view, 1920, 1080);
+        // The forecast hour with the most precipitation over the view.
+        let wet = |tf: f32| (0..20).flat_map(|j| (0..20).map(move |i| (j, i))).filter(|(j, i)| {
+            let (lat, lon) = vp.to_geo(*i as f64 * 96.0, *j as f64 * 54.0);
+            grid.value(DataField::PrecipType, tf, lat, lon).is_some_and(|v| v >= 0.5)
+        }).count();
+        let tf = (0..grid.hours()).map(|h| h as f32).max_by_key(|tf| wet(*tf)).unwrap_or(0.0);
+        let mut pm = Pixmap::new(1920, 1080).unwrap();
+        pm.fill(Color::from_rgba8(30, 32, 36, 255));
+        render_field(&mut pm, &vp, &grid, DataField::PrecipType, tf, 0.85);
+        let brand = crate::config::Settings::default().brand;
+        let mut glyphs = GlyphCache::default();
+        draw_city_plots(&mut pm, &mut glyphs, &vp, &grid, DataField::PrecipType, tf, &brand, &[]);
+        draw_field_legend(&mut pm, &mut glyphs, DataField::PrecipType, &brand, (0.0, 0.0));
+        let last = (grid.hours() - 1) as f32;
+        let max_of = |field: DataField, tf: f32| (0..20).flat_map(|j| (0..20).map(move |i| (j, i))).filter_map(|(j, i)| {
+            let (lat, lon) = vp.to_geo(i as f64 * 96.0, j as f64 * 54.0);
+            grid.value(field, tf, lat, lon)
+        }).fold(0f32, f32::max);
+        eprintln!("model {:?}, hours {}, first {:?}, hour {tf}, wet sample points {}, max rain total by last hour {:.2}, max temp {:.0}",
+            grid.model, grid.hours(), grid.times.first().map(|t| chrono::DateTime::from_timestamp(*t, 0)), wet(tf), max_of(DataField::RainTotal, last), max_of(DataField::Temperature, 0.0));
+        pm.save_png(dir.join("precip-type-plates.png")).unwrap();
+    }
 
     /// Single-site reflectivity legend, TWC and NWS colours (CWX_QA_NEW_DIR set).
     #[test]

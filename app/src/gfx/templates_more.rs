@@ -1,4 +1,4 @@
-//! Holiday forecast cards, the Weather Alert Day card and the county risk-map graphics (child
+//! Holiday forecast cards, the Weather Aware Day card and the county risk-map graphics (child
 //! module of `templates`, sharing its layout helpers).
 
 use super::*;
@@ -123,17 +123,18 @@ pub fn holiday_shaped(id: &str, portrait: bool) -> Option<GraphicDoc> {
     Some(doc)
 }
 
-/// Weather Alert Day: a bold red card for a day with a real severe weather risk.
+/// Weather Aware Day: a bold card for a day with a real severe weather risk. The station block
+/// takes the brand kit colour behind the logo (`$stationblock`), else its own reds.
 pub fn alert_day(day: u8) -> GraphicDoc {
     let p = format!("alertday{day}");
-    let mut doc = GraphicDoc::new("Weather Alert Day", "Severe", Some(Fill::linear("#4A0508", "#1A0204", 160.0)));
+    let mut doc = GraphicDoc::new("Weather Aware Day", "Severe", Some(Fill::linear("#4A0508", "#1A0204", 160.0)));
     // Top band: station name and the title, on red and white bars.
     doc.layers.push(Layer::rect("Red band", 0.0, 60.0, 1920.0, 150.0, Fill::linear("#B3080F", "#E01B22", 0.0), 0.0).with_anim(AnimKind::Wipe, 0.0, 0.45));
     doc.layers.push(Layer::rect("White band", 0.0, 210.0, 1920.0, 140.0, Fill::solid("#FFFFFF"), 0.0).with_anim(AnimKind::Wipe, 0.1, 0.45));
-    doc.layers.push(Layer::plate("Station block", 120.0, 40.0, 470.0, 330.0, Fill::linear("#7A0A10", "#D0161E", 135.0), 0.0, true).with_anim(AnimKind::Zoom, 0.15, 0.55));
+    doc.layers.push(Layer::plate("Station block", 120.0, 40.0, 470.0, 330.0, Fill::linear("$stationblock|#7A0A10", "$stationblock|#D0161E", 135.0), 0.0, true).with_anim(AnimKind::Zoom, 0.15, 0.55));
     doc.layers.push(wrapped(caps(shadowed(text("Station", (140.0, 150.0, 430.0, 200.0), "{{station_short}}", DISPLAY, 84.0, Weight::Black, "#FFFFFF", Align::Center)), 1.0)).with_anim(AnimKind::Rise, 0.3, 0.45));
-    doc.layers.push(caps(text("Title top", (640.0, 66.0, 1220.0, 140.0), "Weather Alert", DISPLAY, 118.0, Weight::Black, "#FFFFFF", Align::Center), 2.0).with_anim(AnimKind::SlideLeft, 0.25, 0.5));
-    doc.layers.push(caps(text("Title bottom", (640.0, 214.0, 1220.0, 132.0), "Day", DISPLAY, 112.0, Weight::Black, "#C8101A", Align::Center), 6.0).with_anim(AnimKind::SlideLeft, 0.35, 0.5));
+    doc.layers.push(caps(text("Title top", (640.0, 66.0, 1220.0, 140.0), "{{dayname.top}}", DISPLAY, 118.0, Weight::Black, "#FFFFFF", Align::Center), 2.0).with_anim(AnimKind::SlideLeft, 0.25, 0.5));
+    doc.layers.push(caps(text("Title bottom", (640.0, 214.0, 1220.0, 132.0), "{{dayname.bottom}}", DISPLAY, 112.0, Weight::Black, "#C8101A", Align::Center), 6.0).with_anim(AnimKind::SlideLeft, 0.35, 0.5));
     // Body: when, then three plain lines.
     doc.layers.push(caps(shadowed(text("When", (100.0, 400.0, 1720.0, 230.0), &format!("{{{{{p}.when}}}}"), DISPLAY, 210.0, Weight::Black, "#FFFFFF", Align::Center)), 2.0).with_anim(AnimKind::Zoom, 0.5, 0.55));
     for i in 1..=3 {
@@ -254,7 +255,7 @@ pub fn severe_day_map(day: u8) -> GraphicDoc {
         doc.layers.push(Layer::meter(&format!("{name} meter"), 1130.0, y + 74.0, 700.0, 40.0, &format!("{{{{{p}.{key}.level}}}}"), "blocks").with_anim(AnimKind::Fade, d + 0.1, 0.3));
     }
     doc.layers.push(Layer::plate("Timing plate", 1100.0, 800.0, 760.0, 80.0, Fill::solid("#F2B705"), 0.0, true).with_anim(AnimKind::Grow, 0.8, 0.5));
-    doc.layers.push(wrapped(caps(text("Timing label", (1120.0, 804.0, 720.0, 72.0), "{{severe.window}}", DISPLAY, 32.0, Weight::Black, "#10131A", Align::Center), 1.0)).with_anim(AnimKind::Rise, 0.85, 0.4));
+    doc.layers.push(wrapped(caps(text("Timing label", (1120.0, 804.0, 720.0, 72.0), &format!("{{{{spc.day{day}.window}}}}"), DISPLAY, 32.0, Weight::Black, "#10131A", Align::Center), 1.0)).with_anim(AnimKind::Rise, 0.85, 0.4));
     footer(&mut doc, "{{station}}", "Source: NWS Storm Prediction Center");
     doc.look = "modern".into();
     doc
@@ -315,4 +316,29 @@ pub fn winter_map(map: &crate::winter::WinterMap) -> GraphicDoc {
     crate::gfx::look::apply(&mut doc, &map.look);
     doc.duration = 10.0;
     doc
+}
+
+#[cfg(test)]
+mod brand_kit_render_tests {
+    /// Visual check (run with --ignored): the Weather Aware Day card with a brand kit (logo in the
+    /// station block, kit navy behind it). CWX_KIT_DIR = folder holding the kit logos;
+    /// CWX_BRAND_PNG = output file. Uses absolute logo paths, so the media library is untouched.
+    #[test]
+    #[ignore]
+    fn render_brand_kit_sample() {
+        let kit = std::path::PathBuf::from(std::env::var("CWX_KIT_DIR").expect("CWX_KIT_DIR"));
+        let mut settings = crate::config::Settings::default();
+        settings.logo_on_graphics = true;
+        settings.station_name = "OpenWX".into();
+        settings.station_short = "OpenWX".into();
+        settings.brand.logo_media = Some(kit.join("OpenWX_Horizontal.png").to_string_lossy().into_owned());
+        settings.brand.logo_stacked_media = Some(kit.join("OpenWX_Stacked.png").to_string_lossy().into_owned());
+        settings.brand.kit_colors = vec![("navy".into(), "#132f42".into()), ("blue".into(), "#4795bf".into()), ("white".into(), "#ffffff".into())];
+        settings.brand.station_block = "#132f42".into();
+        let data = crate::data::WxSnapshot { updated_at: Some(chrono::Local::now()), ..Default::default() };
+        let doc = super::alert_day(2);
+        let pm = crate::program::render_graphic(&doc, &settings, &data, crate::gfx::render::SETTLED, 1920, 1080, None);
+        let out = std::env::var("CWX_BRAND_PNG").unwrap_or_else(|_| "brand-kit.png".into());
+        std::fs::write(out, crate::ops::pixmap_png(&pm).unwrap()).unwrap();
+    }
 }

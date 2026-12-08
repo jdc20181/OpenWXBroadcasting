@@ -90,6 +90,10 @@ const SAMPLE: &[(&str, &str)] = &[
     ("spc.day1.date", "Wednesday, November 11"),
     ("spc.day2.date", "Thursday, November 12"),
     ("severe.window", "Storms most likely 4 PM to 10 PM"),
+    ("spc.day1.window", "Strongest storms likely 4 PM to 10 PM"),
+    ("spc.day2.window", "Strongest storms likely 2 PM to 9 PM"),
+    ("spc.day3.window", "Storm timing Monday still being refined"),
+    ("spc.home.window", "Strongest storms likely 4 PM to 10 PM"),
     ("cell0.summary", "Strong storm 14 mi SW, moving NE at 35 mph"),
 ];
 

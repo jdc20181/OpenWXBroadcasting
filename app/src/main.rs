@@ -5,6 +5,11 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod brandkit;
+mod golive;
+mod stream_music;
+mod crawl_sponsor;
+mod conditions_box;
 mod audio;
 mod backend;
 mod audio_catalog;

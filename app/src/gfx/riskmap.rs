@@ -25,6 +25,8 @@ struct Snapshot {
     /// Moving storm cells (lat, lon, heading, km/h) for the timing map, and when they were seen.
     cells: Vec<(f64, f64, f64, f64)>,
     cells_at: i64,
+    /// Settings > Hatch significant severe areas (SPC "SIG" areas on tornado / wind / hail maps).
+    sig_hatch: bool,
 }
 
 fn store() -> &'static RwLock<Option<Arc<Snapshot>>> {
@@ -38,7 +40,7 @@ const HAZARDS: [&str; 5] = ["categorical", "tornado", "wind", "hail", "flood"];
 /// only when the data changed).
 pub fn remember(data: &WxSnapshot, settings: &Settings) {
     let key = (data.updated_at.map(|t| t.timestamp()).unwrap_or(0) ^ (settings.home.lat * 1e4) as i64, data.spc.len() * 1000 + data.cells.len());
-    if store().read().ok().and_then(|s| s.as_ref().map(|s| s.key)) == Some(key) {
+    if store().read().ok().and_then(|s| s.as_ref().map(|s| (s.key, s.sig_hatch))) == Some((key, settings.spc_sig_hatch)) {
         return;
     }
     let layers = (0..3)
@@ -56,7 +58,7 @@ pub fn remember(data: &WxSnapshot, settings: &Settings) {
             .filter_map(|c| c.motion.as_ref().filter(|m| m.speed_kmh >= 8.0).map(|m| (c.lat, c.lon, m.heading_deg, m.speed_kmh)))
             .collect();
         let cells_at = data.updated_at.map(|t| t.timestamp()).unwrap_or_else(|| chrono::Utc::now().timestamp());
-        *s = Some(Arc::new(Snapshot { key, home: (settings.home.lat, settings.home.lon), layers, cells, cells_at }));
+        *s = Some(Arc::new(Snapshot { key, home: (settings.home.lat, settings.home.lon), layers, cells, cells_at, sig_hatch: settings.spc_sig_hatch }));
     }
 }
 
@@ -95,7 +97,7 @@ fn parse_hex(s: &str) -> Option<Color> {
 fn color_at(areas: &[SpcArea], lon: f64, lat: f64) -> Option<Color> {
     areas
         .iter()
-        .filter(|a| !a.label.to_uppercase().contains("SIG"))
+        .filter(|a| !a.is_intensity())
         .filter(|a| a.rings.iter().any(|r| inside(r, lon, lat)))
         .max_by_key(|a| a.rank)
         .and_then(|a| parse_hex(&a.fill))
@@ -256,6 +258,44 @@ pub const TIMING_COLORS: [&str; 3] = ["#E8473B", "#F7961E", "#F2D21E"];
 
 pub const WSW_COLORS: [(u8, &str); 3] = [(6, "#3D7DD8"), (5, "#7FB2F0"), (4, "#C9E0FA")];
 
+/// Black diagonal hatching inside `path` (layer coordinates), clipped to `mask`. Lines follow
+/// x + y = constant on a shared spacing, so neighbouring hatched counties line up as one area.
+#[allow(clippy::too_many_arguments)]
+fn hatch(pm: &mut Pixmap, path: &tiny_skia::Path, local: Transform, mask: Option<&Mask>, w: f32, line_w: f32, color: Color, level: u8) -> bool {
+    let mut clip = match mask {
+        Some(m) => m.clone(),
+        None => {
+            let Some(mut m) = Mask::new(pm.width(), pm.height()) else { return false };
+            let Some(full) = Rect::from_xywh(0.0, 0.0, pm.width() as f32, pm.height() as f32) else { return false };
+            m.fill_path(&PathBuilder::from_rect(full), FillRule::Winding, false, Transform::identity());
+            m
+        }
+    };
+    clip.intersect_path(path, FillRule::EvenOdd, true, local);
+    let b = path.bounds();
+    let spacing = (w / 70.0).max(6.0) * if level >= 2 { 0.6 } else { 1.0 };
+    let mut pb = PathBuilder::new();
+    let mut c = ((b.left() + b.top()) / spacing).floor() * spacing;
+    while c <= b.right() + b.bottom() {
+        pb.move_to(c - b.bottom(), b.bottom());
+        pb.line_to(c - b.top(), b.top());
+        c += spacing;
+    }
+    if level >= 3 {
+        // Cross-hatch: lines along x - y = constant too.
+        let mut c = ((b.left() - b.bottom()) / spacing).floor() * spacing;
+        while c <= b.right() - b.top() {
+            pb.move_to(c + b.top(), b.top());
+            pb.line_to(c + b.bottom(), b.bottom());
+            c += spacing;
+        }
+    }
+    let Some(lines) = pb.finish() else { return false };
+    let stroke = Stroke { width: line_w * 1.3, ..Stroke::default() };
+    pm.stroke_path(&lines, &paint(color), &stroke, local, Some(&clip));
+    true
+}
+
 fn paint(c: Color) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color(c);
@@ -325,6 +365,14 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
         });
     let mask = if region.whole_state { mask } else { clip.as_ref().or(mask) };
     let mut shaded = false;
+    // SPC "significant severe" areas (hatched on the SPC's own tornado / wind / hail maps):
+    // counties whose centre is inside one get black diagonal hatching over their fill.
+    let sig: Vec<&SpcArea> = if snap.as_ref().is_some_and(|s| s.sig_hatch) && (1..=3).contains(&h_i) && !timing && !wsw {
+        areas.iter().filter(|a| a.is_intensity()).collect()
+    } else {
+        Vec::new()
+    };
+    let mut hatched = false;
     for (rings, (clon, clat)) in &region.counties {
         let mut pb = PathBuilder::new();
         for ring in rings {
@@ -360,6 +408,35 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
         let mut s = Stroke::default();
         s.width = line_w;
         pm.stroke_path(&path, &paint(alpha(line, 0.9)), &s, local, mask);
+        // Highest intensity group over the county centre: CIG2 hatches denser, CIG3 cross-hatches.
+        let level = sig.iter().filter(|a| a.rings.iter().any(|r| inside(r, *clon, *clat))).filter_map(|a| a.intensity()).max();
+        if let Some(level) = level {
+            hatched |= hatch(pm, &path, local, mask, w, line_w, alpha(Color::from_rgba8(8, 10, 14, 255), 0.85), level);
+        }
+    }
+    if hatched {
+        // The key: what the hatching means for this hazard.
+        let what = match HAZARDS.get(h_i) { Some(&"tornado") => "EF2+ tornadoes", Some(&"wind") => "75 mph+ gusts", _ => "2 in+ hail" };
+        // Inside the drawn map (the layer box can be wider or taller than the map), bottom left,
+        // sized to the map and shortened until it fits: four small maps side by side each keep
+        // their key inside their own map.
+        let (mx, my, mw, mh) = (ox as f32, oy as f32, (gw * scale) as f32, (gh * scale) as f32);
+        let sx = local.sx.abs().max(0.01);
+        let size = (mw * 0.05).clamp(9.0, 28.0) * sx;
+        let mut st = TextStyle { family: font.to_string(), weight: Weight::Bold, size, color: Color::WHITE, letter_spacing: 0.0 };
+        let room = mw * 0.92 * sx - size * 0.8;
+        let options = [format!("Hatched: significant severe ({what})"), "Hatched: significant severe".to_string(), "Hatched: significant".to_string()];
+        let text = options.iter().find(|t| measure(t, &st) <= room).cloned().unwrap_or_else(|| {
+            st.size = (size * room / measure(&options[2], &st).max(1.0)).max(7.0);
+            options[2].clone()
+        });
+        let size = st.size;
+        let tw = measure(&text, &st);
+        let (x, y) = (local.tx + (mx + mw * 0.03) * local.sx, local.ty + (my + mh) * local.sy - size * 0.55);
+        if let Some(path) = crate::gfx::render::rounded_rect(x - size * 0.4, y - size * 1.05, tw + size * 0.8, size * 1.4, size * 0.25) {
+            pm.fill_path(&path, &paint(alpha(Color::from_rgba8(8, 10, 14, 225), 1.0)), FillRule::Winding, Transform::identity(), None);
+        }
+        draw_line(pm, glyphs, &text, x, y - size * 0.05, &st, opacity, None);
     }
 
     let path_of = |rings: &[Vec<(f64, f64)>]| {
@@ -393,12 +470,21 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
     }
     // Nothing to shade on a severe map: say so on the map instead of a bare grey region.
     if !shaded && !timing && !wsw {
-        let size = (h * 0.07).clamp(14.0, 44.0) * local.sy.abs().max(0.01);
-        let st = TextStyle { family: font.to_string(), weight: Weight::Bold, size, color: Color::WHITE, letter_spacing: 0.0 };
+        // Inside the drawn map, near its top, sized to the map (the layer box can be bigger than the
+        // map: on four small maps side by side this floated above the map and past its edges).
+        let (mx, my, mw, mh) = (ox as f32, oy as f32, (gw * scale) as f32, (gh * scale) as f32);
+        let sx = local.sx.abs().max(0.01);
+        let mut st = TextStyle { family: font.to_string(), weight: Weight::Bold, size: (mw * 0.065).clamp(10.0, 44.0) * sx, color: Color::WHITE, letter_spacing: 0.0 };
         // The flooding-rain map (WPC) isn't about storms.
-        let text = if HAZARDS.get(h_i) == Some(&"flood") { "No flooding rain expected" } else { "No severe storms expected" };
+        let options: [&str; 2] = if HAZARDS.get(h_i) == Some(&"flood") { ["No flooding rain expected", "No flooding rain"] } else { ["No severe storms expected", "No severe storms"] };
+        let room = mw * 0.9 * sx - st.size * 1.2;
+        let text = if measure(options[0], &st) <= room { options[0] } else { options[1] };
+        if measure(text, &st) > room {
+            st.size = (st.size * room / measure(text, &st).max(1.0)).max(8.0);
+        }
+        let size = st.size;
         let tw = measure(text, &st);
-        let (cx, cy) = (local.tx + w / 2.0 * local.sx, local.ty + h * 0.14 * local.sy);
+        let (cx, cy) = (local.tx + (mx + mw / 2.0) * local.sx, local.ty + (my + mh * 0.16) * local.sy);
         if let Some(path) = crate::gfx::render::rounded_rect(cx - tw / 2.0 - size * 0.6, cy - size * 0.95, tw + size * 1.2, size * 1.5, size * 0.3) {
             pm.fill_path(&path, &paint(alpha(Color::from_rgba8(8, 10, 14, 225), 1.0)), FillRule::Winding, Transform::identity(), None);
         }
@@ -427,5 +513,92 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
             pm.fill_rect(rect, &paint(alpha(Color::from_rgba8(8, 10, 14, 235), 1.0)), Transform::identity(), None);
         }
         draw_line(pm, glyphs, &text, px - tw / 2.0, py - (ascent + descent) / 2.0 + ascent, &st, opacity, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Visual check (run with --ignored; writes CWX_RISKMAP_PNG): the four-map overview for
+    /// tomorrow with a hatched significant area on every probability layer.
+    #[test]
+    #[ignore]
+    fn render_sig_hatch_sample() {
+        use crate::data::{SpcArea, SpcDay, SpcHazard, WxSnapshot};
+        let boxed = |r: f64, dx: f64| {
+            let (lat, lon) = (38.2, -86.6 + dx);
+            vec![(lon - r * 1.4, lat - r), (lon + r * 1.4, lat - r), (lon + r * 1.4, lat + r), (lon - r * 1.4, lat + r), (lon - r * 1.4, lat - r)]
+        };
+        let area = |label: &str, rank: i32, fill: &str, r: f64, dx: f64| SpcArea { label: label.into(), rank, fill: fill.into(), rings: vec![boxed(r, dx)], ..Default::default() };
+        let hazard = |key: &str, pcts: &[(&str, &str)]| SpcHazard {
+            key: key.into(),
+            label: key.into(),
+            areas: pcts.iter().enumerate().map(|(i, (l, f))| area(l, i as i32 + 1, f, 2.0 - i as f64 * 0.6, 0.0)).chain([area("SIGN", 99, "#000000", 0.55, 0.3)]).collect(),
+        };
+        let mut data = WxSnapshot { updated_at: Some(chrono::Local::now()), ..Default::default() };
+        let day = SpcDay {
+            day: 2,
+            label: "Tomorrow".into(),
+            categorical: vec![area("MRGL", 2, "#66A366", 2.0, 0.0), area("SLGT", 3, "#FFE066", 1.0, 0.0)],
+            probabilities: vec![
+                hazard("tornado", &[("0.02", "#008B00"), ("0.05", "#8B4726"), ("0.10", "#FFC800")]),
+                hazard("wind", &[("0.05", "#8B4726"), ("0.15", "#FFC800"), ("0.30", "#FF0000")]),
+                hazard("hail", &[("0.05", "#8B4726"), ("0.15", "#FFC800"), ("0.30", "#FF0000")]),
+            ],
+        };
+        data.spc = vec![SpcDay { day: 1, ..day.clone() }, day];
+        let settings = crate::config::Settings::default();
+        let doc = crate::gfx::templates::build("risks_overview_tomorrow").expect("template");
+        let pm = crate::program::render_graphic(&doc, &settings, &data, crate::gfx::render::SETTLED, 1920, 1080, None);
+        let path = std::env::var("CWX_RISKMAP_PNG").unwrap_or_else(|_| "riskmap-sig.png".into());
+        std::fs::write(path, crate::ops::pixmap_png(&pm).unwrap()).unwrap();
+    }
+
+    /// SPC intensity files: CIG groups and legacy SIGN areas are kept, empty days give nothing.
+    #[test]
+    fn spc_intensity_files_parse() {
+        let cig = serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"MultiPolygon","coordinates":[[[[-90.0,35.0],[-88.0,35.0],[-88.0,37.0],[-90.0,35.0]]]]},"properties":{"LABEL":"CIG2","LABEL2":"Tornado Conditional Intensity Group 2 Risk"}}]});
+        let empty = serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"GeometryCollection","geometries":[]},"properties":{"LABEL":"","LABEL2":""}}]});
+        let sign = serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[-90.0,35.0],[-88.0,35.0],[-88.0,37.0],[-90.0,35.0]]]},"properties":{"LABEL":"SIGN"}}]});
+        let a = crate::data::parse_spc_intensity(&cig);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].intensity(), Some(2));
+        assert!(crate::data::parse_spc_intensity(&empty).is_empty());
+        assert_eq!(crate::data::parse_spc_intensity(&sign)[0].intensity(), Some(1));
+        let pct = crate::data::SpcArea { label: "5%".into(), ..Default::default() };
+        assert!(!pct.is_intensity());
+    }
+
+    /// Live check (run with --ignored; network): pulls the real SPC outlooks the app uses,
+    /// prints every hazard layer's intensity areas, and renders tomorrow's four-map overview
+    /// centred on the first hatched area to CWX_RISKMAP_PNG.
+    #[test]
+    #[ignore]
+    fn render_live_spc_hatch() {
+        let days = crate::net::runtime().block_on(crate::net::spc(crate::config::Settings::default().api_base)).expect("spc");
+        let mut centre = None;
+        for d in &days {
+            for h in &d.probabilities {
+                let groups: Vec<String> = h.areas.iter().filter(|a| a.is_intensity()).map(|a| format!("{} ({} rings)", a.label, a.rings.len())).collect();
+                println!("day {} {}: {} areas, intensity {:?}", d.day, h.key, h.areas.len(), groups);
+                if d.day == 2 && centre.is_none() {
+                    if let Some(r) = h.areas.iter().filter(|a| a.is_intensity()).flat_map(|a| a.rings.iter()).max_by_key(|r| r.len()) {
+                        let n = r.len() as f64;
+                        centre = Some((r.iter().map(|p| p.1).sum::<f64>() / n, r.iter().map(|p| p.0).sum::<f64>() / n));
+                    }
+                }
+            }
+        }
+        let mut data = crate::data::WxSnapshot { updated_at: Some(chrono::Local::now()), ..Default::default() };
+        data.spc = days;
+        let mut settings = crate::config::Settings::default();
+        if let Some((lat, lon)) = centre {
+            println!("centre {lat:.2} {lon:.2}");
+            settings.home.lat = lat;
+            settings.home.lon = lon;
+        }
+        let doc = crate::gfx::templates::build("risks_overview_tomorrow").expect("template");
+        let pm = crate::program::render_graphic(&doc, &settings, &data, crate::gfx::render::SETTLED, 1920, 1080, None);
+        let path = std::env::var("CWX_RISKMAP_PNG").unwrap_or_else(|_| "riskmap-live.png".into());
+        std::fs::write(path, crate::ops::pixmap_png(&pm).unwrap()).unwrap();
     }
 }

@@ -397,6 +397,8 @@ pub struct MapStudio {
     title_input: Entity<InputState>,
     text_input: Entity<InputState>,
     sponsor_input: Entity<InputState>,
+    /// On-Air tab: city for the current conditions box (Enter looks it up).
+    cond_input: Entity<InputState>,
     /// Right-hand side panel (conditions, alerts, cells, feeds) shown.
     info_open: bool,
     layers_open: bool,
@@ -410,6 +412,8 @@ pub struct MapStudio {
     /// Point inspector card (click the map with Pan).
     inspect: Option<crate::ui::map_inspect::Inspect>,
     inspect_serial: u64,
+    /// Right-click menu: where it opened, the map spot, and everything under the pointer.
+    map_menu: Option<(Point<Pixels>, f64, f64, Vec<MapHit>)>,
     /// Latitude / longitude under the mouse, shown on the map.
     cursor_text: Option<String>,
     /// Online lookup results (ZIP codes, counties) for the current search.
@@ -439,12 +443,141 @@ pub struct MapStudio {
 }
 
 impl MapStudio {
+    /// Set the conditions box city live: the town list first, then the app's geocoder (no
+    /// Open-Meteo). Saved, and kept as a favourite (up to 6).
+    fn pick_conditions_city(&mut self, q: String, cx: &mut Context<Self>) {
+        let local = crate::places::search(&q, 1).into_iter().next().map(|p| (format!("{}, {}", p.name, p.state), p.lat, p.lon));
+        cx.spawn(async move |this, cx| {
+            let found = match local {
+                Some(hit) => Some(hit),
+                None => crate::net::spawn(crate::net::geocode(q)).await.ok().and_then(|r| r.ok()).and_then(|v| v.into_iter().next()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.app.update(cx, |s, cx| {
+                    match found {
+                        Some((name, lat, lon)) => {
+                            s.settings.conditions_city = name.clone();
+                            s.settings.conditions_lat = lat;
+                            s.settings.conditions_lon = lon;
+                            let fav = format!("{name}|{lat:.4}|{lon:.4}");
+                            s.settings.conditions_favorites.retain(|f| f != &fav);
+                            s.settings.conditions_favorites.insert(0, fav);
+                            s.settings.conditions_favorites.truncate(6);
+                            let _ = s.settings.save();
+                            crate::conditions_box::refresh(&s.settings);
+                        }
+                        None => s.toast(ToastKind::Info, "No place found by that name."),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// On-Air tab: crawl sponsor toggle and the current conditions box.
+    fn onair_extras_section(&mut self, cx: &mut Context<Self>) -> Div {
+        let state = self.app.read(cx);
+        let shown = state.live.show_conditions;
+        let crawl = state.settings.crawl_sponsor;
+        let (city, _, _) = crate::conditions_box::city(&state.settings);
+        let favs: Vec<(String, f64, f64)> = state.settings.conditions_favorites.iter().filter_map(|f| {
+            let mut p = f.split('|');
+            Some((p.next()?.to_string(), p.next()?.parse().ok()?, p.next()?.parse().ok()?))
+        }).collect();
+        let fav_chips = std::iter::once(("Home".to_string(), 0.0, 0.0)).chain(favs).enumerate().map(|(i, (name, lat, lon))| {
+            let active = if i == 0 { state.settings.conditions_city.trim().is_empty() } else { name == city };
+            chip(("cond-fav", i), name.clone(), active).on_click(cx.listener(move |this, _, _, cx| {
+                let name = name.clone();
+                this.app.update(cx, |s, cx| {
+                    if i == 0 { s.settings.conditions_city.clear(); } else { s.settings.conditions_city = name; }
+                    s.settings.conditions_lat = lat;
+                    s.settings.conditions_lon = lon;
+                    let _ = s.settings.save();
+                    crate::conditions_box::refresh(&s.settings);
+                    cx.notify();
+                });
+            }))
+        }).collect::<Vec<_>>();
+        section("Crawl sponsor & conditions")
+            .child(toggle("crawl-sponsor-onair", "\"Brought to you by\" + sponsor logo in the alert crawl label", crawl).on_click(cx.listener(|this, _, _, cx| {
+                this.app.update(cx, |s, cx| {
+                    s.settings.crawl_sponsor = !s.settings.crawl_sponsor;
+                    let _ = s.settings.save();
+                    cx.notify();
+                });
+            })))
+            .child(muted("Timing and sponsors: Settings > Branding & sponsors. A new alert always takes the label back."))
+            .child(toggle("show-conditions", "Current conditions box", shown).on_click(cx.listener(|this, _, _, cx| {
+                this.app.update(cx, |s, _| {
+                    s.update_live(|l| l.show_conditions = !l.show_conditions);
+                    crate::conditions_box::refresh(&s.settings);
+                });
+            })))
+            .child(muted(format!("City: {city}")))
+            .child(Input::new(&self.cond_input))
+            .child(row().flex_wrap().gap(px(5.)).children(fav_chips))
+    }
+
+    /// On-Air tab: background music on the Go Live stream (never the speakers). Every control
+    /// changes the stream at once and is saved.
+    fn stream_music_section(&mut self, cx: &mut Context<Self>) -> Div {
+        let c = crate::stream_music::control();
+        let save = |this: &mut Self, cx: &mut Context<Self>, f: &dyn Fn(&mut crate::config::Settings)| {
+            this.app.update(cx, |s, cx| {
+                f(&mut s.settings);
+                crate::stream_music::apply_settings(&s.settings);
+                if let Err(e) = s.settings.save() {
+                    log::warn!("save settings: {e}");
+                }
+                cx.notify();
+            });
+        };
+        let now = if !c.on { "Off: the stream carries silence".to_string() } else if c.now_playing.is_empty() { format!("Music from {}", c.folder.display()) } else { format!("Now playing: {}", c.now_playing) };
+        section("Stream music (Go Live)")
+            .child(toggle("gl-music-on", "Music on the Go Live stream", c.on).on_click(cx.listener(move |this, _, _, cx| {
+                save(this, cx, &|s| s.golive_music = !s.golive_music);
+            })))
+            .child(row().gap(px(6.))
+                .child(button_small("gl-music-play", if c.playing { "Pause" } else { "Play" }).on_click(cx.listener(|_, _, _, cx| {
+                    crate::stream_music::update(|m| m.playing = !m.playing);
+                    cx.notify();
+                })))
+                .child(button_small("gl-music-next", "Next track").on_click(cx.listener(|_, _, _, cx| {
+                    crate::stream_music::update(|m| m.skip += 1);
+                    cx.notify();
+                })))
+                .child(toggle("gl-music-shuffle", "Shuffle", c.shuffle).on_click(cx.listener(move |this, _, _, cx| {
+                    save(this, cx, &|s| s.golive_music_shuffle = !s.golive_music_shuffle);
+                }))))
+            .child(row().justify_between().child(muted("Volume")).child(muted(format!("{:.0}%", c.volume * 100.0))))
+            .child(slider("gl-music-vol", c.volume, 0.0, 1.0, cx, move |this, v, _, cx| {
+                let v = (v * 100.0).round() / 100.0;
+                crate::stream_music::update(|m| m.volume = v);
+                this.app.update(cx, |s, _| s.settings.golive_music_volume = v);
+                cx.notify();
+            }))
+            .child(muted(now))
+            .child(row().gap(px(6.))
+                .child(button_small("gl-music-folder", "Music folder…").on_click(cx.listener(move |_, _, _, cx| {
+                    crate::ui::pick_off_thread(cx, || rfd::FileDialog::new().set_title("Music for the Go Live stream").pick_folder(), move |this: &mut Self, folder: std::path::PathBuf, cx| {
+                        let folder = folder.to_string_lossy().into_owned();
+                        save(this, cx, &|s| s.golive_music_folder = folder.clone());
+                    });
+                })))
+                .child(button_small("gl-music-library", "Use library Media").on_click(cx.listener(move |this, _, _, cx| {
+                    save(this, cx, &|s| s.golive_music_folder.clear());
+                }))))
+            .child(muted("Loops the mp3/wav/flac/ogg/m4a files in the music folder (default: the library's Media folder). Heard only on the stream, never on this PC's speakers; no microphone or PC audio is sent."))
+    }
+
     pub fn new(app: Entity<AppState>, frames: Entity<FrameStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let live = &app.read(cx).live;
         let title = live.banner_text().into_owned();
         let title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Custom banner text").default_value(title));
         let place_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find a town or lat, lon"));
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find anything: snow, NAM, lightning…"));
+        let cond_input = cx.new(|cx| InputState::new(window, cx).placeholder("City or ZIP, then Enter"));
         let text_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Label for Text / Marker")
@@ -517,6 +650,14 @@ impl MapStudio {
                 cx.notify();
             }
         }));
+        subscriptions.push(cx.subscribe_in(&cond_input, window, |this, state, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                let q = state.read(cx).value().trim().to_string();
+                if !q.is_empty() {
+                    this.pick_conditions_city(q, cx);
+                }
+            }
+        }));
         subscriptions.push(cx.subscribe_in(&title_input, window, |this, state, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
                 let value = state.read(cx).value().to_string();
@@ -563,6 +704,7 @@ impl MapStudio {
             title_input,
             text_input,
             sponsor_input,
+            cond_input,
             info_open: true,
             layers_open: true,
             exporting_map: false,
@@ -573,6 +715,7 @@ impl MapStudio {
             raise_state: false,
             inspect: None,
             inspect_serial: 0,
+            map_menu: None,
             place_input,
             find_input,
             find_query: String::new(),
@@ -724,20 +867,17 @@ impl MapStudio {
     fn element_at(&self, fx: f64, fy: f64, cx: &App) -> Option<(&'static str, (f32, f32))> {
         let state = self.app.read(cx);
         let live = &state.live;
-        let mut boxes = crate::map::overlays::onair_boxes(
+        let docs: Vec<_> = std::iter::once(&live.overlay_graphic).chain(&live.overlay_slots)
+            .map(|id| id.as_ref().and_then(|id| state.graphics.iter().find(|doc| &doc.id == id)))
+            .collect();
+        let mut boxes = overlay_layer_boxes(live, &docs);
+        // On-air elements go last so they are tested first: a lower third or a full-frame
+        // graphic layer must not swallow clicks meant for the title, time box or clock.
+        let lift = crate::program::bottom_lift(docs.iter().flatten().copied());
+        boxes.extend(lifted_boxes(crate::map::overlays::onair_boxes(
             live, FRAME_W as f32, FRAME_H as f32,
             state.settings.brand.logo_media.is_some(), state.current_sponsor().is_some(),
-        );
-        // Test graphic layers in the same stacking order as the compositor.
-        for (key, id) in MapScene::OVERLAY_POSITIONS.into_iter()
-            .zip(std::iter::once(&live.overlay_graphic).chain(&live.overlay_slots))
-        {
-            let Some(doc) = id.as_ref().and_then(|id| state.graphics.iter().find(|doc| &doc.id == id)) else { continue };
-            let (dx, dy) = live.onair_offsets.get(key).copied().unwrap_or_default();
-            for layer in doc.layers.iter().filter(|layer| layer.visible) {
-                boxes.push((key, (layer.x + dx, layer.y + dy, layer.w, layer.h)));
-            }
-        }
+        ), lift));
         let (x, y) = (fx as f32, fy as f32);
         boxes
             .iter()
@@ -1132,6 +1272,12 @@ impl MapStudio {
                     return;
                 }
                 self.open_inspect(lat, lon, cx);
+                // A storm cell, its path wedge or a storm track cone under the pointer is what was
+                // clicked: show it in the card and leave the on-air alert callout alone.
+                if self.inspect.as_ref().is_some_and(|c| c.cell.is_some() || c.track.is_some()) {
+                    cx.notify();
+                    return;
+                }
                 self.app.update(cx, |s, cx| {
                     let mut hits: Vec<&crate::data::Alert> = s.data.map_alerts.iter().filter(|a| a.contains(lat, lon)).collect();
                     hits.sort_by_key(|a| a.priority());
@@ -1157,6 +1303,137 @@ impl MapStudio {
         cx.notify();
     }
 
+    /// Everything under the pointer, top first: storm cells (icon or path wedge), storm track
+    /// cones, then alerts from most to least dangerous. At most 8.
+    fn map_hits(&self, lat: f64, lon: f64, cx: &App) -> Vec<MapHit> {
+        let s = self.app.read(cx);
+        let mut hits = Vec::new();
+        if s.live.storm_cells || s.live.cell_paths {
+            let km_per_px = 40_075.0 * lat.to_radians().cos() / (256.0 * 2f64.powf(s.live.view.zoom));
+            let reach = (km_per_px * 40.0).clamp(3.0, 40.0);
+            for c in s.data.cells.iter().filter(|c| c.intensity.level >= 2 || c.lightning.strikes > 0) {
+                let near = crate::map::geo::haversine_km(lat, lon, c.lat, c.lon) <= reach;
+                if near || (s.live.cell_paths && crate::map::overlays::cell_wedge_hit(c, lat, lon)) {
+                    hits.push(MapHit::Cell(c.clone()));
+                }
+            }
+        }
+        for t in s.live.storm_track.iter().chain(s.live.extra_tracks.iter()) {
+            if let Some(m) = crate::map::overlays::storm_track_hit(t, lat, lon) {
+                hits.push(MapHit::Track(t.clone(), m));
+            }
+        }
+        let mut alerts: Vec<&crate::data::Alert> = s.data.map_alerts.iter().filter(|a| a.contains(lat, lon)).collect();
+        alerts.sort_by_key(|a| std::cmp::Reverse(a.threat_rank()));
+        hits.extend(alerts.into_iter().map(|a| MapHit::Alert(a.id.clone(), a.event.clone(), a.color().to_string())));
+        hits.truncate(8);
+        hits
+    }
+
+    /// Right-click on the map: a menu of everything under the pointer to pick from.
+    fn on_right_down(&mut self, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some((fx, fy)) = self.slot.to_frame(event.position) else { return };
+        let (vp, px_, py_) = self.locate(fx, fy, cx);
+        let (lat, lon) = vp.to_geo(px_, py_);
+        let hits = self.map_hits(lat, lon, cx);
+        self.map_menu = Some((event.position, lat, lon, hits));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Open the card for the item picked in the right-click menu. Only an alert is called out on
+    /// air; a storm cell, a cone or the spot itself just opens its card.
+    fn pick_map_hit(&mut self, lat: f64, lon: f64, hit: Option<MapHit>, cx: &mut Context<Self>) {
+        self.map_menu = None;
+        self.open_inspect(lat, lon, cx);
+        let Some(card) = self.inspect.as_mut() else { return };
+        match hit {
+            Some(MapHit::Cell(c)) => {
+                card.cell = Some(c);
+                card.track = None;
+            }
+            Some(MapHit::Track(t, m)) => {
+                card.cell = None;
+                card.track = Some((t, m));
+            }
+            Some(MapHit::Alert(id, event, _)) => {
+                card.cell = None;
+                card.track = None;
+                card.alerts.sort_by_key(|a| a.id != id);
+                self.app.update(cx, |s, cx| {
+                    s.select_alert(Some(id));
+                    s.toast(ToastKind::Info, format!("Calling out: {event} (Esc or click it again to clear)"));
+                    cx.notify();
+                });
+            }
+            None => {
+                card.cell = None;
+                card.track = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// The right-click menu itself.
+    fn map_menu_popup(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (at, lat, lon, hits) = self.map_menu.clone()?;
+        let item = |i: usize, icon: &'static str, color: Hsla, text: String, sub: String, hit: Option<MapHit>| {
+            row().id(("map-menu-item", i)).gap(px(8.)).px(px(10.)).py(px(6.)).rounded(px(6.)).cursor_pointer().items_center()
+                .hover(|s| s.bg(c(PANEL_2)))
+                .child(div().w(px(4.)).h(px(22.)).rounded(px(2.)).bg(color))
+                .child(crate::ui::icons::ri(icon, 16., TEXT))
+                .child(col().child(div().text_size(px(13.)).text_color(c(TEXT)).child(text)).when(!sub.is_empty(), |d| d.child(muted(sub))))
+                .on_click(cx.listener(move |this, _, _, cx| this.pick_map_hit(lat, lon, hit.clone(), cx)))
+        };
+        let mut items: Vec<AnyElement> = hits
+            .into_iter()
+            .enumerate()
+            .map(|(i, hit)| match &hit {
+                MapHit::Cell(cell) => {
+                    let k = crate::map::overlays::cell_color(cell.intensity.level);
+                    let color = hex_color(&format!("#{:02X}{:02X}{:02X}", (k.red() * 255.0) as u8, (k.green() * 255.0) as u8, (k.blue() * 255.0) as u8));
+                    let sub = cell.motion.as_ref().map(|m| format!("{:.0} dBZ • moving {} at {:.0} mph", cell.max_dbz, m.toward, m.speed_mph)).unwrap_or_else(|| format!("{:.0} dBZ", cell.max_dbz));
+                    item(i, "thunderstorms-line", color, format!("Storm cell: {}", cell.calm_label()), sub, Some(hit.clone())).into_any_element()
+                }
+                MapHit::Track(t, m) => {
+                    let sub = if *m < 1.0 { "Here now".into() } else { format!("Reaches here in {m:.0} min") };
+                    item(i, "route-line", hex_color(&t.color), format!("Storm track: {}", t.label), sub, Some(hit.clone())).into_any_element()
+                }
+                MapHit::Alert(_, event, color) => item(i, "alarm-warning-line", hex_color(color), event.clone(), "Opens it and calls it out on air".into(), Some(hit.clone())).into_any_element(),
+            })
+            .collect();
+        if items.is_empty() {
+            items.push(muted("Nothing else here").into_any_element());
+        }
+        items.push(div().h(px(1.)).my(px(4.)).bg(c(BORDER)).into_any_element());
+        items.push(item(99, "map-pin-line", hex_color("#8A94A6"), "This spot".into(), "Conditions and every alert here".into(), None).into_any_element());
+        Some(
+            deferred(
+                anchored().position(at).snap_to_window_with_margin(px(8.)).child(
+                    col()
+                        .id("map-menu")
+                        .occlude()
+                        .w(px(300.))
+                        .p(px(6.))
+                        .gap(px(1.))
+                        .rounded(px(8.))
+                        .bg(c(PANEL))
+                        .border_1()
+                        .border_color(c(BORDER))
+                        .shadow_lg()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.map_menu = None;
+                            cx.notify();
+                        }))
+                        .child(div().px(px(10.)).pt(px(4.)).pb(px(6.)).text_size(px(12.)).font_weight(FontWeight::BOLD).text_color(c(MUTED)).child("What's here? Pick one"))
+                        .children(items),
+                ),
+            )
+            .with_priority(4)
+            .into_any_element(),
+        )
+    }
+
     /// Open the point inspector and fetch current conditions for the spot.
     fn open_inspect(&mut self, lat: f64, lon: f64, cx: &mut Context<Self>) {
         self.inspect_serial += 1;
@@ -1169,20 +1446,33 @@ impl MapStudio {
         {
             // A click on (or near) a storm cell shows that storm in the card.
             let s = self.app.read(cx);
-            if s.live.storm_cells {
+            if s.live.storm_cells || s.live.cell_paths {
                 let km_per_px = 40_075.0 * lat.to_radians().cos() / (256.0 * 2f64.powf(s.live.view.zoom));
                 let reach = (km_per_px * 40.0).clamp(3.0, 40.0);
-                let cell = s
-                    .data
-                    .cells
-                    .iter()
+                // Only cells that are drawn (same filter as draw_storm_cells).
+                let drawn = || s.data.cells.iter().filter(|c| c.intensity.level >= 2 || c.lightning.strikes > 0);
+                let near = drawn()
                     .map(|c| (crate::map::geo::haversine_km(lat, lon, c.lat, c.lon), c))
                     .filter(|(km, _)| *km <= reach)
                     .min_by(|a, b| a.0.total_cmp(&b.0))
                     .map(|(_, c)| c.clone());
+                // Or a click inside a cell's path wedge (Storm paths on): that cell.
+                let cell = near.or_else(|| {
+                    s.live.cell_paths.then(|| drawn().find(|c| crate::map::overlays::cell_wedge_hit(c, lat, lon)).cloned()).flatten()
+                });
                 if let Some(card) = self.inspect.as_mut() {
                     card.cell = cell;
                 }
+            }
+            // A click inside a storm track cone (or freeform corridor) shows that track.
+            let track = s
+                .live
+                .storm_track
+                .iter()
+                .chain(s.live.extra_tracks.iter())
+                .find_map(|t| crate::map::overlays::storm_track_hit(t, lat, lon).map(|m| (t.clone(), m)));
+            if let Some(card) = self.inspect.as_mut() {
+                card.track = track;
             }
         }
         cx.spawn(async move |this, cx| {
@@ -1808,7 +2098,11 @@ impl MapStudio {
 
     fn severe_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let live_clock_24h = self.app.read(cx).settings.clock_24h;
-        let (state_callout_l3, state_return) = { let s = &self.app.read(cx).settings; (s.callout_lower_third, s.return_after_warning) };
+        let (state_callout_l3, state_return, state_headline, state_compact) = {
+            let s = &self.app.read(cx).settings;
+            (s.callout_lower_third, s.return_after_warning, s.callout_headline, s.callout_compact)
+        };
+        let l3_shown = self.app.read(cx).callout_lower_third_shown();
         let state = self.app.read(cx);
         let live = state.live.clone();
         let reports = self.app.read(cx).data.reports.clone();
@@ -2064,8 +2358,24 @@ impl MapStudio {
             )
             .child(
                 section("Call out a warning on air")
-                    .child(muted("Click one (or click its polygon on the map with Pan) for the pop-up call-out with countdown."))
-                    .child(toggle("callout-l3", "Add the warning's lower third with a call-out", state_callout_l3).on_click(cx.listener(|this, _, _, cx| {
+                    .child(muted("Click one (or click its polygon on the map with Pan) to call it out: the map title becomes the warning and a box points at it."))
+                    .child(toggle("callout-headline", "Title the map with the warning's name", state_headline).on_click(cx.listener(|this, _, _, cx| {
+                        this.app.update(cx, |s, cx| {
+                            s.settings.callout_headline = !s.settings.callout_headline;
+                            let _ = s.settings.save();
+                            s.sync_map();
+                            cx.notify();
+                        });
+                    })))
+                    .child(toggle("callout-compact", "Small Type / Until box (off: the large card)", state_compact).on_click(cx.listener(|this, _, _, cx| {
+                        this.app.update(cx, |s, cx| {
+                            s.settings.callout_compact = !s.settings.callout_compact;
+                            let _ = s.settings.save();
+                            s.sync_map();
+                            cx.notify();
+                        });
+                    })))
+                    .child(toggle("callout-l3", "Always add the warning's lower third", state_callout_l3).on_click(cx.listener(|this, _, _, cx| {
                         this.app.update(cx, |s, cx| {
                             s.settings.callout_lower_third = !s.settings.callout_lower_third;
                             let _ = s.settings.save();
@@ -2082,12 +2392,22 @@ impl MapStudio {
                     .when(callouts.is_empty(), |d| d.child(muted("No active warnings on the map.")))
                     .children(callouts)
                     .when(live.selected_alert.is_some(), |d| {
-                        d.child(button_small("clear-callout", "Clear call-out").on_click(cx.listener(|this, _, _, cx| {
-                            this.app.update(cx, |s, cx| {
-                                s.select_alert(None);
-                                cx.notify();
-                            });
-                        })))
+                        d.child(
+                            row()
+                                .gap(px(6.))
+                                .child(button_small("callout-l3-show", if l3_shown { "Hide lower third" } else { "Show lower third" }).on_click(cx.listener(|this, _, _, cx| {
+                                    this.app.update(cx, |s, cx| {
+                                        s.toggle_callout_lower_third();
+                                        cx.notify();
+                                    });
+                                })))
+                                .child(button_small("clear-callout", "Clear call-out").on_click(cx.listener(|this, _, _, cx| {
+                                    this.app.update(cx, |s, cx| {
+                                        s.select_alert(None);
+                                        cx.notify();
+                                    });
+                                }))),
+                        )
                     }),
             )
             .child(
@@ -2155,6 +2475,14 @@ impl MapStudio {
                                 }))
                                 .when(!top.is_empty(), |d| d.child(muted(format!("Most reports: {top}"))))
                         })
+                    })
+                    .child(toggle("roads", "Road closures & incidents", live.roads).on_click(cx.listener(|this, _, _, cx| {
+                        this.app.update(cx, |s, _| s.update_live(|l| l.roads = !l.roads));
+                    })))
+                    .when(live.roads, |d| {
+                        d.child(toggle("roads-all", "Include roadwork & restrictions", live.roads_all).on_click(cx.listener(|this, _, _, cx| {
+                            this.app.update(cx, |s, _| s.update_live(|l| l.roads_all = !l.roads_all));
+                        })))
                     })
                     .child(toggle("cells", "Storm icons", live.storm_cells).on_click(cx.listener(|this, _, _, cx| {
                         this.app.update(cx, |s, _| s.update_live(|l| l.storm_cells = !l.storm_cells));
@@ -2392,8 +2720,12 @@ impl MapStudio {
         let state = self.app.read(cx);
         let live = state.live.clone();
         let overlay_choices = self.overlay_picker("sidebar-overlay", 0, cx);
+        let music = self.stream_music_section(cx);
+        let extras = self.onair_extras_section(cx);
 
         col()
+            .child(extras)
+            .child(music)
             .child(
                 section("On-air elements")
                     .child(button_small("edit-banner", "Banner settings…").on_click(cx.listener(|this, _, _, cx| {
@@ -4956,6 +5288,7 @@ impl Render for MapStudio {
                 .child(button_small("use-raise-outline", "Use outline").on_click(cx.listener(|this, _, _, cx| this.finish_raise(None, cx))))
                 .child(button_small("discard-raise-outline", "Discard outline").on_click(cx.listener(|this, _, _, cx| this.cancel_raise(cx)))))
             .when_some(self.cursor_text.clone(), |d, text| d.child(muted(text)));
+        let map_menu = self.map_menu_popup(cx);
         let inspect_card = self.inspect.clone().map(|card| {
             let app = self.app.clone();
             let (clock, selected) = {
@@ -5003,7 +5336,9 @@ impl Render for MapStudio {
                                 _ => Vec::new(),
                             }, pending_raise).size_full())
                             .children(inspect_card)
+                            .children(map_menu)
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
+                            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
                             .on_mouse_move(cx.listener(Self::on_move))
                             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
                             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, event: &MouseUpEvent, _, cx| {
@@ -5016,6 +5351,53 @@ impl Render for MapStudio {
             )
             .children(info))
     }
+}
+
+type HitBox = (&'static str, (f32, f32, f32, f32));
+
+/// Hit boxes of the map's overlay graphics (lower third, corner bugs), in frame pixels. A layer
+/// covering nearly the whole frame (a backdrop) is skipped: it would grab every click.
+fn overlay_layer_boxes(live: &MapScene, docs: &[Option<&crate::gfx::model::GraphicDoc>]) -> Vec<HitBox> {
+    let mut boxes = Vec::new();
+    for (key, doc) in MapScene::OVERLAY_POSITIONS.into_iter().zip(docs) {
+        let Some(doc) = doc else { continue };
+        let scale = FRAME_H as f32 / doc.height.max(1) as f32;
+        let (dx, dy) = live.onair_offsets.get(key).copied().unwrap_or_default();
+        for layer in doc.layers.iter().filter(|layer| layer.visible) {
+            let (w, h) = (layer.w * scale, layer.h * scale);
+            if w >= FRAME_W as f32 * 0.9 && h >= FRAME_H as f32 * 0.9 {
+                continue;
+            }
+            boxes.push((key, (layer.x * scale + dx, layer.y * scale + dy, w, h)));
+        }
+    }
+    boxes
+}
+
+/// The legend, time box and clock move up over a lower third (program.rs); their hit boxes too.
+/// One thing under the pointer, for the right-click menu.
+#[derive(Clone)]
+enum MapHit {
+    Cell(crate::data::StormCell),
+    /// A storm track cone and the minutes until the storm reaches the spot.
+    Track(crate::map::scene::StormTrack, f64),
+    /// Alert id, event name, colour.
+    Alert(String, String, String),
+}
+
+fn lifted_boxes(mut boxes: Vec<HitBox>, lift: Option<f32>) -> Vec<HitBox> {
+    if let Some(lift) = lift {
+        // Under a full lower third the legend is hidden on air (program.rs), so it can't be grabbed.
+        if lift > crate::program::LEGEND_AUTOHIDE_LIFT {
+            boxes.retain(|(key, _)| *key != "legend");
+        }
+        for (key, rect) in boxes.iter_mut() {
+            if matches!(*key, "legend" | "time" | "clock") {
+                rect.1 -= lift;
+            }
+        }
+    }
+    boxes
 }
 
 /// Measurements as CSV (one row per mark) plus GeoJSON (the shapes) in Exports.
@@ -5047,6 +5429,37 @@ fn export_measurements(marks: &[crate::map::scene::Annotation]) -> anyhow::Resul
     let path = dir.join(format!("Measurements_{stamp}.csv"));
     std::fs::write(&path, csv)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod arrange_hit_tests {
+    use super::{lifted_boxes, overlay_layer_boxes, MapScene, FRAME_H, FRAME_W};
+    use crate::gfx::model::{Fill, GraphicDoc, Layer};
+
+    /// With a lower third and a full-frame backdrop on the map, the title and the (lifted) time
+    /// box are still grabbed where they are drawn.
+    #[test]
+    fn onair_elements_win_over_overlay_layers() {
+        let mut live = MapScene::default();
+        live.show_title = true;
+        live.title = "LIVE RADAR".into();
+        live.show_timestamp = true;
+        let mut doc = GraphicDoc::new("crawler", "Lower thirds", None);
+        let fill = || Fill::Solid { color: "#000000".into() };
+        doc.layers.push(Layer::rect("backdrop", 0.0, 0.0, FRAME_W as f32, FRAME_H as f32, fill(), 0.0));
+        doc.layers.push(Layer::rect("bar", 0.0, 960.0, 1920.0, 120.0, fill(), 0.0));
+        let docs = [Some(&doc), None, None];
+        let mut boxes = overlay_layer_boxes(&live, &docs);
+        assert_eq!(boxes.len(), 1, "full-frame backdrop must be skipped");
+        let lift = crate::program::bottom_lift(std::iter::once(&doc));
+        assert!(lift.is_some());
+        boxes.extend(lifted_boxes(crate::map::overlays::onair_boxes(&live, FRAME_W as f32, FRAME_H as f32, false, false), lift));
+        let hit = |x: f32, y: f32| boxes.iter().rev().find(|(_, (bx, by, bw, bh))| x >= *bx && y >= *by && x <= bx + bw && y <= by + bh).map(|(k, _)| *k);
+        assert_eq!(hit(80.0, 80.0), Some("title"));
+        let time_y = FRAME_H as f32 - 112.0 - lift.unwrap() + 30.0;
+        assert_eq!(hit(700.0, time_y), Some("time"));
+        assert_eq!(hit(1000.0, 1000.0), Some("overlay"));
+    }
 }
 
 #[cfg(test)]

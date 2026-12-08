@@ -16,6 +16,7 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Library,
+    BrandKit,
     Exports,
 }
 
@@ -72,6 +73,138 @@ impl MediaView {
     }
 }
 
+/// Brand kit roles a kit image can take.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KitRole {
+    Horizontal,
+    Stacked,
+    Emblem,
+}
+
+impl KitRole {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Horizontal => "Horizontal logo",
+            Self::Stacked => "Stacked logo",
+            Self::Emblem => "Emblem",
+        }
+    }
+    fn slot(self, brand: &mut crate::config::Brand) -> &mut Option<String> {
+        match self {
+            Self::Horizontal => &mut brand.logo_media,
+            Self::Stacked => &mut brand.logo_stacked_media,
+            Self::Emblem => &mut brand.emblem_media,
+        }
+    }
+}
+
+impl MediaView {
+    /// Import a brand kit (.zip, or a folder) into Media > Brand kit, replacing the previous kit.
+    fn import_kit(&mut self, folder: bool, cx: &mut Context<Self>) {
+        let pick = cx.background_executor().spawn(async move {
+            let dialog = rfd::FileDialog::new().set_title("Import a brand kit");
+            if folder { dialog.pick_folder() } else { dialog.add_filter("Brand kit (.zip)", &["zip"]).pick_file() }
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(path) = pick.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.app.update(cx, |s, cx| {
+                    let mut settings = s.settings.clone();
+                    let prefer = settings.station_name.clone();
+                    match crate::brandkit::import(&path, &mut settings.brand, &prefer) {
+                        Ok(kit) => {
+                            settings.logo_on_graphics = true;
+                            s.apply_settings(settings);
+                            let mut found = Vec::new();
+                            if kit.horizontal.is_some() { found.push("horizontal logo"); }
+                            if kit.stacked.is_some() { found.push("stacked logo"); }
+                            if kit.emblem.is_some() { found.push("emblem"); }
+                            let colors = if kit.colors.is_empty() { String::new() } else { format!(", {} colours", kit.colors.len()) };
+                            s.toast(ToastKind::Success, format!("Brand kit imported: {} image(s); {}{colors}", kit.files, if found.is_empty() { "pick its logos below".to_string() } else { found.join(", ") }));
+                        }
+                        Err(e) => s.toast(ToastKind::Error, format!("Brand kit import failed: {e}")),
+                    }
+                    cx.notify();
+                });
+                this.tab = Tab::BrandKit;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Media > Brand kit: the kit's images with their roles, and its colours. Kit files can't be
+    /// deleted here; importing a new kit replaces the whole kit.
+    fn brand_kit_panel(&mut self, kit: &[crate::brandkit::KitImage], brand: &crate::config::Brand, cx: &mut Context<Self>) -> impl IntoElement {
+        let roles = [KitRole::Horizontal, KitRole::Stacked, KitRole::Emblem];
+        let cards = kit
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let mut b = brand.clone();
+                let current: Vec<KitRole> = roles.iter().copied().filter(|r| r.slot(&mut b).as_deref() == Some(item.name.as_str())).collect();
+                let file = item.name.trim_start_matches(crate::brandkit::KIT_DIR).trim_start_matches('/').to_string();
+                col()
+                    .id(("kit", i))
+                    .w(px(240.))
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .bg(c(PANEL_2))
+                    .border_1()
+                    .border_color(if current.is_empty() { c(BORDER) } else { c(CYAN) })
+                    .child(
+                        div().w_full().h(px(130.)).flex_shrink_0().overflow_hidden().bg(c(0x0A0D14)).flex().items_center().justify_center()
+                            .child(img(item.path.as_path()).size_full().object_fit(ObjectFit::Contain)),
+                    )
+                    .child(
+                        col().p(px(8.)).gap(px(6.))
+                            .child(div().text_size(px(12.)).text_color(c(TEXT)).truncate().child(file))
+                            .child(row().flex_wrap().gap(px(6.)).child(muted(human_size(item.bytes))).children(current.iter().map(|r| badge(r.label().to_uppercase(), CYAN))))
+                            .child(row().flex_wrap().gap(px(6.)).children(roles.iter().copied().enumerate().map(|(j, role)| {
+                                let on = current.contains(&role);
+                                let name = item.name.clone();
+                                button_small(("kit-role", i * 3 + j), if on { format!("Clear {}", role.label().to_lowercase()) } else { format!("Use as {}", role.label().to_lowercase()) })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let name = name.clone();
+                                        this.app.update(cx, |s, cx| {
+                                            let mut settings = s.settings.clone();
+                                            *role.slot(&mut settings.brand) = if on { None } else { Some(name) };
+                                            s.apply_settings(settings);
+                                            cx.notify();
+                                        });
+                                    }))
+                            }))),
+                    )
+            })
+            .collect::<Vec<_>>();
+        let swatches = brand.kit_colors.iter().map(|(name, hex)| {
+            row().gap(px(8.)).items_center().px(px(10.)).py(px(6.)).rounded(px(6.)).bg(c(PANEL_2)).border_1().border_color(c(BORDER))
+                .child(div().w(px(22.)).h(px(22.)).rounded(px(4.)).border_1().border_color(c(BORDER)).bg(crate::ui::hex_color(hex)))
+                .child(col().child(div().text_size(px(12.)).text_color(c(TEXT)).child(name.clone())).child(muted(format!("{hex}  •  $kit.{name}"))))
+        }).collect::<Vec<_>>();
+        let kit_dir = crate::brandkit::kit_dir();
+        col()
+            .p(px(20.))
+            .gap(px(12.))
+            .child(
+                row().gap(px(8.)).items_center()
+                    .child(heading("Brand kit: your logos and colours for graphics"))
+                    .child(div().flex_1())
+                    .child(button_small("kit-folder-open", "Open folder").on_click(move |_, _, _| {
+                        let _ = open::that(&kit_dir);
+                    }))
+                    .child(button_small("kit-import-folder", "Import kit folder…").on_click(cx.listener(|this, _, _, cx| this.import_kit(true, cx))))
+                    .child(button_primary("kit-import-zip", "Import brand kit (.zip)…").on_click(cx.listener(|this, _, _, cx| this.import_kit(false, cx)))),
+            )
+            .child(muted("Graphics show the station logo in place of the station name (wide boxes take the horizontal logo, others the stacked one), and blocks behind it take the kit's dark colour. The app's own look never changes. Importing again replaces the whole kit."))
+            .when(!swatches.is_empty(), |d| d.child(label("Colours (use in any graphic layer as $kit.<name>)")).child(row().flex_wrap().gap(px(8.)).children(swatches)))
+            .when(kit.is_empty(), |d| {
+                d.child(col().py(px(40.)).items_center().gap(px(6.)).child(label("No brand kit yet")).child(muted("Import your brand kit .zip (or its folder). Logos named horizontal, stacked and emblem, and a colors.json, are picked up automatically.")))
+            })
+            .child(row().flex_wrap().gap(px(14.)).children(cards))
+    }
+}
+
 impl Render for MediaView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.app.read(cx);
@@ -84,6 +217,8 @@ impl Render for MediaView {
         let all_meta = crate::collections::load_meta();
         let graphics = state.graphics.clone();
         let selected = self.selected.clone();
+        let kit = crate::brandkit::list();
+        let brand = state.settings.brand.clone();
 
         let media_cards = media
             .iter()
@@ -271,6 +406,10 @@ impl Render for MediaView {
                         this.tab = Tab::Library;
                         cx.notify();
                     })))
+                    .child(chip("tab-kit", format!("Brand kit ({})", kit.len()), self.tab == Tab::BrandKit).on_click(cx.listener(|this, _, _, cx| {
+                        this.tab = Tab::BrandKit;
+                        cx.notify();
+                    })))
                     .child(chip("tab-exp", format!("Exports & recordings ({})", exports.len()), self.tab == Tab::Exports).on_click(cx.listener(|this, _, _, cx| {
                         this.tab = Tab::Exports;
                         cx.notify();
@@ -341,6 +480,7 @@ impl Render for MediaView {
                         .child(row().flex_wrap().gap(px(14.)).children(media_cards)),
                 )
             })
+            .when(self.tab == Tab::BrandKit, |d| d.child(self.brand_kit_panel(&kit, &brand, cx)))
             .when(self.tab == Tab::Exports, |d| {
                 d.child(
                     col()

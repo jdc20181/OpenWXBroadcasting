@@ -984,6 +984,11 @@ pub struct StormTrack {
     pub placed_at: i64,
     /// Keep the cone on its storm as new radar data arrives (position, heading, speed).
     pub follow: bool,
+    /// The warning this cone was made from (its id, updated as the warning is reissued), so a
+    /// warning update re-aims the cone with the new motion line. Empty = not from a warning.
+    pub source_alert: String,
+    /// That warning's event ("Tornado Warning"), to find its reissue.
+    pub source_event: String,
 }
 
 impl StormTrack {
@@ -1009,6 +1014,8 @@ impl Default for StormTrack {
             sponsor: String::new(),
             placed_at: 0,
             follow: true,
+            source_alert: String::new(),
+            source_event: String::new(),
         }
     }
 }
@@ -1186,6 +1193,10 @@ pub struct MapScene {
     pub show_title: bool,
     #[serde(default)]
     pub custom_title: bool,
+    /// Program only, never saved: the title banner's fill while a warning call-out titles the
+    /// map ("TORNADO WARNING" on red).
+    #[serde(skip)]
+    pub title_accent: Option<[u8; 3]>,
     pub show_legend: bool,
     pub show_timestamp: bool,
     pub show_logo: bool,
@@ -1196,6 +1207,9 @@ pub struct MapScene {
     #[serde(default)]
     pub sponsor_size: Option<u8>,
     pub show_clock: bool,
+    /// Current conditions box (conditions_box.rs). Off by default.
+    #[serde(default)]
+    pub show_conditions: bool,
     /// Locator inset: the state with a box where the zoomed-in view is (CWXB-164).
     #[serde(default)]
     pub show_locator: bool,
@@ -1551,6 +1565,7 @@ impl MapScene {
             title: "LIVE DOPPLER".into(),
             show_title: true,
             custom_title: false,
+            title_accent: None,
             show_legend: settings.show_legend,
             show_timestamp: settings.show_timestamp,
             show_logo: settings.show_logo_bug,
@@ -1558,6 +1573,7 @@ impl MapScene {
             show_sponsor: false,
             sponsor_size: None,
             show_clock: settings.show_clock_bug,
+            show_conditions: false,
             show_locator: false,
             overlay_graphic: None,
             overlay_slots: [None, None],

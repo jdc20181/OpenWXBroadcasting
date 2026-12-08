@@ -46,11 +46,7 @@ pub fn update_data(data: Arc<WxSnapshot>, settings: Arc<Settings>) {
         let themed = settings.channel_themes.iter().find(|(n, _)| *n == c.number).and_then(|(_, theme)| {
             crate::config::brand_themes().into_iter().find(|(name, _)| *name == theme.as_str()).map(|(_, brand)| {
                 let mut s = (*settings).clone();
-                let (logo, display, body) = (s.brand.logo_media.clone(), s.brand.font_display.clone(), s.brand.font_body.clone());
-                s.brand = brand;
-                s.brand.logo_media = logo;
-                s.brand.font_display = display;
-                s.brand.font_body = body;
+                s.brand = s.brand.themed(&brand);
                 Arc::new(s)
             })
         });

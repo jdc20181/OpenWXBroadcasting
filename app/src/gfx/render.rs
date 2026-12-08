@@ -557,7 +557,9 @@ impl GraphicsRenderer {
             } => {
                 // A layer that is just the station name shows the station logo instead.
                 if matches!(text.trim(), "{{station}}" | "{{station_short}}") {
-                    let logo = ctx.bindings.get("station_logo").map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned);
+                    // Brand kit: boxes that aren't wide (under 2:1) take the stacked logo when there is one.
+                    let pick = |key: &str| ctx.bindings.get(key).map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned);
+                    let logo = if w < h * 2.0 { pick("station_logo_stacked").or_else(|| pick("station_logo")) } else { pick("station_logo") };
                     if let Some(img) = logo.and_then(|name| self.media_pixmap(ctx.media_dir, &name)) {
                         draw_logo(scratch, &img, (w, h), *align);
                         return;
@@ -972,7 +974,10 @@ pub fn draw_legend(
         let room = bw - 30.0;
         let scale = (room / tw.max(1.0)).min(1.0);
         if scale >= 0.72 {
-            draw_line(pm, glyphs, label, bx + (bw - tw * scale) / 2.0, y + label_h * 0.78, &band_style, scale, None);
+            // Shrink the label's font to fit (the fit factor was passed as opacity: labels faded
+            // instead of shrinking).
+            let fitted = TextStyle { size: band_style.size * scale, ..band_style.clone() };
+            draw_line(pm, glyphs, label, bx + (bw - tw * scale) / 2.0, y + label_h * 0.78, &fitted, 1.0, None);
         }
         // A thin divider at each band edge, so neighbouring labels read as separate bands.
         if i > 0 && start > min {

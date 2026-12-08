@@ -226,6 +226,11 @@ pub fn view_bounds(view: crate::config::GeoView, pad: f64) -> (f64, f64, f64, f6
 }
 
 impl WxGrid {
+    /// Rough memory held by the grid's values (for the memory report in the dev log).
+    pub fn approx_bytes(&self) -> usize {
+        self.data.iter().map(|v| v.len() * 4).sum::<usize>() + self.derived.iter().filter_map(|d| d.get()).map(|v| v.len() * 4).sum::<usize>()
+    }
+
     /// Share of grid values that are missing or not finite (integrity check).
     pub fn invalid_fraction(&self) -> f32 {
         let (mut bad, mut total) = (0usize, 0usize);
@@ -1536,9 +1541,11 @@ pub fn snow_ramp() -> &'static [(f32, [u8; 3])] {
     SNOW_RATE
 }
 
-#[cfg(test)]
+// Not test-only: the Graphics catalog preview context (catalog_finish_supplied.rs) builds its
+// example forecast grid with it.
 impl WxGrid {
-    /// A synthetic grid for tests: `f(var index, hour index, lat, lon)` fills every node.
+    /// A synthetic grid for tests and catalog previews: `f(var index, hour index, lat, lon)`
+    /// fills every node.
     pub(crate) fn synthetic(bounds: (f64, f64, f64, f64), nx: usize, ny: usize, times: Vec<i64>, f: impl Fn(usize, usize, f64, f64) -> f32) -> WxGrid {
         let (north, south, west, east) = bounds;
         let nt = times.len();

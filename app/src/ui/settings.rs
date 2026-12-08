@@ -18,7 +18,7 @@ use crate::{
 #[path = "settings_coverage.rs"]
 mod coverage_tab;
 
-const TEXT_FIELDS: usize = 48;
+const TEXT_FIELDS: usize = 53;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsCategory {
@@ -143,6 +143,11 @@ fn field_values(s: &Settings) -> [String; TEXT_FIELDS] {
         s.radar_upstream.clone(),
         s.contact.clone(),
         s.nwr_stream_url.clone(),
+        s.brand.day_name.clone(),
+        s.stream_url.clone(),
+        s.stream_key.clone(),
+        s.golive_schedule_at.clone(),
+        if s.golive_schedule_minutes == 0 { String::new() } else { s.golive_schedule_minutes.to_string() },
     ]
 }
 
@@ -195,6 +200,11 @@ const FIELD_LABELS: [&str; TEXT_FIELDS] = [
     "Radar server (blank = public LibreWXR API, or your own https://radar.example.org)",
     "Contact e-mail or website (sent to NOAA/NWS with data requests)",
     "NOAA Weather Radio stream link (MP3 or AAC, e.g. a community NWR relay of your local transmitter)",
+    "Name for a day with a severe weather risk (e.g. Weather Aware Day)",
+    "Stream server URL (Facebook: rtmps://live-api-s.facebook.com:443/rtmp/)",
+    "Stream key (keep private: anyone with it can stream to your page)",
+    "Scheduled start, local time (e.g. 2026-12-06 19:00 or 12/06/2026 7:00 PM; blank = none)",
+    "Scheduled length in minutes (blank = until you stop it)",
 ];
 
 impl SettingsView {
@@ -554,6 +564,11 @@ impl SettingsView {
         s.presenter_title = self.value(43, cx);
         s.presenter_bio = self.value(44, cx);
         s.nwr_stream_url = self.value(47, cx);
+        s.stream_url = { let v = self.value(49, cx); if v.trim().is_empty() { crate::golive::FACEBOOK_URL.to_string() } else { v.trim().to_string() } };
+        s.stream_key = self.value(50, cx).trim().to_string();
+        s.golive_schedule_at = self.value(51, cx).trim().to_string();
+        s.golive_schedule_minutes = self.value(52, cx).trim().parse().unwrap_or(0);
+        s.brand.day_name = { let v = self.value(48, cx); if v.trim().is_empty() { crate::config::DEFAULT_DAY_NAME.to_string() } else { v.trim().to_string() } };
         s
     }
 
@@ -1226,6 +1241,22 @@ impl SettingsView {
                                             cx.notify();
                                         }))
                                     }).collect::<Vec<_>>()))
+                                    .child(toggle("crawl-sponsor", "Show \"Brought to you by\" + the sponsor's logo in the alert crawl label now and then", d.crawl_sponsor).on_click(cx.listener(|this, _, _, cx| {
+                                        this.draft.crawl_sponsor = !this.draft.crawl_sponsor;
+                                        cx.notify();
+                                    })))
+                                    .child(muted("Every (a new alert always wins: the sponsor waits until the alert has run)"))
+                                    .child(row().flex_wrap().gap(px(5.)).children([2u32, 3, 4, 5].into_iter().enumerate().map(|(i, m)| {
+                                        chip(("crawl-sp-every", i), format!("{m} min"), d.crawl_sponsor_every_minutes == m).on_click(cx.listener(move |this, _, _, cx| {
+                                            this.draft.crawl_sponsor_every_minutes = m;
+                                            cx.notify();
+                                        }))
+                                    }).chain([10u32, 12, 15].into_iter().enumerate().map(|(i, s)| {
+                                        chip(("crawl-sp-for", i), format!("for {s} s"), d.crawl_sponsor_seconds == s).on_click(cx.listener(move |this, _, _, cx| {
+                                            this.draft.crawl_sponsor_seconds = s;
+                                            cx.notify();
+                                        }))
+                                    })).collect::<Vec<_>>()))
     }
 
     fn field(&self, i: usize) -> Div {
@@ -1366,11 +1397,7 @@ impl Render for SettingsView {
                 chip(("theme", i), name, active)
                     .child(div().ml(px(6.)).w(px(10.)).h(px(10.)).rounded(px(5.)).bg(hex_color(&swatch_color)))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        let fonts = (this.draft.brand.font_display.clone(), this.draft.brand.font_body.clone(), this.draft.brand.logo_media.clone());
-                        this.draft.brand = brand.clone();
-                        this.draft.brand.font_display = fonts.0;
-                        this.draft.brand.font_body = fonts.1;
-                        this.draft.brand.logo_media = fonts.2;
+                        this.draft.brand = this.draft.brand.themed(&brand);
                         let values = field_values(&this.draft);
                         let fields = this.fields.clone();
                         for i in 9..13 {
@@ -1409,6 +1436,8 @@ impl Render for SettingsView {
                     .child(self.field(0))
                     .child(self.field(1))
                     .child(self.field(2))
+                    .child(muted("Your name for a day with a severe weather risk, used on the risk-day cards ({{dayname}})."))
+                    .child(self.field(48))
             ))
             .when(category == SettingsCategory::Branding, |body| body.child(
                 group("Meet the forecaster")
@@ -1489,6 +1518,10 @@ impl Render for SettingsView {
                     }))
                     .child(toggle("set-24h", "24-hour clock", d.clock_24h).on_click(cx.listener(|this, _, _, cx| {
                         this.draft.clock_24h = !this.draft.clock_24h;
+                        cx.notify();
+                    })))
+                    .child(toggle("set-sig-hatch", "Hatch significant severe areas on risk maps", d.spc_sig_hatch).on_click(cx.listener(|this, _, _, cx| {
+                        this.draft.spc_sig_hatch = !this.draft.spc_sig_hatch;
                         cx.notify();
                     })))
                     .child(toggle("set-metric", "Metric units", d.units == Units::Metric).on_click(cx.listener(|this, _, _, cx| {
@@ -1635,6 +1668,45 @@ impl Render for SettingsView {
                     }).collect::<Vec<_>>())
             ))
             .when(category == SettingsCategory::Integrations, |body| body.child(
+                group("Go Live (stream without OBS)")
+                    .child(muted("The GO LIVE button in the title bar sends Program straight to this server. Picture only: no microphone or computer sound is sent. Facebook: Live Producer > Streaming software, copy the Server URL and Stream key."))
+                    .child(self.field(49))
+                    .child(self.field(50))
+                    .child(muted("Scheduled stream: starts by itself at this time (if the app is open), and ends after the length you set."))
+                    .child(row().gap(px(8.)).child(div().flex_1().child(self.field(51))).child(div().w(px(220.)).child(self.field(52))))
+                    .child(match crate::golive::parse_schedule(&self.value(51, cx)) {
+                        Some(at) => muted(format!("Starts {}", at.format("%A %B %-d at %-I:%M %p"))),
+                        None if self.value(51, cx).trim().is_empty() => muted("No stream scheduled."),
+                        None => muted("That start time isn't understood: use 2026-12-06 19:00."),
+                    })
+                    .child(toggle("set-golive-severe", "Go live with the radar when severe weather starts (Severe Mode, or a tornado or severe thunderstorm warning in the coverage area)", d.golive_auto_severe).on_click(cx.listener(|this, _, _, cx| {
+                        this.draft.golive_auto_severe = !this.draft.golive_auto_severe;
+                        cx.notify();
+                    })))
+                    .child(toggle("set-golive-autostop", "End that stream by itself once it has been quiet for", d.golive_auto_stop).on_click(cx.listener(|this, _, _, cx| {
+                        this.draft.golive_auto_stop = !this.draft.golive_auto_stop;
+                        cx.notify();
+                    })))
+                    .child(row().flex_wrap().gap(px(3.)).children([5u32, 15, 30, 60].into_iter().enumerate().map(|(i, v)| {
+                        chip(("golive-quiet", i), format!("{v} min"), d.golive_auto_stop_minutes == v).on_click(cx.listener(move |this, _, _, cx| {
+                            this.draft.golive_auto_stop_minutes = v;
+                            cx.notify();
+                        }))
+                    }).collect::<Vec<_>>()))
+                    .child(muted("A stream you start or stop yourself is never changed by these."))
+                    .child(toggle("set-alert-cutin", "While live, cut Program to a full-screen graphic for each new warning or watch, then go back", d.alert_cutin).on_click(cx.listener(|this, _, _, cx| {
+                        this.draft.alert_cutin = !this.draft.alert_cutin;
+                        cx.notify();
+                    })))
+                    .child(row().flex_wrap().gap(px(3.)).children([10u32, 15, 20, 30].into_iter().enumerate().map(|(i, v)| {
+                        chip(("alert-cutin-secs", i), format!("{v} s"), d.alert_cutin_seconds == v).on_click(cx.listener(move |this, _, _, cx| {
+                            this.draft.alert_cutin_seconds = v;
+                            cx.notify();
+                        }))
+                    }).collect::<Vec<_>>()))
+                    .child(muted("Only the stream changes: your tabs and the map you're working on stay as they are. Skipped while a show is running."))
+            ))
+            .when(category == SettingsCategory::Integrations, |body| body.child(
                 group("Broadcast control (OBS)")
                     .child(toggle("set-obs", "Switch OBS scenes with Severe Mode", d.obs_enabled).on_click(cx.listener(|this, _, _, cx| {
                         this.draft.obs_enabled = !this.draft.obs_enabled;
@@ -1695,9 +1767,7 @@ impl Render for SettingsView {
                             .gap(px(6.))
                             .child(button_small("set-hc", "Use the High Contrast theme").on_click(cx.listener(|this, _, _, cx| {
                                 if let Some((_, brand)) = crate::config::brand_themes().into_iter().find(|(n, _)| *n == "High Contrast") {
-                                    let logo = this.draft.brand.logo_media.clone();
-                                    this.draft.brand = brand;
-                                    this.draft.brand.logo_media = logo;
+                                    this.draft.brand = this.draft.brand.themed(&brand);
                                 }
                                 cx.notify();
                             })))

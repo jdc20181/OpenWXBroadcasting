@@ -1,6 +1,6 @@
 [package]
 name = "openwx-broadcaster"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 license-file = "../LICENSE"
 description = "OpenWX Broadcasting - broadcast weather radar, graphics and presentation studio for community weather stations"
@@ -83,6 +83,10 @@ midir = "0.11.1"
 resvg = "0.50.0"
 # Social graphics (alert cards, forecast posts).
 social-render = { package = "openwx-social-render", path = "../crates/social-render" }
+# Go Live: RTMP/RTMPS publishing of the Program output (no ffmpeg).
+rml_rtmp = "0.8.0"
+rustls-native-certs = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 # Windows' built-in AAC encoder (Media Foundation) puts music into exported MP4s without ffmpeg.
 [target.'cfg(windows)'.dependencies]

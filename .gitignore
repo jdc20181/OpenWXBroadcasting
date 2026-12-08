@@ -110,3 +110,5 @@ claude-tmp/
 
 # CrowdedWX sync state (tools/sync-crowdedwx.py)
 /.sync/
+PLAN.md
+

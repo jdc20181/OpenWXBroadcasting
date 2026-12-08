@@ -32,6 +32,8 @@ pub struct Ext {
     started: bool,
     session_saved: Instant,
     mem_checked: Instant,
+    /// Last memory breakdown written to the dev log.
+    mem_report_at: Option<Instant>,
     mem_warned: bool,
     pub memory_mb: Option<f64>,
     output_checked: Instant,
@@ -137,6 +139,7 @@ impl Ext {
             started: false,
             session_saved: now,
             mem_checked: now,
+            mem_report_at: None,
             mem_warned: false,
             memory_mb: None,
             output_checked: now,
@@ -248,6 +251,15 @@ impl AppState {
         self.warning_end_check(cx);
         self.camera_tick();
         self.rotate_sponsor();
+        crate::crawl_sponsor::configure(
+            self.settings.crawl_sponsor,
+            self.settings.crawl_sponsor_every_minutes,
+            self.settings.crawl_sponsor_seconds,
+            self.current_sponsor().map(|s| (s.name, s.logo_media)),
+        );
+        if self.live.show_conditions {
+            crate::conditions_box::refresh(&self.settings);
+        }
         self.count_impressions();
         self.run_scheduled_exports();
         self.rehearsal_tick();
@@ -835,6 +847,21 @@ impl AppState {
     fn check_memory(&mut self) {
         let Some(mb) = ops::memory_mb() else { return };
         self.ext.memory_mb = Some(mb);
+        // Above 800 MB, say where the weather data's share goes (at most every 10 minutes), so a
+        // "high memory" report names its cause in the dev log.
+        if mb > 800.0 && self.ext.mem_report_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(600)) {
+            self.ext.mem_report_at = Some(Instant::now());
+            let m = |b: usize| b as f64 / 1_048_576.0;
+            let grid = self.data.grid.as_ref().map_or(0, |g| g.approx_bytes());
+            let models: Vec<String> = self.data.models.iter().map(|l| format!("{:.0}", m(l.as_ref().map_or(0, |l| l.approx_bytes())))).collect();
+            log::info!(
+                "memory: {mb:.0} MB in use; model grid {:.0} MB; futurecast loops {} MB; radar frames {}; panel engines {}",
+                m(grid),
+                models.join(" / "),
+                self.radar_frames.len(),
+                self.panel_engines.len()
+            );
+        }
         let limit = self.settings.memory_limit_mb.max(500) as f64;
         if mb > limit && !self.ext.mem_warned {
             self.ext.mem_warned = true;

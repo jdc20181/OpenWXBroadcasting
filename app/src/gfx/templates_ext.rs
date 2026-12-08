@@ -256,8 +256,8 @@ pub const TEMPLATES_EXT: &[TemplateInfo] = &[
     TemplateInfo { key: "storm_timing", name: "Storm Timing Map", category: "Severe", description: "County map shaded by when storms arrive (next hour, 1-2 hours, 2-3 hours) from the storms' current movement." },
     TemplateInfo { key: "severe_day_map", name: "Severe Storms Possible (map)", category: "Severe", description: "County risk map beside the tornado, wind, hail and flooding meters and the timing." },
     TemplateInfo { key: "severe_day_map_tomorrow", name: "Severe Storms Possible Tomorrow (map)", category: "Severe", description: "Tomorrow's county risk map with the hazard meters." },
-    TemplateInfo { key: "alert_day", name: "Weather Alert Day", category: "Severe", description: "Bold red card for a day with a severe weather risk: the day and three plain lines from the SPC outlook." },
-    TemplateInfo { key: "alert_day_tomorrow", name: "Weather Alert Day Tomorrow", category: "Severe", description: "The Weather Alert Day card for tomorrow." },
+    TemplateInfo { key: "alert_day", name: "Weather Aware Day", category: "Severe", description: "Bold red card for a day with a severe weather risk: the day and three plain lines from the SPC outlook." },
+    TemplateInfo { key: "alert_day_tomorrow", name: "Weather Aware Day Tomorrow", category: "Severe", description: "The Weather Aware Day card for tomorrow." },
     TemplateInfo { key: "risks_overview", name: "Severe Risks Overview", category: "Severe", description: "Four county maps: flooding, wind, hail and tornado chances today, with their scales." },
     TemplateInfo { key: "risks_overview_tomorrow", name: "Severe Risks Overview Tomorrow", category: "Severe", description: "The four-map risk overview for tomorrow." },
     TemplateInfo { key: "risk_map", name: "Severe Risk Map", category: "Severe", description: "Large county map of today's overall severe risk with the level scale." },
@@ -2096,7 +2096,7 @@ fn severe_day(day: u8) -> GraphicDoc {
         doc.layers.push(Layer::meter(&format!("{name} meter"), 1300.0, y + 26.0, 510.0, 44.0, &format!("{{{{{p}.{key}.level}}}}"), "blocks").with_anim(AnimKind::Fade, d + 0.1, 0.3));
     }
     doc.layers.push(Layer::plate("Timing plate", 840.0, 740.0, 1000.0, 80.0, Fill::solid("#F2B705"), 0.0, true).with_anim(AnimKind::Grow, 0.8, 0.5));
-    doc.layers.push(caps(text("Timing label", (860.0, 744.0, 960.0, 72.0), "{{severe.window}}", DISPLAY, 38.0, Weight::Black, "#10131A", Align::Center), 1.0).with_anim(AnimKind::Rise, 0.85, 0.4));
+    doc.layers.push(caps(text("Timing label", (860.0, 744.0, 960.0, 72.0), &format!("{{{{spc.day{day}.window}}}}"), DISPLAY, 38.0, Weight::Black, "#10131A", Align::Center), 1.0).with_anim(AnimKind::Rise, 0.85, 0.4));
     doc.layers.push(Layer::meter("Scale", 80.0, 860.0, 1760.0, 92.0, &format!("{{{{{p}.level}}}}"), "pill").with_anim(AnimKind::Rise, 0.9, 0.5));
     footer(&mut doc, "{{station}}", "Source: NWS Storm Prediction Center");
     doc.look = "modern".into();

@@ -347,6 +347,29 @@ impl MainView {
                 self.toggle_output(cx);
                 return;
             }
+            Some("map") => {
+                self.app.update(cx, |s, cx| {
+                    s.take_live_map(crate::show::Transition::Fade);
+                    cx.notify();
+                });
+                return;
+            }
+            Some(q) if q.starts_with("quick") && q != "quickbar" => {
+                let i = q["quick".len()..].parse::<usize>().unwrap_or(1).saturating_sub(1);
+                self.app.update(cx, |s, cx| {
+                    s.take_recent(i);
+                    cx.notify();
+                });
+                return;
+            }
+            Some("quickbar") => {
+                self.app.update(cx, |s, cx| {
+                    s.settings.quick_bar = !s.settings.quick_bar;
+                    let _ = s.settings.save();
+                    cx.notify();
+                });
+                return;
+            }
             // Next / previous belong to the Show Builder and output window.
             _ => {}
         }
@@ -378,6 +401,11 @@ impl MainView {
         let state = self.app.read(cx);
         let workspace = state.workspace;
         let recording = state.recording.as_ref().map(|r| r.started.elapsed().as_secs());
+        // A graphic is on Program: offer the map back from every tab.
+        // (The quick-take bar has its own MAP TO AIR; this one is for when the bar is hidden.)
+        let graphic_on_air = !matches!(state.on_air, crate::app::OnAir::LiveMap) && !state.settings.quick_bar;
+        // Go Live: (seconds, publishing yet).
+        let streaming = state.golive.as_ref().map(|g| (g.started.elapsed().as_secs(), g.status().live));
         let black = state.black;
         let bars = state.test_pattern_on();
         let radio = state.radio;
@@ -472,6 +500,34 @@ impl MainView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.app.update(cx, |s, cx| {
                                         s.toggle_recording();
+                                        cx.notify();
+                                    });
+                                })),
+                            )
+                            .when(graphic_on_air, |r| r.child(
+                                button_small("map-to-air", "MAP TO AIR")
+                                    .border_color(c(GREEN))
+                                    .text_color(c(GREEN))
+                                    .occlude()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app.update(cx, |s, cx| {
+                                            s.take_live_map(crate::show::Transition::Fade);
+                                            cx.notify();
+                                        });
+                                    })),
+                            ))
+                            .child(
+                                button_small("golive", match streaming {
+                                    Some((secs, true)) => format!("● LIVE {}:{:02}", secs / 60, secs % 60),
+                                    Some((_, false)) => "● CONNECTING…".to_string(),
+                                    None => "GO LIVE".to_string(),
+                                })
+                                .when(streaming.is_some_and(|s| s.1), |b| b.bg(c(RED)).border_color(c(RED)).text_color(c(0xFFFFFF)))
+                                .when(streaming.is_some_and(|s| !s.1), |b| b.border_color(c(AMBER)).text_color(c(AMBER)))
+                                .occlude()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app.update(cx, |s, cx| {
+                                        s.toggle_golive();
                                         cx.notify();
                                     });
                                 })),
@@ -846,6 +902,89 @@ impl MainView {
     }
 }
 
+impl MainView {
+    /// Quick-take strip under the title bar, on every tab: what is on Program, the live map and
+    /// the last graphics aired, each one click (or Ctrl+M / Alt+1..5) from air. F8 hides it.
+    fn quick_bar(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        let state = self.app.read(cx);
+        if !state.settings.quick_bar {
+            return None;
+        }
+        let map_on_air = matches!(state.on_air, crate::app::OnAir::LiveMap);
+        let on_air = match &state.on_air {
+            crate::app::OnAir::LiveMap => "Live map".to_string(),
+            crate::app::OnAir::Graphic(name) => name.clone(),
+        };
+        let keys = &state.settings.shortcuts;
+        let key = |id: &str| {
+            let k = crate::shortcuts::chord_for(keys, id);
+            if k.is_empty() { String::new() } else { format!("  {}", crate::shortcuts::label(k)) }
+        };
+        let map_key = key("map");
+        let recent: Vec<(usize, String, bool, String)> = state
+            .recent_aired
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (i, g.name.clone(), matches!(&state.on_air, crate::app::OnAir::Graphic(n) if *n == g.name), key(&format!("quick{}", i + 1))))
+            .collect();
+        Some(
+            row()
+                .h(px(30.))
+                .flex_shrink_0()
+                .w_full()
+                .overflow_hidden()
+                .gap(px(6.))
+                .px(px(8.))
+                .bg(c(0x0A0E16))
+                .border_b_1()
+                .border_color(c(BORDER))
+                .text_size(px(12.))
+                .child(div().flex_shrink_0().text_color(c(MUTED)).child("ON AIR"))
+                .child(div().flex_shrink_0().max_w(px(260.)).overflow_hidden().text_color(c(0xFFFFFF)).child(on_air))
+                .child(div().flex_shrink_0().w(px(1.)).h(px(16.)).bg(c(BORDER)))
+                .child(
+                    button_small("qt-map", format!("MAP TO AIR{map_key}"))
+                        .flex_shrink_0()
+                        .when(!map_on_air, |b| b.border_color(c(GREEN)).text_color(c(GREEN)))
+                        .when(map_on_air, |b| b.opacity(0.5))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app.update(cx, |s, cx| {
+                                s.take_live_map(crate::show::Transition::Fade);
+                                cx.notify();
+                            });
+                        })),
+                )
+                .when(recent.is_empty(), |r| r.child(div().text_color(c(MUTED)).child("Graphics you take to air appear here for one-click retakes.")))
+                .when(!recent.is_empty(), |r| r.child(div().flex_shrink_0().text_color(c(MUTED)).child("RECENT")))
+                .children(recent.into_iter().map(|(i, name, live, k)| {
+                    let short: String = if name.chars().count() > 28 { format!("{}…", name.chars().take(27).collect::<String>()) } else { name };
+                    button_small(("qt-recent", i), format!("{short}{k}"))
+                        .flex_shrink_0()
+                        .when(live, |b| b.border_color(c(RED)).text_color(c(0xFFFFFF)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.app.update(cx, |s, cx| {
+                                s.take_recent(i);
+                                cx.notify();
+                            });
+                        }))
+                }))
+                .child(div().flex_1())
+                .child(
+                    button_small("qt-hide", format!("Hide{}", key("quickbar")))
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app.update(cx, |s, cx| {
+                                s.settings.quick_bar = false;
+                                let _ = s.settings.save();
+                                s.toast(ToastKind::Info, "Quick-take bar hidden: F8 brings it back");
+                                cx.notify();
+                            });
+                        })),
+                ),
+        )
+    }
+}
+
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let workspace = self.app.read(cx).workspace;
@@ -859,17 +998,24 @@ impl Render for MainView {
             Workspace::Media => "drawing Media",
         });
         let title_bar = self.title_bar(window, cx);
+        let quick = self.quick_bar(cx);
         let status = self.status_bar(cx);
         let modal = self.modal_layer(window, cx);
         let toasts = self.toasts(cx);
+        // Every Program frame (30 a second while Output, a recording or a map studio needs frames)
+        // redraws the window. Studios with no live video are cached: they redraw only when they
+        // are notified (their own changes, or the app state they observe), not on every frame.
+        // Uncached, the Graphics Studio was rebuilt 30 times a second and held the UI thread at
+        // 100%, which made the whole app lag and freeze.
+        let fill = || StyleRefinement::default().size_full();
         let body: AnyElement = match workspace {
             Workspace::Map => self.map.clone().into_any_element(),
             Workspace::Severe => self.severe.clone().into_any_element(),
-            Workspace::Winter => self.winter.clone().into_any_element(),
-            Workspace::Graphics => self.graphics.clone().into_any_element(),
+            Workspace::Winter => self.winter.clone().cached(fill()).into_any_element(),
+            Workspace::Graphics => self.graphics.clone().cached(fill()).into_any_element(),
             Workspace::Show => self.show.clone().into_any_element(),
-            Workspace::Data => self.data.clone().into_any_element(),
-            Workspace::Media => self.media.clone().into_any_element(),
+            Workspace::Data => self.data.clone().cached(fill()).into_any_element(),
+            Workspace::Media => self.media.clone().cached(fill()).into_any_element(),
         };
 
         col()
@@ -881,6 +1027,7 @@ impl Render for MainView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .child(title_bar)
+            .children(quick)
             .child(div().flex_1().min_h_0().w_full().child(body))
             .when(self.dev_open, |d| d.child(self.dev_logs.clone()))
             .child(status)

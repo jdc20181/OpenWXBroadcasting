@@ -148,6 +148,7 @@ pub const CATALOG_EXT: &[(&str, &str)] = &[
     ("spc.home.tornado.level", "Tornado threat at home on the 1-5 scale (also wind, hail, flood)"),
     ("spc.home.hazards", "Hazard chances at home in one line"),
     ("spc.day1.weekday", "Outlook day name: Today, Tomorrow, Friday (day1-3; also .date)"),
+    ("spc.day1.window", "Storm timing on that outlook day (day1-3; spc.home.window = today)"),
     ("threat1.town", "Local threat summary 1-5: town name (largest towns in the coverage area)"),
     ("threat1.level", "Local threat 1-5: SPC risk level at the town"),
     ("threat1.hazards", "Local threat 1-5: tornado / hail / wind chances at the town"),
@@ -416,9 +417,9 @@ fn spc_home_bindings(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
         for key in ["tornado", "wind", "hail", "severe"] {
             let hz = spc.and_then(|d| d.probabilities.iter().find(|h| h.key == key));
             let pct = hz
-                .and_then(|h| h.areas.iter().filter(|a| inside(a) && !a.label.to_uppercase().contains("SIG")).filter_map(|a| spc_pct(&a.label)).reduce(f32::max))
+                .and_then(|h| h.areas.iter().filter(|a| inside(a) && !a.is_intensity()).filter_map(|a| spc_pct(&a.label)).reduce(f32::max))
                 .unwrap_or(0.0);
-            let sig = hz.map(|h| h.areas.iter().any(|a| inside(a) && a.label.to_uppercase().contains("SIG"))).unwrap_or(false);
+            let sig = hz.map(|h| h.areas.iter().any(|a| inside(a) && a.is_intensity())).unwrap_or(false);
             let lvl = spc_hazard_level(key, pct, sig);
             b.set(&format!("{prefix}.{key}"), &if pct > 0.0 { format!("{pct:.0}%") } else { "Low".to_string() });
             b.set(&format!("{prefix}.{key}.level"), &lvl.to_string());
@@ -473,10 +474,10 @@ fn threat_summaries(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
         let mut hazards = Vec::new();
         if let Some(d) = day1 {
             for h in &d.probabilities {
-                if let Some(a) = h.areas.iter().filter(|a| inside(a) && !a.label.to_uppercase().contains("SIG")).max_by_key(|a| a.rank) {
+                if let Some(a) = h.areas.iter().filter(|a| inside(a) && !a.is_intensity()).max_by_key(|a| a.rank) {
                     // SPC labels are fractions ("0.05" = 5%); spc_pct reads either form.
                     if let Some(pct) = spc_pct(&a.label).filter(|p| *p > 0.0) {
-                        let sig = h.areas.iter().any(|a| inside(a) && a.label.to_uppercase().contains("SIG"));
+                        let sig = h.areas.iter().any(|a| inside(a) && a.is_intensity());
                         hazards.push(format!("{} {pct:.0}%{}", capitalize(&h.label), if sig { " (significant)" } else { "" }));
                     }
                 }
@@ -1130,7 +1131,14 @@ pub fn extend(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
             let day = |t: DateTime<Local>| if t.date_naive() == now.date_naive() { String::new() } else { format!("{} ", t.format("%a")) };
             Some(format!("{}{} to {}{}", day(a), hour_label(a, h24), day(z), hour_label(z, h24)))
         };
-        b.set("severe.window", &span(&storms).map(|s| format!("Storms most likely {s}")).unwrap_or_else(|| "No thunderstorms expected in the next 24 hours".into()));
+        // The model's thunderstorm codes are rare: never let "none" from the model erase a storm
+        // window the NWS hourly forecast already gave (it loads first; this flipped a correct
+        // "Storms most likely…" to "No thunderstorms expected" once the grid arrived).
+        match span(&storms) {
+            Some(s) => b.set("severe.window", &format!("Storms most likely {s}")),
+            None if b.get("severe.window").is_none() => b.set("severe.window", "No thunderstorms expected in the next 24 hours"),
+            None => {}
+        }
         b.set("winter.timeline", &span(&wintry).map(|s| format!("Wintry weather {s}")).unwrap_or_else(|| "No wintry weather in the next 48 hours".into()));
 
         // Nearby cities: largest towns within ~70 miles, model "now" values.
@@ -1705,6 +1713,64 @@ pub fn extend(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
         ),
     );
     let _ = now.weekday();
+    storm_day_windows(b, data, settings);
+}
+
+/// Storm timing for each SPC outlook day (`spc.dayN.window`, `spc.home.window` = Day 1), from
+/// the NWS hourly forecast for that calendar day, and an outlook-aware `severe.window`.
+/// A day with an SPC risk at home never reads "no thunderstorms expected": when the hourly
+/// forecast has no storm hours yet, the line says the timing is still being worked out.
+fn storm_day_windows(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
+    let h24 = settings.clock_24h;
+    let now = Local::now();
+    let local = |t: i64| DateTime::from_timestamp(t, 0).map(|t| t.with_timezone(&Local)).unwrap_or(now);
+    let has_outlook = !data.spc.is_empty();
+    for day in 1..=3u8 {
+        let p = format!("spc.day{day}.home");
+        let level = b.get(&format!("{p}.level")).and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+        let tstm = b.get(&format!("{p}.short")) == Some("TSTM");
+        let date = now.date_naive() + chrono::Duration::days(i64::from(day) - 1);
+        let name = b.get(&format!("spc.day{day}.weekday")).unwrap_or("").to_string();
+        let lower = if day <= 2 { name.to_lowercase() } else { name.clone() };
+        let storms: Vec<i64> = data
+            .home_hourly
+            .iter()
+            .filter(|h| local(h.t).date_naive() == date && h.t + 3600 > now.timestamp())
+            .filter(|h| h.short.to_lowercase().contains("thunder") && h.pop >= 20.0)
+            .map(|h| h.t)
+            .collect();
+        let line = match (storms.first(), storms.last()) {
+            (Some(a), Some(z)) => {
+                let (a, z) = (local(*a), local(*z + 3600));
+                let lead = if level >= 1 { "Strongest storms likely" } else { "Storms most likely" };
+                format!("{lead} {} to {}", hour_label(a, h24), hour_label(z, h24))
+            }
+            _ if level >= 1 => format!("Storm timing {lower} still being refined"),
+            _ if tstm => format!("A few thunderstorms possible {lower}"),
+            _ if has_outlook => format!("No severe storms expected {lower}"),
+            _ => String::new(),
+        };
+        if !line.is_empty() {
+            b.set(&format!("spc.day{day}.window"), &line);
+            if day == 1 {
+                b.set("spc.home.window", &line);
+            }
+        }
+    }
+    // severe.window covers the next 24 h; never let it say "no thunderstorms" against a risk
+    // the SPC has at home today or tomorrow.
+    let says_none = b.get("severe.window").map(|v| v.starts_with("No thunderstorms")).unwrap_or(true);
+    if says_none {
+        let risky = (1..=2u8).find(|d| {
+            let p = format!("spc.day{d}.home");
+            b.get(&format!("{p}.level")).and_then(|v| v.parse::<u8>().ok()).unwrap_or(0) >= 1 || b.get(&format!("{p}.short")) == Some("TSTM")
+        });
+        if let Some(d) = risky {
+            if let Some(line) = b.get(&format!("spc.day{d}.window")).map(str::to_string) {
+                b.set("severe.window", &line);
+            }
+        }
+    }
 }
 
 fn day_es(name: &str) -> String {

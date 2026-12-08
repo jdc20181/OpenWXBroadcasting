@@ -119,12 +119,23 @@ pub async fn broadcaster_product(path: &str, legacy_upstream: &str, timeout: Dur
         return get_logged(legacy_upstream, timeout).await;
     }
     let url = format!("{base}/api/weatherbroadcaster/{path}");
-    let response = http().get(&url).header("Accept", "*/*").timeout(timeout).send().await
-        .inspect_err(|error| crate::devlog::http_unreachable(&url, error))?;
+    let key = breaker_key(&url);
+    if let Some(error) = host_down(&key) {
+        return Err(error);
+    }
+    let sent = http().get(&url).header("Accept", "*/*").timeout(timeout).send().await;
+    breaker_record(&key, &sent);
+    let response = sent.inspect_err(|error| crate::devlog::http_unreachable(&url, error))?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return get_logged(legacy_upstream, timeout).await;
     }
     check(response).await
+}
+
+/// Breaker key for a relay route: the route without its query, so one dead route doesn't
+/// silence the others.
+fn breaker_key(url: &str) -> String {
+    url.split('?').next().unwrap_or(url).split("://").nth(1).unwrap_or(url).to_owned()
 }
 
 /// `broadcaster_product` for an optional feed (airport delays): a failing route is a warning,
@@ -135,6 +146,11 @@ pub async fn broadcaster_product_optional(path: &str, legacy_upstream: &str, tim
         return get_logged(legacy_upstream, timeout).await;
     }
     let url = format!("{base}/api/weatherbroadcaster/{path}");
+    // The source is what matters here: skip it (relay and direct) while it is down.
+    let source = host_of(legacy_upstream);
+    if let Some(error) = host_down(&source) {
+        return Err(error);
+    }
     match http().get(&url).header("Accept", "*/*").timeout(timeout).send().await {
         // 404: an older relay without the route. 5xx: the relay or its gateway failed. Either
         // way the source is public, so read it directly (like the NOAA feeds).
@@ -143,7 +159,10 @@ pub async fn broadcaster_product_optional(path: &str, legacy_upstream: &str, tim
             crate::devlog::relay_fallback(legacy_upstream, &format!("route {path} answered {}", response.status()));
             get_direct(legacy_upstream, timeout).await
         }
-        Ok(response) => check_level(response, true).await,
+        Ok(response) => {
+            breaker_note(&source, true);
+            check_level(response, true).await
+        }
         Err(error) => {
             crate::devlog::relay_fallback(legacy_upstream, &format!("route {path} didn't answer ({error})"));
             get_direct(legacy_upstream, timeout).await
@@ -153,8 +172,9 @@ pub async fn broadcaster_product_optional(path: &str, legacy_upstream: &str, tim
 
 /// GET straight from the source (never through the relay), with errors logged as optional.
 async fn get_direct(url: &str, timeout: Duration) -> Result<reqwest::Response> {
-    let response = http().get(url).header("Accept", "*/*").timeout(timeout).send().await?;
-    check_level(response, true).await
+    let sent = http().get(url).header("Accept", "*/*").timeout(timeout).send().await;
+    breaker_record(&host_of(url), &sent);
+    check_level(sent?, true).await
 }
 
 /// A broadcaster-only relay route with no legacy upstream (404 means the relay is older).
@@ -162,8 +182,14 @@ pub async fn broadcaster_route(path: &str, timeout: Duration) -> Result<reqwest:
     let base = api_base().read().map(|base| base.clone()).unwrap_or_default();
     anyhow::ensure!(!base.is_empty(), "no DCWeather API base configured");
     let url = format!("{base}/api/weatherbroadcaster/{path}");
+    let key = breaker_key(&url);
+    if let Some(error) = host_down(&key) {
+        return Err(error);
+    }
     let started = std::time::Instant::now();
-    let result = match http().get(&url).header("Accept", "application/json").timeout(timeout).send().await {
+    let sent = http().get(&url).header("Accept", "application/json").timeout(timeout).send().await;
+    breaker_record(&key, &sent);
+    let result = match sent {
         Ok(response) => check(response).await,
         Err(e) => {
             crate::devlog::http_unreachable(&url, &e);
@@ -235,6 +261,84 @@ async fn check_level(response: reqwest::Response, optional: bool) -> Result<reqw
     Err(anyhow!("{status} from {url}"))
 }
 
+// ---- Dead-host circuit breaker ---------------------------------------------------------------
+// After BREAKER_TRIP consecutive no-answer / 5xx failures a host is skipped for BREAKER_SECS:
+// no relay try, no direct try, no per-request log line. One warning when it goes down, one info
+// line when it answers again.
+
+const BREAKER_TRIP: u32 = 3;
+const BREAKER_SECS: i64 = 5 * 60;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BreakerEvent {
+    None,
+    /// Just went down; retry at this Unix time.
+    WentDown(i64),
+    /// Answered again after being down.
+    CameBack,
+}
+
+#[derive(Default)]
+pub(crate) struct Breaker {
+    hosts: std::collections::HashMap<String, (u32, i64, bool)>, // (fails, down_until, announced)
+}
+
+impl Breaker {
+    /// Some(retry time) while `host` is down.
+    pub(crate) fn down_until(&self, host: &str, now: i64) -> Option<i64> {
+        self.hosts.get(host).map(|h| h.1).filter(|&until| now < until)
+    }
+
+    pub(crate) fn record(&mut self, host: &str, ok: bool, now: i64) -> BreakerEvent {
+        if ok {
+            return match self.hosts.remove(host) {
+                Some((_, _, true)) => BreakerEvent::CameBack,
+                _ => BreakerEvent::None,
+            };
+        }
+        let entry = self.hosts.entry(host.to_owned()).or_insert((0, 0, false));
+        entry.0 += 1;
+        if entry.0 >= BREAKER_TRIP {
+            entry.1 = now + BREAKER_SECS;
+            if !entry.2 {
+                entry.2 = true;
+                return BreakerEvent::WentDown(entry.1);
+            }
+        }
+        BreakerEvent::None
+    }
+}
+
+fn breaker() -> &'static std::sync::Mutex<Breaker> {
+    static B: OnceLock<std::sync::Mutex<Breaker>> = OnceLock::new();
+    B.get_or_init(Default::default)
+}
+
+/// Error for a host the breaker is skipping (not logged per request).
+fn host_down(host: &str) -> Option<anyhow::Error> {
+    let now = chrono::Utc::now().timestamp();
+    let until = breaker().lock().ok()?.down_until(host, now)?;
+    Some(anyhow!("{host} unreachable; retrying at {}", local_hm(until)))
+}
+
+fn local_hm(t: i64) -> String {
+    chrono::DateTime::from_timestamp(t, 0).map(|t| t.with_timezone(&chrono::Local).format("%-I:%M %p").to_string()).unwrap_or_default()
+}
+
+/// Record a raw send outcome for `host`: no answer or 5xx counts as a failure.
+fn breaker_record(host: &str, sent: &std::result::Result<reqwest::Response, reqwest::Error>) {
+    breaker_note(host, matches!(sent, Ok(r) if !r.status().is_server_error()));
+}
+
+fn breaker_note(host: &str, ok: bool) {
+    let event = breaker().lock().map(|mut b| b.record(host, ok, chrono::Utc::now().timestamp())).unwrap_or(BreakerEvent::None);
+    match event {
+        BreakerEvent::WentDown(until) => log::warn!("{host} unreachable; retrying at {}", local_hm(until)),
+        BreakerEvent::CameBack => log::info!("{host} answers again"),
+        BreakerEvent::None => {}
+    }
+}
+
 fn host_of(url: &str) -> String {
     url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or(url).to_string()
 }
@@ -281,6 +385,10 @@ pub async fn get_logged(url: &str, timeout: Duration) -> Result<reqwest::Respons
         let remaining = (METEO_BACKOFF.load(Ordering::Relaxed) - now).max(1);
         return Err(RateLimit { host: host_of(url), retry_after: Duration::from_secs(remaining as u64) }.into());
     }
+    let source_host = host_of(url);
+    if let Some(error) = host_down(&source_host) {
+        return Err(error);
+    }
     let base = api_base().read().map(|b| b.clone()).unwrap_or_default();
     let route = relay_route_key(url);
     let refused_before = !meteo && relay_refused().lock().is_ok_and(|r| r.contains(&route));
@@ -315,6 +423,7 @@ pub async fn get_logged(url: &str, timeout: Duration) -> Result<reqwest::Respons
         }
         other => other,
     };
+    breaker_record(&source_host, &sent);
     let result = match sent.inspect_err(|e| crate::devlog::http_unreachable(url, e)) {
         Ok(response) => {
             if meteo && response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -374,7 +483,43 @@ pub async fn storm_cells(api_base: String, lat: f64, lon: f64, radius_km: f64) -
 /// SPC convective outlooks.
 pub async fn spc(api_base: String) -> Result<Vec<SpcDay>> {
     let url = format!("{}/api/weather/spc-outlooks", api_base.trim_end_matches('/'));
-    Ok(parse_spc(&get_json(&url).await?))
+    let mut days = parse_spc(&get_json(&url).await?);
+    add_spc_intensity(&mut days).await;
+    Ok(days)
+}
+
+/// SPC's hatched intensity areas (Conditional Intensity Groups CIG1-3, older SIGN areas) may not
+/// come through the backend, which can keep only the percent areas: read them straight from SPC
+/// and add them to each day's tornado / hail / wind (Day 3: severe) layer. Best effort: a file
+/// that fails to load just leaves that layer unhatched.
+async fn add_spc_intensity(days: &mut [SpcDay]) {
+    const D12: [(&str, [&str; 2]); 3] = [("tornado", ["cigtorn", "sigtorn"]), ("hail", ["cighail", "sighail"]), ("wind", ["cigwind", "sigwind"])];
+    const D3: [(&str, [&str; 2]); 1] = [("severe", ["cigprob", "sigprob"])];
+    let mut jobs = Vec::new();
+    for (di, day) in days.iter().enumerate() {
+        let files: &[(&str, [&str; 2])] = match day.day {
+            1 | 2 => &D12,
+            3 => &D3,
+            _ => continue,
+        };
+        for (key, names) in files {
+            let Some(hi) = day.probabilities.iter().position(|h| h.key == *key) else { continue };
+            // The backend may pass them through: then there is nothing to add.
+            if day.probabilities[hi].areas.iter().any(|a| a.is_intensity()) {
+                continue;
+            }
+            for name in names {
+                jobs.push((di, hi, format!("https://www.spc.noaa.gov/products/outlook/day{}otlk_{name}.lyr.geojson", day.day)));
+            }
+        }
+    }
+    let fetched = futures_util::future::join_all(jobs.iter().map(|(_, _, url)| get_json(url))).await;
+    for ((di, hi, _), result) in jobs.into_iter().zip(fetched) {
+        if let Ok(v) = result {
+            let areas = crate::data::parse_spc_intensity(&v);
+            days[di].probabilities[hi].areas.extend(areas);
+        }
+    }
 }
 
 /// SPC Day 4-8 outlooks, straight from NOAA (the site API carries Days 1-3 only). A day that
@@ -588,11 +733,45 @@ mod census_tests {
 
 /// Active SPC mesoscale discussions (NOAA map services; no DCWeather route exists for these).
 pub async fn mesoscale() -> Result<Vec<crate::data::MesoDiscussion>> {
-    let value = get_json(
+    // Two SPC sources, merged by MD number: the NOAA map service (outlines of the active MDs)
+    // and the SPC discussion page itself (the text: areas, concerning, watch chance, valid,
+    // summary, LAT...LON). Either one alone is enough.
+    let service = get_json(
         "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/spc_mesoscale_discussion/MapServer/0/query?where=1%3D1&outFields=*&f=geojson",
     )
-    .await?;
-    Ok(crate::data::parse_mesoscale(&value))
+    .await
+    .map(|v| crate::data::parse_mesoscale(&v));
+    let mut numbers: Vec<u32> = match get_logged("https://www.spc.noaa.gov/products/md/", Duration::from_secs(20)).await {
+        Ok(r) => crate::data::spc_md_numbers(&r.text().await.unwrap_or_default()),
+        Err(_) => Vec::new(),
+    };
+    numbers.truncate(12);
+    let mut out: Vec<crate::data::MesoDiscussion> = service.as_ref().map(|v| v.clone()).unwrap_or_default();
+    for md in out.iter_mut() {
+        md.number = md.name.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+        if md.number > 0 && !numbers.contains(&md.number) {
+            numbers.push(md.number);
+        }
+    }
+    if service.is_err() && numbers.is_empty() {
+        return service;
+    }
+    let now = chrono::Utc::now().timestamp();
+    for n in numbers {
+        let url = format!("https://www.spc.noaa.gov/products/md/md{n:04}.html");
+        let Ok(r) = get_logged(&url, Duration::from_secs(20)).await else { continue };
+        let Some(text) = crate::data::spc_pre_text(&r.text().await.unwrap_or_default()) else { continue };
+        let parsed = crate::data::parse_md_text(&text);
+        if let Some(md) = out.iter_mut().find(|m| m.number == n) {
+            let rings = std::mem::take(&mut md.rings);
+            *md = crate::data::MesoDiscussion { rings: if rings.is_empty() { parsed.rings.clone() } else { rings }, ..parsed };
+        } else if parsed.number > 0 && parsed.active_at(now) && parsed.valid_to.is_some() {
+            out.push(parsed);
+        }
+    }
+    out.retain(|m| m.active_at(now));
+    out.sort_by(|a, b| b.number.cmp(&a.number));
+    Ok(out)
 }
 
 /// NWS Local Storm Reports for the last 24 hours (Iowa Environmental Mesonet).
@@ -656,5 +835,67 @@ mod tests {
         let q = relay_route_key("https://mapservices.weather.noaa.gov/experimental/rest/services/NWS_HeatRisk/ImageServer/query?f=json");
         assert_eq!(s1, s2);
         assert_ne!(s1, q);
+    }
+
+    #[test]
+    fn large_public_files_skip_the_relay() {
+        assert!(too_large_for_relay("https://www.spc.noaa.gov/wcm/data/1950-2025_all_tornadoes.csv"));
+        assert!(too_large_for_relay("https://mapservices.weather.noaa.gov/vector/rest/services/precip/wpc_qpf/MapServer/9/query?where=1%3D1&returnGeometry=true&outSR=4326&f=json"));
+        // Generalised GeoJSON stays small; other feeds keep using the relay.
+        assert!(!too_large_for_relay("https://mapservices.weather.noaa.gov/vector/rest/services/precip/wpc_qpf/MapServer/9/query?where=1%3D1&f=geojson"));
+        assert!(!too_large_for_relay("https://api.weather.gov/alerts/active"));
+        assert!(!too_large_for_relay("https://www.spc.noaa.gov/products/outlook/day1otlk.html"));
+    }
+
+    /// Live: the two feeds from the repeated bug reports, read the way the app reads them with
+    /// a hosted relay as the backend (OPENWX_TEST_RELAY), with no errors logged.
+    #[test]
+    #[ignore = "network"]
+    fn relay_cap_feeds_arrive_with_the_site_backend() {
+        let Ok(base) = std::env::var("OPENWX_TEST_RELAY") else { return };
+        set_api_base(&base);
+        runtime().block_on(async {
+            for url in [
+                "https://mapservices.weather.noaa.gov/vector/rest/services/precip/wpc_qpf/MapServer/9/query?where=1%3D1&outFields=objectid,product,valid_time,qpf,units,issue_time,start_time,end_time&returnGeometry=true&outSR=4326&f=json",
+                "https://mapservices.weather.noaa.gov/vector/rest/services/precip/wpc_qpf/MapServer/10/query?where=1%3D1&outFields=objectid,product,valid_time,qpf,units,issue_time,start_time,end_time&returnGeometry=true&outSR=4326&f=json",
+                "https://mapservices.weather.noaa.gov/vector/rest/services/precip/wpc_qpf/MapServer/11/query?where=1%3D1&outFields=objectid,product,valid_time,qpf,units,issue_time,start_time,end_time&returnGeometry=true&outSR=4326&f=json",
+                "https://www.spc.noaa.gov/wcm/data/1950-2025_all_tornadoes.csv",
+            ] {
+                let response = get_logged(url, Duration::from_secs(60)).await.unwrap_or_else(|e| panic!("{url}: {e}"));
+                let bytes = response.bytes().await.expect("body");
+                // NOAA ArcGIS sometimes answers 200 with {"status":"error"} during its own outages;
+                // that is NOAA, not the relay. The tornado file has no such mode.
+                let noaa_outage = bytes.starts_with(br#"{"status":"error""#);
+                assert!(noaa_outage || bytes.len() > 1024 * 1024, "{url}: only {} bytes", bytes.len());
+                if noaa_outage { eprintln!("NOAA ArcGIS outage (not the relay): {url}"); }
+            }
+        });
+        assert_eq!(crate::devlog::counts().0, 0, "errors were logged");
+    }
+
+    #[test]
+    fn breaker_trips_after_three_failures_and_resets() {
+        use super::{Breaker, BreakerEvent};
+        let mut b = Breaker::default();
+        let h = "mesonet.example";
+        assert_eq!(b.record(h, false, 0), BreakerEvent::None);
+        assert_eq!(b.record(h, false, 1), BreakerEvent::None);
+        assert!(b.down_until(h, 1).is_none());
+        // Third failure: down for 5 minutes, announced once.
+        assert_eq!(b.record(h, false, 2), BreakerEvent::WentDown(302));
+        assert_eq!(b.down_until(h, 100), Some(302));
+        assert!(b.down_until("other.example", 100).is_none());
+        // After the window a probe is allowed; failing again re-arms silently.
+        assert!(b.down_until(h, 302).is_none());
+        assert_eq!(b.record(h, false, 303), BreakerEvent::None);
+        assert_eq!(b.down_until(h, 304), Some(603));
+        // Success: back up, one "answers again", count reset.
+        assert_eq!(b.record(h, true, 700), BreakerEvent::CameBack);
+        assert!(b.down_until(h, 701).is_none());
+        assert_eq!(b.record(h, false, 702), BreakerEvent::None);
+        assert_eq!(b.record(h, true, 703), BreakerEvent::None);
+        assert_eq!(b.record(h, false, 704), BreakerEvent::None);
+        assert_eq!(b.record(h, false, 705), BreakerEvent::None);
+        assert!(b.down_until(h, 705).is_none(), "success reset the count");
     }
 }

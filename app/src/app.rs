@@ -223,16 +223,14 @@ pub struct AppState {
     pub show: Show,
     pub show_pos: Option<usize>,
     pub show_running: bool,
-    scene_started: Instant,
-    /// Show clock frozen this many seconds into the scene (Show tab transport pause).
-    pub scene_paused: Option<f32>,
     /// Map Studio's own map from before a show scene took the map (going to a map scene replaces
     /// the live map). It comes back when the user returns to Map Studio with the show stopped.
     pub studio_map_before_show: Option<MapScene>,
     /// The workspace on the last tick (to notice the user coming back to Map Studio).
     last_workspace: Workspace,
-    /// Recordings being finished in the background (encoder drain, sound mix).
-    finishing_recordings: Vec<std::sync::mpsc::Receiver<anyhow::Result<std::path::PathBuf>>>,
+    scene_started: Instant,
+    /// Show clock frozen this many seconds into the scene (Show tab transport pause).
+    pub scene_paused: Option<f32>,
     scene_forecast_wait_until: Option<Instant>,
     pending_clip: Option<PendingClip>,
     clip_duration: Option<f32>,
@@ -243,6 +241,29 @@ pub struct AppState {
     /// What went to air and for how long (Exports, one CSV a day).
     pub as_run: crate::as_run::AsRun,
     pub recording: Option<Recording>,
+    /// Go Live stream (Program straight to Facebook / RTMP), when on.
+    pub golive: Option<crate::golive::LiveStream>,
+    /// Go Live triggers (Settings > Integrations > Go Live): the stream was started by severe
+    /// weather (it may stop on its own), a scheduled stream's end, when things went quiet, the
+    /// schedule already started, severe already handled this episode, warnings in coverage.
+    pub golive_auto: bool,
+    pub golive_until: Option<chrono::DateTime<chrono::Local>>,
+    pub golive_quiet_since: Option<Instant>,
+    pub golive_schedule_done: String,
+    pub golive_severe_tried: bool,
+    pub golive_warned: bool,
+    pub golive_checked: Instant,
+    /// A live alert cut-in on Program: the cut-in graphic's id, when to go back, and what was
+    /// on air before it (None = the live map).
+    pub cutin: Option<(String, Instant, Option<GraphicDoc>)>,
+    /// Fast warnings loop (every 30 s, alerts only): busy flag, and when its result was applied
+    /// (the slow full refresh never overwrites newer warnings with ones it fetched earlier).
+    pub alerts_refreshing: bool,
+    pub alerts_applied: Option<Instant>,
+    /// Graphics taken to air lately, newest first (the quick-take bar and Alt+1..5).
+    pub recent_aired: Vec<GraphicDoc>,
+    /// Recordings being finished in the background (encoder drain, sound mix).
+    finishing_recordings: Vec<std::sync::mpsc::Receiver<anyhow::Result<std::path::PathBuf>>>,
     pub update: UpdateState,
     pub toasts: Vec<Toast>,
     toast_serial: u64,
@@ -434,6 +455,7 @@ impl AppState {
         settings.api_base = crate::backend::effective_base(&settings);
         crate::map::winter_radar::set_enabled(settings.snow_radar_repaint);
         crate::audio::set_presentation_mix(settings.presentation_muted, settings.graphic_volume);
+        crate::stream_music::apply_settings(&settings);
         net::set_api_base(&settings.api_base);
         let live = MapScene::from_settings(&settings);
         let style = build_style(&live, None, None, &settings.api_base, 0);
@@ -489,11 +511,10 @@ impl AppState {
             show,
             show_pos: None,
             show_running: false,
-            scene_started: Instant::now(),
-            scene_paused: None,
             studio_map_before_show: None,
             last_workspace: Workspace::Map,
-            finishing_recordings: Vec::new(),
+            scene_started: Instant::now(),
+            scene_paused: None,
             scene_forecast_wait_until: None,
             pending_clip: None,
             clip_duration: None,
@@ -502,6 +523,19 @@ impl AppState {
             black: false,
             as_run: Default::default(),
             recording: None,
+            golive: None,
+            golive_auto: false,
+            golive_until: None,
+            golive_quiet_since: None,
+            golive_schedule_done: String::new(),
+            golive_severe_tried: false,
+            golive_warned: false,
+            cutin: None,
+            alerts_refreshing: false,
+            alerts_applied: None,
+            golive_checked: Instant::now(),
+            recent_aired: Vec::new(),
+            finishing_recordings: Vec::new(),
             update: UpdateState::Idle,
             toasts: Vec::new(),
             toast_serial: 0,
@@ -910,7 +944,18 @@ impl AppState {
         self.live.selected_alert = id.clone();
         self.compositor.update(|p| p.blip_started = Instant::now());
         self.sync_map();
-        if !self.settings.callout_lower_third || previous == id {
+        if previous == id {
+            return;
+        }
+        // Switching to another warning swaps a lower third that is up (shown from the side
+        // panel) to the new warning's; clearing the call-out takes it down.
+        let shown = self.callout_prev_overlay.is_some();
+        if !self.settings.callout_lower_third && !(shown && id.is_some()) {
+            if id.is_none() {
+                if let Some(overlay) = self.callout_prev_overlay.take() {
+                    self.set_map_overlay(overlay);
+                }
+            }
             return;
         }
         match id {
@@ -924,6 +969,23 @@ impl AppState {
                 if let Some(overlay) = self.callout_prev_overlay.take() {
                     self.set_map_overlay(overlay);
                 }
+            }
+        }
+    }
+
+    /// Whether the current call-out's lower third is on the map.
+    pub fn callout_lower_third_shown(&self) -> bool {
+        self.live.selected_alert.is_some() && self.callout_prev_overlay.is_some()
+    }
+
+    /// Side panel: show or hide the called-out warning's lower third (just for this call-out).
+    pub fn toggle_callout_lower_third(&mut self) {
+        let Some(id) = self.live.selected_alert.clone() else { return };
+        match self.callout_prev_overlay.take() {
+            Some(overlay) => self.set_map_overlay(overlay),
+            None => {
+                self.callout_prev_overlay = Some(self.live.overlay_graphic.clone());
+                self.callout_lower_third(&id);
             }
         }
     }
@@ -1578,6 +1640,11 @@ impl AppState {
         self.clip_duration = None;
         let t = self.start_transition(transition);
         self.on_air = OnAir::Graphic(doc.name.clone());
+        if doc.name != crate::gfx::test_pattern::NAME {
+            self.recent_aired.retain(|g| g.id != doc.id);
+            self.recent_aired.insert(0, doc.clone());
+            self.recent_aired.truncate(QUICK_TAKES);
+        }
         crate::broadcast_ops::fire_webhook(&self.settings.tally_webhook, "program", &doc.name);
         if doc.audio.trim().is_empty() {
             crate::audio::stop(crate::audio::Bus::Graphic);
@@ -1595,6 +1662,18 @@ impl AppState {
             p.source = ProgramSource::Graphic(doc);
             p.source_started = Instant::now();
         });
+    }
+
+    /// Quick take (bar button or Alt+1..5): put a recently aired graphic back on Program, using
+    /// its latest saved version when it is still in the workspace.
+    pub fn take_recent(&mut self, i: usize) {
+        let Some(doc) = self.recent_aired.get(i).cloned() else {
+            self.toast(ToastKind::Info, format!("No graphic in quick take {} yet: take a graphic to air first", i + 1));
+            return;
+        };
+        let doc = self.graphics.iter().find(|g| g.id == doc.id).cloned().unwrap_or(doc);
+        self.take_graphic(doc, Transition::Fade);
+        self.mark_dirty();
     }
 
     /// True while the line-up test pattern is on Program.
@@ -1829,6 +1908,7 @@ impl AppState {
         }
     }
 
+    /// Pause the running show where it is (the scene stays on air).
     /// Coming back to Map Studio with the show stopped (not paused): put the user's own map back.
     /// Only on the way in, so a show that ends while Map Studio is open doesn't change air.
     fn restore_studio_map(&mut self) {
@@ -1873,6 +1953,7 @@ impl AppState {
         matches!(self.workspace, Workspace::Map | Workspace::Severe | Workspace::Show)
             || self.output_window.is_some()
             || self.recording.is_some()
+            || self.golive.is_some()
             || self.replay_export.is_some()
             || self.show_running
     }
@@ -1949,6 +2030,7 @@ impl AppState {
     pub fn tick(&mut self) -> bool {
         let on_air: &str = match &self.on_air { OnAir::LiveMap => "Live map", OnAir::Graphic(name) => name };
         self.as_run.note(on_air, self.black);
+        self.sync_show_bed();
         self.restore_studio_map();
         self.sync_show_bed();
         // Pause the map engine and compositor while nothing on screen uses them.
@@ -2042,6 +2124,8 @@ impl AppState {
         }
 
         changed |= self.poll_show_clip();
+        changed |= self.poll_golive();
+        changed |= self.cutin_tick();
         if self.show_running {
             if let Some(i) = self.show_pos {
                 let duration = self.show.scenes.get(i).map_or(0.0, |scene| {
@@ -2127,11 +2211,75 @@ impl AppState {
 
     // ---- Data --------------------------------------------------------------------------------
 
+    /// Warnings only, applied the moment they arrive (every 30 s, and with every full refresh):
+    /// the full refresh waits for its slowest feed (radar, SPC, storm reports...), which held new
+    /// and updated polygons back. Storm cones re-aim from the new warnings right away.
+    pub fn refresh_alerts_fast(&mut self, cx: &mut Context<Self>) {
+        if self.alerts_refreshing {
+            return;
+        }
+        self.alerts_refreshing = true;
+        let home = self.settings.home;
+        let area = self.settings.alert_area.clone();
+        cx.spawn(async move |this, cx| {
+            let local = net::spawn(net::alerts_for_point(home.lat, home.lon));
+            let map_alerts = net::spawn(net::alerts_for_map(area));
+            let (local, map_alerts) = futures_util::join!(local, map_alerts);
+            let local = local.map_err(|e| anyhow::anyhow!("task failed: {e}")).and_then(|r| r);
+            let map_alerts = map_alerts.map_err(|e| anyhow::anyhow!("task failed: {e}")).and_then(|r| r);
+            let _ = this.update(cx, |state, cx| {
+                state.alerts_refreshing = false;
+                if state.apply_alerts(local, map_alerts) {
+                    state.detect_warning_changes();
+                    state.refresh_tracks_from_alerts();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Put fresh warnings on the map now. False when neither feed answered.
+    fn apply_alerts(&mut self, local: anyhow::Result<Vec<crate::data::Alert>>, map_alerts: anyhow::Result<Vec<crate::data::Alert>>) -> bool {
+        if local.is_err() && map_alerts.is_err() {
+            return false;
+        }
+        let mut data = (*self.data).clone();
+        if let Ok(local) = local {
+            if local.len() > data.local_alerts.len() {
+                if let Some(top) = local.first() {
+                    self.toast(ToastKind::Error, format!("New alert: {}", top.event));
+                }
+            }
+            data.local_alerts = local;
+        }
+        if let Ok(map_alerts) = map_alerts {
+            data.map_alerts = map_alerts;
+        }
+        for test in &self.test_alerts {
+            if !data.map_alerts.iter().any(|a| a.id == test.id) {
+                data.map_alerts.insert(0, test.clone());
+            }
+            if !data.local_alerts.iter().any(|a| a.id == test.id) {
+                data.local_alerts.insert(0, test.clone());
+            }
+        }
+        self.alerts_applied = Some(Instant::now());
+        self.data = Arc::new(data);
+        let snapshot = self.data.clone();
+        self.compositor.update(|p| p.data = snapshot);
+        self.sync_map();
+        true
+    }
+
     pub fn refresh_data(&mut self, cx: &mut Context<Self>) {
+        // Warnings go on the map as soon as they arrive, not when the slowest feed is done.
+        self.refresh_alerts_fast(cx);
         if self.refreshing {
             return;
         }
         self.refreshing = true;
+        let started = Instant::now();
         let base = self.settings.api_base.clone();
         let home = self.settings.home;
         let area = self.settings.alert_area.clone();
@@ -2168,6 +2316,12 @@ impl AppState {
             let spc48 = flatten(spc48);
 
             let _ = this.update(cx, |state, cx| {
+                // The fast loop already put newer warnings on the map: keep those.
+                let (local, map_alerts) = if state.alerts_applied.is_some_and(|t| t > started) {
+                    (Ok(state.data.local_alerts.clone()), Ok(state.data.map_alerts.clone()))
+                } else {
+                    (local, map_alerts)
+                };
                 state.apply_extras(reports, roads, mesoscale, spc48);
                 state.apply_data(radar, overview, local, map_alerts, cells, spc);
                 state.detect_warning_changes();
@@ -2524,6 +2678,7 @@ impl AppState {
         }
         self.settings = settings;
         net::set_api_base(&self.settings.api_base);
+        crate::stream_music::apply_settings(&self.settings);
         if api_changed {
             self.model_retry = [Instant::now(); 3];
             self.model_error = [None, None, None];
@@ -2545,6 +2700,122 @@ impl AppState {
     }
 
     // ---- Recording ---------------------------------------------------------------------------
+
+    /// Start or stop Go Live (Program to Settings > Output > Stream server URL + key).
+    pub fn toggle_golive(&mut self) {
+        if self.golive.is_some() {
+            self.end_golive("Stream ended");
+            return;
+        }
+        self.start_golive("Connecting the stream… (picture only, no audio)");
+    }
+
+    /// Start streaming Program; `note` is the toast on success. False if it could not start.
+    fn start_golive(&mut self, note: &str) -> bool {
+        let fps = crate::program::output_fps_whole(self.settings.output_fps);
+        match crate::golive::LiveStream::start(&self.compositor, &self.settings.stream_url, &self.settings.stream_key, fps) {
+            Ok(stream) => {
+                self.golive = Some(stream);
+                self.toast(ToastKind::Info, note.to_string());
+                true
+            }
+            Err(e) => {
+                self.toast(ToastKind::Error, format!("Could not go live: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Stop the stream (by hand or a trigger) and forget what started it.
+    fn end_golive(&mut self, note: &str) {
+        if let Some(stream) = self.golive.take() {
+            stream.stop(&self.compositor);
+        }
+        self.golive_auto = false;
+        self.golive_until = None;
+        self.golive_quiet_since = None;
+        self.log(0, note.to_string());
+        self.toast(ToastKind::Info, note.to_string());
+    }
+
+    /// Settings > Integrations > Go Live triggers, checked every few seconds: a scheduled start
+    /// (and its end), and going live with the radar when severe weather starts (and stopping
+    /// once it has been quiet a while). A stream started by hand is never stopped by a trigger.
+    fn golive_triggers(&mut self) -> bool {
+        if self.golive_checked.elapsed() < Duration::from_secs(2) {
+            return false;
+        }
+        self.golive_checked = Instant::now();
+        let now = chrono::Local::now();
+        if self.golive.is_none() {
+            self.golive_until = None;
+            self.golive_auto = false;
+        }
+        if self.golive_until.is_some_and(|until| now >= until) {
+            self.end_golive("Scheduled stream ended");
+            return true;
+        }
+        // Scheduled start: only within 10 minutes of the set time, so a schedule long past never
+        // starts a stream when the app opens later.
+        let at_text = self.settings.golive_schedule_at.trim().to_string();
+        if !at_text.is_empty() && at_text != self.golive_schedule_done {
+            if let Some(at) = crate::golive::parse_schedule(&at_text) {
+                if now >= at && now < at + chrono::Duration::minutes(10) {
+                    self.golive_schedule_done = at_text;
+                    if self.golive.is_none() && self.start_golive("Scheduled stream starting (picture only, no audio)") {
+                        self.log(1, "Scheduled stream started".to_string());
+                    }
+                    let minutes = self.settings.golive_schedule_minutes;
+                    if self.golive.is_some() && minutes > 0 {
+                        self.golive_until = Some(at + chrono::Duration::minutes(minutes as i64));
+                    }
+                    return true;
+                }
+            }
+        }
+        let severe = self.severe_mode != SevereMode::Off || self.golive_warned;
+        if self.settings.golive_auto_severe && severe {
+            self.golive_quiet_since = None;
+            if self.golive.is_none() && !self.golive_severe_tried {
+                // Once per severe episode: a stream stopped by hand stays stopped.
+                self.golive_severe_tried = true;
+                self.take_live_map(Transition::Fade);
+                if self.start_golive("Severe weather: going live with the radar (picture only)") {
+                    self.golive_auto = true;
+                    self.log(2, "Severe weather: Go Live started with the radar".to_string());
+                }
+                return true;
+            }
+            return false;
+        }
+        if !severe {
+            self.golive_severe_tried = false;
+        }
+        if self.golive_auto && !severe && self.settings.golive_auto_stop && self.golive.is_some() {
+            let since = *self.golive_quiet_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(self.settings.golive_auto_stop_minutes.max(1) as u64 * 60) {
+                self.end_golive("Severe weather over: stream ended");
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A stream that stopped on its own (dropped, refused): say why and clear it.
+    fn poll_golive(&mut self) -> bool {
+        let triggered = self.golive_triggers();
+        let Some(status) = self.golive.as_ref().map(|s| s.status()) else { return triggered };
+        if !status.ended {
+            return triggered;
+        }
+        if let Some(stream) = self.golive.take() {
+            stream.stop(&self.compositor);
+        }
+        let why = status.error.unwrap_or_else(|| "the connection closed".into());
+        log::warn!("go live stopped: {why}");
+        self.toast(ToastKind::Error, format!("Stream stopped: {why}"));
+        true
+    }
 
     pub fn toggle_recording(&mut self) {
         if let Some(recording) = self.recording.take() {
@@ -2696,6 +2967,16 @@ impl AppState {
 }
 
 /// A file-name-safe version of a title.
+/// Drop every vector storm track whose origin is within 8 km of (lat, lon): the same storm being
+/// tracked again. Freeform (hand-drawn) tracks are never touched.
+fn drop_tracks_near(l: &mut MapScene, lat: f64, lon: f64) {
+    let near = |t: &crate::map::scene::StormTrack| !t.is_freeform() && crate::map::geo::haversine_km(t.lat, t.lon, lat, lon) < 8.0;
+    l.extra_tracks.retain(|t| !near(t));
+    if l.storm_track.as_ref().is_some_and(|t| near(t)) {
+        l.storm_track = l.extra_tracks.pop();
+    }
+}
+
 fn sanitize(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -2841,6 +3122,16 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
+    // Warnings every 30 s on their own (polygons and storm cones stay current between full
+    // refreshes; the NWS updates warnings within a minute).
+    let weak_alerts = state.downgrade();
+    cx.spawn(async move |cx| loop {
+        cx.background_executor().timer(Duration::from_secs(30)).await;
+        if weak_alerts.update(cx, |s, cx| s.refresh_alerts_fast(cx)).is_err() {
+            break;
+        }
+    })
+    .detach();
 
     // Animation tick + frame pump at the output frame rate (CWXB-204; 30 fps by default).
     let weak_state = state.downgrade();
@@ -2883,6 +3174,9 @@ pub fn init(cx: &mut App) {
 // ---- Severe Weather Center ------------------------------------------------------------------
 
 /// One-click broadcast modes.
+/// How many recently aired graphics the quick-take bar keeps (Alt+1..5).
+pub const QUICK_TAKES: usize = 5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SevereMode {
     Off,
@@ -3101,6 +3395,9 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
     pub fn detect_warning_changes(&mut self) {
         let current = self.coverage_warnings();
         self.radio_for_warnings(&current);
+        self.golive_warned = current.iter().any(|a| {
+            !a.id.starts_with("TEST-") && (a.event == "Tornado Warning" || a.event == "Severe Thunderstorm Warning" || a.event.contains("Emergency"))
+        });
         let ids: std::collections::HashSet<String> = current.iter().map(|a| a.id.clone()).collect();
         if !self.alerts_primed {
             // First load: everything already active is "known", nothing beeps.
@@ -3115,6 +3412,8 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
         let mut any_new = false;
         let fresh: Vec<crate::data::Alert> = current.iter().filter(|a| !self.seen_alerts.contains(&a.id)).cloned().collect();
         if !fresh.is_empty() {
+            // A new alert takes the crawl label back from the sponsor at once.
+            crate::crawl_sponsor::alert();
             let today = chrono::Local::now().date_naive();
             let mut data = (*self.data).clone();
             data.warning_history.retain(|(t, _, _)| {
@@ -3158,6 +3457,15 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
                 self.select_alert(Some(id));
                 self.log(2, format!("Auto zoom: {event}"));
             }
+        }
+        // Live cut-in: the most dangerous new warning/watch goes full screen on Program.
+        let cutin = fresh
+            .iter()
+            .filter(|a| (a.is_warning() || a.event.to_lowercase().contains("watch")) && !a.message_type.eq_ignore_ascii_case("Update"))
+            .max_by_key(|a| a.threat_rank())
+            .map(|a| a.id.clone());
+        if let Some(id) = cutin {
+            self.alert_cutin(&id);
         }
         for id in self.seen_alerts.clone().difference(&ids) {
             self.log(0, "A warning in the coverage area expired or was cancelled".to_string());
@@ -3255,6 +3563,54 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
     }
 
     /// Storm track from the warning's NWS storm motion. An existing track is kept as an extra.
+    /// Remove one storm track cone (the inspector's "Remove this track"); the others stay. If it
+    /// was the main track, the newest remaining one takes its place.
+    pub fn remove_track(&mut self, track: &crate::map::scene::StormTrack) {
+        let same = |t: &crate::map::scene::StormTrack| t.lat == track.lat && t.lon == track.lon && t.heading_deg == track.heading_deg && t.placed_at == track.placed_at;
+        self.update_live(|l| {
+            if l.storm_track.as_ref().is_some_and(|t| same(t)) {
+                l.storm_track = l.extra_tracks.pop();
+            } else {
+                l.extra_tracks.retain(|t| !same(t));
+            }
+        });
+        self.log(1, format!("Removed storm track: {}", track.label));
+    }
+
+    /// Put a storm track cone on a storm cell (from the map inspector), following it on refresh.
+    pub fn track_cell(&mut self, cell: &crate::data::StormCell) {
+        let Some(m) = cell.motion.as_ref().filter(|m| m.speed_mph >= 3.0) else {
+            self.toast(ToastKind::Error, "This storm is nearly stationary - draw the track with S or F");
+            return;
+        };
+        let label = cell.calm_label().to_uppercase();
+        let color = {
+            let k = crate::map::overlays::cell_color(cell.intensity.level);
+            format!("#{:02X}{:02X}{:02X}", (k.red() * 255.0).round() as u8, (k.green() * 255.0).round() as u8, (k.blue() * 255.0).round() as u8)
+        };
+        let placed_at = chrono::Utc::now().timestamp();
+        let (lat, lon) = (cell.lat, cell.lon);
+        self.update_live(|l| {
+            // Tracking the same storm again replaces its cone instead of stacking a second one.
+            drop_tracks_near(l, lat, lon);
+            if let Some(old) = l.storm_track.take() {
+                l.extra_tracks.push(old);
+            }
+            l.storm_track = Some(crate::map::scene::StormTrack {
+                lat,
+                lon,
+                heading_deg: m.heading_deg,
+                speed_mph: m.speed_mph.round(),
+                label,
+                color,
+                placed_at,
+                ..Default::default()
+            });
+            l.extra_tracks.truncate(5);
+        });
+        self.log(1, format!("Tracking storm cell: {} at {:.0} mph", m.toward, m.speed_mph));
+    }
+
     pub fn track_alert(&mut self, id: &str) {
         let Some(alert) = self.find_alert(id) else { return };
         let Some(m) = alert.motion() else {
@@ -3263,6 +3619,8 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
         };
         let label = format!("{} STORM", alert.short_code());
         self.update_live(|l| {
+            // Tracking the same storm again replaces its cone instead of stacking a second one.
+            drop_tracks_near(l, m.lat, m.lon);
             if let Some(old) = l.storm_track.take() {
                 l.extra_tracks.push(old);
             }
@@ -3273,6 +3631,9 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
                 speed_mph: m.speed_mph.round(),
                 label,
                 color: alert.color().to_string(),
+                placed_at: chrono::Utc::now().timestamp(),
+                source_alert: alert.id.clone(),
+                source_event: alert.event.clone(),
                 ..Default::default()
             });
             l.extra_tracks.truncate(5);
@@ -3286,27 +3647,69 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
     /// moving storm cell there gives the new position, heading and speed, or else a warning's
     /// motion line projected to now. Arrival times follow from the new position.
     pub fn refresh_tracks_from_alerts(&mut self) {
-        use crate::map::geo::{destination, haversine_km};
         let alerts: Vec<crate::data::Alert> = self.coverage_warnings();
         let now = chrono::Utc::now().timestamp();
         let mut changed = false;
         let mut live = self.live.clone();
         for track in live.storm_track.iter_mut().chain(live.extra_tracks.iter_mut()) {
+            changed |= aim_track(track, &alerts, &self.data.cells, now);
+        }
+        if changed {
+            self.update_live(|l| *l = live);
+            self.log(0, "Storm cones moved with their storms");
+        }
+    }
+}
+
+/// Move one storm cone onto its storm as of `now`: its source warning's latest motion line
+/// first, else the nearest moving storm cell, else any warning's motion line near where the
+/// storm should be. True when the cone moved or turned.
+pub(crate) fn aim_track(track: &mut crate::map::scene::StormTrack, alerts: &[crate::data::Alert], cells: &[crate::data::StormCell], now: i64) -> bool {
+    use crate::map::geo::{destination, haversine_km};
+    let mut changed = false;
+    {
+        {
             if track.is_freeform() || !track.follow {
-                continue;
+                return false;
             }
             let hours = if track.placed_at > 0 { ((now - track.placed_at) as f64 / 3600.0).clamp(0.0, 2.0) } else { 0.0 };
             let (plat, plon) = destination(track.lat, track.lon, track.heading_deg, track.speed_mph * 1.609_344 * hours);
-            let cell = self
-                .data
-                .cells
+            let cell = cells
                 .iter()
                 .filter(|c| c.motion.is_some() && c.intensity.level >= 2)
                 .map(|c| (haversine_km(plat, plon, c.lat, c.lon), c))
                 .filter(|(km, _)| *km < 25.0)
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, c)| c);
-            let next = if let Some(c) = cell {
+            // A cone made from a warning follows that warning first: its latest motion line
+            // (an update keeps the storm, the motion moves). Matched by id, else by a warning of
+            // the same event whose motion line is near where the cone's storm should be.
+            let warn_next = (!track.source_alert.is_empty())
+                .then(|| {
+                    let projected = |a: &crate::data::Alert| {
+                        let m = a.motion()?;
+                        let sent = a.sent.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())?;
+                        let h = ((now - sent.timestamp()) as f64 / 3600.0).clamp(0.0, 2.0);
+                        let (lat, lon) = destination(m.lat, m.lon, m.heading_deg, m.speed_mph * 1.609_344 * h);
+                        Some((lat, lon, m.heading_deg, m.speed_mph))
+                    };
+                    let event = track.source_event.clone();
+                    alerts
+                        .iter()
+                        .find(|a| a.id == track.source_alert)
+                        .and_then(|a| projected(a).map(|p| (a.id.clone(), p)))
+                        .or_else(|| {
+                            alerts.iter().filter(|a| event.is_empty() || a.event == event).find_map(|a| {
+                                let p = projected(a)?;
+                                (haversine_km(plat, plon, p.0, p.1) < 30.0).then(|| (a.id.clone(), p))
+                            })
+                        })
+                })
+                .flatten();
+            let next = if let Some((id, n)) = warn_next {
+                track.source_alert = id;
+                Some(n)
+            } else if let Some(c) = cell {
                 let m = c.motion.as_ref().expect("filtered on motion");
                 Some((c.lat, c.lon, m.heading_deg, m.speed_mph.max(5.0)))
             } else {
@@ -3329,13 +3732,151 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
                 track.placed_at = now;
             }
         }
-        if changed {
-            self.update_live(|l| *l = live);
-            self.log(0, "Storm cones moved with their storms");
+    }
+    changed
+}
+
+#[cfg(test)]
+mod aim_track_tests {
+    use super::aim_track;
+    use crate::data::{Alert, CellIntensity, CellMotion, StormCell};
+    use crate::map::scene::StormTrack;
+
+    fn warning(id: &str, motion: &str, sent: i64) -> Alert {
+        Alert {
+            id: id.into(),
+            event: "Severe Thunderstorm Warning".into(),
+            sent: Some(chrono::DateTime::from_timestamp(sent, 0).unwrap().to_rfc3339()),
+            motion_text: Some(motion.into()),
+            ..Default::default()
         }
     }
 
+    fn cone_from(a: &Alert, now: i64) -> StormTrack {
+        let m = a.motion().unwrap();
+        StormTrack {
+            lat: m.lat,
+            lon: m.lon,
+            heading_deg: m.heading_deg,
+            speed_mph: m.speed_mph.round(),
+            placed_at: now,
+            source_alert: a.id.clone(),
+            source_event: a.event.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// A storm cell near the cone moving a third way: the warning must still win.
+    fn decoy_cell(lat: f64, lon: f64) -> StormCell {
+        StormCell {
+            lat,
+            lon,
+            intensity: CellIntensity { level: 3, ..Default::default() },
+            motion: Some(CellMotion { heading_deg: 120.0, speed_mph: 25.0, ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reissued_warning_with_new_id_and_motion_re_aims_its_cone() {
+        let t0 = 1_800_000_000;
+        let a = warning("urn:A", "2026-12-06T23:00Z...STORM...245DEG...30KT...38.10,-87.20", t0);
+        let mut cone = cone_from(&a, t0);
+        assert!((cone.heading_deg - 65.0).abs() < 0.01);
+        // Five minutes later NWS reissues it: new id, storm a bit east, now moving toward 20 deg at 40 kt.
+        let t1 = t0 + 300;
+        let b = warning("urn:B", "2026-12-06T23:05Z...STORM...200DEG...40KT...38.13,-87.14", t1);
+        let moved = aim_track(&mut cone, &[b.clone()], &[decoy_cell(38.12, -87.15)], t1);
+        assert!(moved);
+        assert_eq!(cone.source_alert, "urn:B", "the cone follows the reissued warning");
+        assert!((cone.heading_deg - 20.0).abs() < 0.01, "heading {}", cone.heading_deg);
+        assert_eq!(cone.speed_mph, (40.0f64 * 1.15078).round());
+        assert!((cone.lat - 38.13).abs() < 0.01 && (cone.lon + 87.14).abs() < 0.01, "at {},{}", cone.lat, cone.lon);
+    }
+
+    #[test]
+    fn same_warning_updated_motion_re_aims_by_id() {
+        let t0 = 1_800_000_000;
+        let a = warning("urn:A", "...STORM...245DEG...30KT...38.10,-87.20", t0);
+        let mut cone = cone_from(&a, t0);
+        let t1 = t0 + 120;
+        let a2 = warning("urn:A", "...STORM...270DEG...35KT...38.11,-87.17", t1);
+        // A far-off warning of the same type must not steal the cone.
+        let other = warning("urn:C", "...STORM...180DEG...20KT...39.50,-85.00", t1);
+        assert!(aim_track(&mut cone, &[other, a2], &[], t1));
+        assert_eq!(cone.source_alert, "urn:A");
+        assert!((cone.heading_deg - 90.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn freeform_and_unfollowed_cones_stay_put() {
+        let t0 = 1_800_000_000;
+        let a = warning("urn:A", "...STORM...245DEG...30KT...38.10,-87.20", t0);
+        let b = warning("urn:A", "...STORM...200DEG...40KT...38.13,-87.14", t0 + 300);
+        let mut still = StormTrack { follow: false, ..cone_from(&a, t0) };
+        assert!(!aim_track(&mut still, &[b.clone()], &[], t0 + 300));
+        let mut drawn = StormTrack { path: vec![(38.1, -87.2), (38.2, -87.0)], ..cone_from(&a, t0) };
+        assert!(!aim_track(&mut drawn, &[b], &[], t0 + 300));
+    }
+}
+
+impl AppState {
+
     /// Generated graphic for a warning: lower third on the map, or a full-screen take.
+    /// True while the station is streaming (built-in Go Live or OBS).
+    pub fn is_streaming(&self) -> bool {
+        let obs = self.settings.obs_enabled && self.ops2.obs.as_ref().is_some_and(|h| h.streaming);
+        obs || self.golive.as_ref().is_some_and(|g| g.status().live)
+    }
+
+    /// Live alert cut-in (Settings > Integrations > Go Live): only while streaming and not during
+    /// a running show (the rundown owns Program then; Break-in is still one click). Program shows
+    /// the alert's full-screen graphic (the one published to Facebook) and goes back to what was
+    /// on air after `alert_cutin_seconds`. Only Program changes; no tab, map or editor is touched.
+    pub fn alert_cutin(&mut self, id: &str) {
+        if !self.settings.alert_cutin || !self.is_streaming() || self.show_running || self.black {
+            return;
+        }
+        let Some(alert) = self.find_alert(id) else { return };
+        let doc = crate::gfx::templates::warning_fullscreen(&alert);
+        let Some(saved) = self.save_graphic(doc) else { return };
+        // A second alert during a cut-in replaces it and keeps the original return point.
+        let back = match self.cutin.take() {
+            Some((_, _, back)) => back,
+            None => match &self.on_air {
+                OnAir::LiveMap => None,
+                OnAir::Graphic(_) => self.recent_aired.first().cloned(),
+            },
+        };
+        self.mark_aired(id);
+        let until = Instant::now() + Duration::from_secs(u64::from(self.settings.alert_cutin_seconds.clamp(5, 120)));
+        self.take_graphic(saved.clone(), Transition::Fade);
+        self.cutin = Some((saved.id, until, back));
+        self.log(2, format!("Live cut-in: {} on Program", alert.event));
+    }
+
+    /// Ends a live cut-in on time. If the operator took something else meanwhile, it is left alone.
+    pub fn cutin_tick(&mut self) -> bool {
+        let Some((id, until, _)) = &self.cutin else { return false };
+        let still_on = matches!(&self.on_air, OnAir::Graphic(_)) && self.recent_aired.first().is_some_and(|g| &g.id == id);
+        if !still_on {
+            self.cutin = None;
+            return false;
+        }
+        if Instant::now() < *until {
+            return false;
+        }
+        let Some((_, _, back)) = self.cutin.take() else { return false };
+        match back {
+            Some(doc) => {
+                let doc = self.graphics.iter().find(|g| g.id == doc.id).cloned().unwrap_or(doc);
+                self.take_graphic(doc, Transition::Fade);
+            }
+            None => self.take_live_map(Transition::Fade),
+        }
+        true
+    }
+
     pub fn warning_graphic(&mut self, id: &str, full_screen: bool) {
         let Some(alert) = self.find_alert(id) else { return };
         if full_screen {

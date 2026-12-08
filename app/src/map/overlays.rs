@@ -154,7 +154,7 @@ pub fn draw_spc_significant(pm: &mut Pixmap, vp: &Viewport, day: &crate::data::S
             "hail" => Color::from_rgba8(40, 170, 80, 90),
             _ => Color::from_rgba8(40, 110, 230, 90),
         };
-        for area in hazard.areas.iter().filter(|a| a.label.to_uppercase().contains("SIG")) {
+        for area in hazard.areas.iter().filter(|a| a.is_intensity()) {
             for ring in &area.rings {
                 if let Some(path) = ring_path(vp, ring, true) {
                     pm.fill_path(&path, &paint(tint), FillRule::EvenOdd, Transform::identity(), None);
@@ -243,30 +243,58 @@ fn draw_hatch(pm: &mut Pixmap, path: &tiny_skia::Path, event: &str) {
 }
 
 pub fn draw_alerts(pm: &mut Pixmap, vp: &Viewport, alerts: &[Alert], fill: bool, patterns: bool) {
-    // Lowest priority first so warnings end up on top.
+    // Highest threat takes over: where a more dangerous alert covers the same ground, a lower one
+    // is masked out there (fill and outline), so a Flood Watch's green doesn't sit over a Severe
+    // Thunderstorm Watch; its own outline still shows where nothing higher covers it.
+    // Drawn most dangerous first, one threat level at a time, with ONE running "covered" mask:
+    // each polygon is filled into it once (the per-alert masks were quadratic and stalled the
+    // map while zooming with many alerts up).
     let mut ordered: Vec<&Alert> = alerts.iter().collect();
-    ordered.sort_by_key(|a| std::cmp::Reverse(a.priority()));
-    for alert in ordered {
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.threat_rank()));
+    let paths: Vec<Vec<tiny_skia::Path>> = ordered.iter().map(|a| a.polygons.iter().filter_map(|r| ring_path(vp, r, true)).collect()).collect();
+    let mut covered: Option<tiny_skia::Mask> = None;
+    let mut visible: Option<tiny_skia::Mask> = None;
+    let mut group_rank: Option<u8> = None;
+    let mut pending: Vec<usize> = Vec::new();
+    for (i, alert) in ordered.iter().enumerate() {
+        let rank = alert.threat_rank();
+        if group_rank != Some(rank) {
+            // A new (lower) level: everything drawn so far now covers it.
+            if !pending.is_empty() {
+                let m = covered.get_or_insert_with(|| tiny_skia::Mask::new(pm.width(), pm.height()).expect("mask"));
+                for &j in &pending {
+                    for p in &paths[j] {
+                        m.fill_path(p, FillRule::Winding, true, Transform::identity());
+                    }
+                }
+                pending.clear();
+                visible = covered.clone().map(|mut v| {
+                    v.invert();
+                    v
+                });
+            }
+            group_rank = Some(rank);
+        }
+        pending.push(i);
+        let mask = visible.as_ref();
         let color = parse_hex(alert_color(&alert.event)).unwrap_or(Color::WHITE);
         // Tornado/flash flood emergencies and PDS warnings get heavier, double outlines.
         let severe = alert.threat_tag().is_some() && alert.is_warning();
         let width = if severe { 7.0 } else if alert.is_warning() { 4.5 } else { 3.0 };
-        for ring in &alert.polygons {
-            if let Some(path) = ring_path(vp, ring, true) {
-                if fill {
-                    let a = if severe { 0.35 } else { 0.22 };
-                    pm.fill_path(&path, &paint(with_alpha(color, a)), FillRule::Winding, Transform::identity(), None);
-                }
-                if patterns {
-                    draw_hatch(pm, &path, &alert.event);
-                }
-                pm.stroke_path(&path, &paint(Color::from_rgba8(0, 0, 0, 170)), &stroke(width + 3.0), Transform::identity(), None);
-                pm.stroke_path(&path, &paint(color), &stroke(width), Transform::identity(), None);
-                if severe {
-                    let mut st = stroke(2.0);
-                    st.dash = StrokeDash::new(vec![12.0, 8.0], 0.0);
-                    pm.stroke_path(&path, &paint(Color::WHITE), &st, Transform::identity(), None);
-                }
+        for path in &paths[i] {
+            if fill {
+                let a = if severe { 0.35 } else { 0.22 };
+                pm.fill_path(path, &paint(with_alpha(color, a)), FillRule::Winding, Transform::identity(), mask);
+            }
+            if patterns && mask.is_none() {
+                draw_hatch(pm, path, &alert.event);
+            }
+            pm.stroke_path(path, &paint(Color::from_rgba8(0, 0, 0, 170)), &stroke(width + 3.0), Transform::identity(), mask);
+            pm.stroke_path(path, &paint(color), &stroke(width), Transform::identity(), mask);
+            if severe {
+                let mut st = stroke(2.0);
+                st.dash = StrokeDash::new(vec![12.0, 8.0], 0.0);
+                pm.stroke_path(path, &paint(Color::WHITE), &st, Transform::identity(), mask);
             }
         }
     }
@@ -426,6 +454,22 @@ fn draw_cell_wedge(pm: &mut Pixmap, vp: &Viewport, cell: &StormCell, x: f32, y: 
     }
 }
 
+/// True when (lat, lon) is inside a storm cell's path wedge (same shape as draw_cell_wedge:
+/// 30 minutes of motion, ±18°).
+pub fn cell_wedge_hit(cell: &StormCell, lat: f64, lon: f64) -> bool {
+    let Some(m) = &cell.motion else { return false };
+    let km = (m.speed_kmh * 0.5).max(8.0);
+    let dist = haversine_km(cell.lat, cell.lon, lat, lon);
+    if dist > km {
+        return false;
+    }
+    let mut diff = (bearing_deg(cell.lat, cell.lon, lat, lon) - m.heading_deg).abs() % 360.0;
+    if diff > 180.0 {
+        diff = 360.0 - diff;
+    }
+    diff <= 18.0
+}
+
 /// Towns within `km` of a point worth naming on air (2,000+ people, or the built-in list).
 fn places_near(lat: f64, lon: f64, km: f64) -> Vec<crate::places::Place> {
     let dlat = km / 110.57;
@@ -446,28 +490,95 @@ pub fn storm_track_etas(track: &StormTrack) -> Vec<(String, f64, f64)> {
         return freeform_etas(track, speed_kmh);
     }
     let max_km = speed_kmh * track.minutes as f64 / 60.0;
-    let mut hits: Vec<(String, f64, f64)> = places_near(track.lat, track.lon, max_km)
+    // Same shape as the drawn cone (storm_track_hit), so the list matches the map.
+    let reach = max_km + cone_half_km(track, max_km);
+    let mut hits: Vec<(String, f64, f64)> = places_near(track.lat, track.lon, reach)
         .iter()
         .filter_map(|p| {
-            let (name, lat, lon) = (&p.name, &p.lat, &p.lon);
-            let dist = haversine_km(track.lat, track.lon, *lat, *lon);
-            if dist < 1.0 || dist > max_km {
+            let dist = haversine_km(track.lat, track.lon, p.lat, p.lon);
+            if dist < 1.0 {
                 return None;
             }
-            let bearing = bearing_deg(track.lat, track.lon, *lat, *lon);
-            let mut diff = (bearing - track.heading_deg).abs() % 360.0;
-            if diff > 180.0 {
-                diff = 360.0 - diff;
-            }
-            if diff > track.cone_deg {
-                return None;
-            }
-            let along = dist * diff.to_radians().cos();
-            Some((name.clone(), along / speed_kmh * 60.0, dist / KM_PER_MILE))
+            let minutes = storm_track_hit(track, p.lat, p.lon)?;
+            Some((p.name.clone(), minutes, dist / KM_PER_MILE))
         })
         .collect();
     hits.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     hits
+}
+
+/// Half-width of the storm itself at the cone's start, km.
+const CONE_START_HALF_KM: f64 = 3.0;
+
+/// Half-width of a vector cone `along` km down the track.
+fn cone_half_km(track: &StormTrack, along: f64) -> f64 {
+    CONE_START_HALF_KM + along.max(0.0) * track.cone_deg.clamp(0.0, 60.0).to_radians().tan()
+}
+
+/// The point `along` km down the track and `cross` km to its right (negative = left).
+fn cone_point(track: &StormTrack, along: f64, cross: f64) -> (f64, f64) {
+    let h = track.heading_deg.to_radians();
+    let (dir_e, dir_n) = (h.sin(), h.cos());
+    let (right_e, right_n) = (h.cos(), -h.sin());
+    let (e, n) = (dir_e * along + right_e * cross, dir_n * along + right_n * cross);
+    (track.lat + n / 110.57, track.lon + e / (111.32 * track.lat.to_radians().cos().max(0.05)))
+}
+
+/// Outline of a vector cone (lat, lon): left edge out, rounded far end, right edge back.
+pub fn cone_outline(track: &StormTrack) -> Vec<(f64, f64)> {
+    let max_km = track.speed_mph * KM_PER_MILE * track.minutes as f64 / 60.0;
+    let n = 16;
+    let mut out = Vec::with_capacity(2 * n + 26);
+    for k in 0..=n {
+        let along = max_km * k as f64 / n as f64;
+        out.push(cone_point(track, along, -cone_half_km(track, along)));
+    }
+    let half = cone_half_km(track, max_km);
+    for k in 1..24 {
+        let a = std::f64::consts::PI * k as f64 / 24.0 - std::f64::consts::FRAC_PI_2;
+        out.push(cone_point(track, max_km + a.cos() * half * 0.45, a.sin() * half));
+    }
+    for k in (0..=n).rev() {
+        let along = max_km * k as f64 / n as f64;
+        out.push(cone_point(track, along, cone_half_km(track, along)));
+    }
+    out
+}
+
+/// Where a click lands on a storm track: minutes until the storm reaches that spot, or None
+/// when the spot is outside the cone (vector) or corridor (freeform).
+pub fn storm_track_hit(track: &StormTrack, lat: f64, lon: f64) -> Option<f64> {
+    let speed_kmh = track.speed_mph * KM_PER_MILE;
+    if speed_kmh <= 0.5 {
+        return None;
+    }
+    let kx = 111.32 * track.lat.to_radians().cos().max(0.05);
+    if track.is_freeform() {
+        let pts = freeform_points(track);
+        let cum = cumulative_km(&pts);
+        let corridor = track.corridor_mi.max(1.0) * KM_PER_MILE;
+        let mut best: Option<(f64, f64)> = None;
+        for i in 1..pts.len() {
+            let (ax, ay) = ((pts[i - 1].1 - lon) * kx, (pts[i - 1].0 - lat) * 110.57);
+            let (bx, by) = ((pts[i].1 - lon) * kx, (pts[i].0 - lat) * 110.57);
+            let (dx, dy) = (bx - ax, by - ay);
+            let t = (-(ax * dx + ay * dy) / (dx * dx + dy * dy).max(1e-9)).clamp(0.0, 1.0);
+            let cross = ((ax + dx * t).powi(2) + (ay + dy * t).powi(2)).sqrt();
+            let along = cum[i - 1] + (cum[i] - cum[i - 1]) * t;
+            if best.is_none_or(|b| cross < b.0) {
+                best = Some((cross, along));
+            }
+        }
+        let (cross, along) = best?;
+        return (cross <= corridor).then_some(along / speed_kmh * 60.0);
+    }
+    let max_km = speed_kmh * track.minutes as f64 / 60.0;
+    let (e, n) = ((lon - track.lon) * kx, (lat - track.lat) * 110.57);
+    let h = track.heading_deg.to_radians();
+    let along = e * h.sin() + n * h.cos();
+    let cross = (e * h.cos() - n * h.sin()).abs();
+    let cap = cone_half_km(track, max_km) * 0.45;
+    (along >= -CONE_START_HALF_KM && along <= max_km + cap && cross <= cone_half_km(track, along.min(max_km))).then_some(along.max(0.0) / speed_kmh * 60.0)
 }
 
 /// The freeform track as a polyline: storm origin + drawn path.
@@ -599,7 +710,7 @@ fn draw_freeform_track(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, 
             }
             let eta = chrono::Local::now() + chrono::Duration::minutes(minute as i64);
             let st = style(&brand.font_display, Weight::Bold, 24.0, parse_color("$text", brand));
-            halo_text(pm, glyphs, &eta.format("%-I:%M").to_string(), x + 14.0, y + 8.0, &st);
+            halo_text(pm, glyphs, &eta.format("%-I:%M %p").to_string(), x + 14.0, y + 8.0, &st);
         }
         minute += step;
     }
@@ -631,20 +742,42 @@ fn draw_vector_track(
     max_km: f64,
     (ox, oy): (f32, f32),
 ) {
-    // Cone.
+    // Cone: starts as wide as the storm itself and widens with the uncertainty, with a rounded
+    // far end (not a sharp pie slice from a single point).
     let mut pb = PathBuilder::new();
-    pb.move_to(ox, oy);
-    let steps = 24;
-    for i in 0..=steps {
-        let b = track.heading_deg - track.cone_deg + 2.0 * track.cone_deg * i as f64 / steps as f64;
-        let (lat, lon) = destination(track.lat, track.lon, b, max_km);
-        let (x, y) = vp.to_screen(lat, lon);
-        pb.line_to(x, y);
+    for (i, (lat, lon)) in cone_outline(track).iter().enumerate() {
+        let (x, y) = vp.to_screen(*lat, *lon);
+        if i == 0 {
+            pb.move_to(x, y);
+        } else {
+            pb.line_to(x, y);
+        }
     }
     pb.close();
     if let Some(path) = pb.finish() {
         pm.fill_path(&path, &paint(with_alpha(color, 0.22)), FillRule::Winding, Transform::identity(), None);
-        pm.stroke_path(&path, &paint(with_alpha(color, 0.9)), &stroke(3.0), Transform::identity(), None);
+        pm.stroke_path(&path, &paint(Color::from_rgba8(0, 0, 0, 150)), &stroke(5.0), Transform::identity(), None);
+        pm.stroke_path(&path, &paint(with_alpha(color, 0.95)), &stroke(3.0), Transform::identity(), None);
+    }
+    // Time bands: a dashed line across the cone at each time mark.
+    {
+        let step = track.step_minutes.max(5);
+        let mut minute = step;
+        while minute <= track.minutes {
+            let along = speed_kmh * minute as f64 / 60.0;
+            let half = cone_half_km(track, along);
+            let (l, r) = (cone_point(track, along, -half), cone_point(track, along, half));
+            let ((lx, ly), (rx, ry)) = (vp.to_screen(l.0, l.1), vp.to_screen(r.0, r.1));
+            let mut pb = PathBuilder::new();
+            pb.move_to(lx, ly);
+            pb.line_to(rx, ry);
+            if let Some(path) = pb.finish() {
+                let mut st = stroke(2.0);
+                st.dash = StrokeDash::new(vec![10.0, 8.0], 0.0);
+                pm.stroke_path(&path, &paint(with_alpha(Color::WHITE, 0.75)), &st, Transform::identity(), None);
+            }
+            minute += step;
+        }
     }
 
     // Center line + time marks.
@@ -661,6 +794,8 @@ fn draw_vector_track(
     }
     let step = track.step_minutes.max(5);
     let mut minute = step;
+    // Labels that would overlap the last one drawn are skipped (zoomed out, the marks crowd).
+    let mut last_label: Option<(f32, f32, f32)> = None;
     while minute <= track.minutes {
         let km = speed_kmh * minute as f64 / 60.0;
         let (lat, lon) = destination(track.lat, track.lon, track.heading_deg, km);
@@ -673,7 +808,31 @@ fn draw_vector_track(
         }
         let eta = chrono::Local::now() + chrono::Duration::minutes(minute as i64);
         let st = style(&brand.font_display, Weight::Bold, 24.0, parse_color("$text", brand));
-        halo_text(pm, glyphs, &eta.format("%-I:%M").to_string(), x + 14.0, y + 8.0, &st);
+        let text = eta.format("%-I:%M %p").to_string();
+        let w = measure(&text, &st);
+        // The label sits just outside the cone edge on the lower side (right side for a track
+        // heading straight up or down), so it never covers the center line, its dots or the
+        // dashed time bands.
+        let (tx, ty) = {
+            let half = cone_half_km(track, km);
+            let (l, r) = (cone_point(track, km, -half), cone_point(track, km, half));
+            let (l, r) = (vp.to_screen(l.0, l.1), vp.to_screen(r.0, r.1));
+            let e = if (l.1 - r.1).abs() > 4.0 { if l.1 > r.1 { l } else { r } } else if l.0 > r.0 { l } else { r };
+            let (dx, dy) = (e.0 - x, e.1 - y);
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let (ux, uy) = (dx / len, dy / len);
+            let (ax, ay) = (e.0 + ux * 10.0, e.1 + uy * 10.0);
+            // Text runs away from the cone: left-aligned on its right, right-aligned on its left,
+            // and dropped below its own baseline when the edge is underneath.
+            let left = if ux >= -0.3 { ax } else { ax - w };
+            let base = ay + 8.0 + uy.max(0.0) * 12.0 - (-uy).max(0.0) * 4.0;
+            (left, base)
+        };
+        let clear = last_label.is_none_or(|(lx, ly, lw)| (tx - lx).abs() > lw.max(w) + 8.0 || (ty - ly).abs() > 30.0);
+        if clear {
+            halo_text(pm, glyphs, &text, tx, ty, &st);
+            last_label = Some((tx, ty, w));
+        }
         minute += step;
     }
 }
@@ -1478,13 +1637,37 @@ pub fn draw_panel_header(pm: &mut Pixmap, glyphs: &mut GlyphCache, title: &str, 
     }
 }
 
+/// On-air clock text: "5:48 PM", or "17:48" with the 24-hour setting.
+pub fn clock_label(t: chrono::NaiveTime, h24: bool) -> String {
+    t.format(if h24 { "%H:%M" } else { "%-I:%M %p" }).to_string()
+}
+
+/// Time-box kicker over the live radar: a forecast (nowcast) frame must never read as observed.
+pub(crate) fn radar_kicker(forecast: bool) -> &'static str {
+    if forecast { "FUTURE RADAR" } else { "RADAR" }
+}
+
+/// Time-box kicker for a Futurecast product: simulated reflectivity is "<MODEL> FUTURE RADAR".
+pub(crate) fn futurecast_kicker(product: crate::futurecast::Product) -> String {
+    use crate::futurecast::Product;
+    match product {
+        Product::GfsReflectivity | Product::HrrrReflectivity => format!("{} FUTURE RADAR", product.source().label().to_uppercase()),
+        Product::Precipitation | Product::PrecipitationRate => format!("{} FUTURECAST", product.source().label()),
+        // Every model frame says it's a forecast, so viewers never read it as current.
+        p => format!("{} FORECAST · {}", p.source().label(), p.label().to_uppercase()),
+    }
+}
+
 /// On-air elements: title banner, legend, radar time, station bug and clock.
+/// `radar_forecast`: the radar frame shown is a nowcast (forecast) frame, not an observed scan.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_onair(
     pm: &mut Pixmap,
     glyphs: &mut GlyphCache,
     scene: &MapScene,
     settings: &Settings,
     radar_time: Option<i64>,
+    radar_forecast: bool,
     data_time: Option<i64>,
     logo: Option<&Pixmap>,
     sponsor_logo: Option<&Pixmap>,
@@ -1500,14 +1683,27 @@ pub fn draw_onair(
     if scene.show_title && !title.trim().is_empty() {
         let title = if scene.automatic_title() { title.to_uppercase() } else { title.into_owned() };
         let (dx, dy) = off("title");
-        let st = style(&brand.font_display, Weight::Black, 50.0, parse_color("$text", brand));
+        // A warning call-out titles the map in the warning's own colour, with text that
+        // contrasts with it and a white edge stripe.
+        let accent = scene.title_accent.map(|[r, g, b]| Color::from_rgba8(r, g, b, 255));
+        let light = accent.is_some_and(|c| c.red() * 0.299 + c.green() * 0.587 + c.blue() * 0.114 > 0.62);
+        let text_color = match accent {
+            Some(_) if light => Color::from_rgba8(10, 10, 10, 255),
+            Some(_) => Color::WHITE,
+            None => parse_color("$text", brand),
+        };
+        let st = style(&brand.font_display, Weight::Black, 50.0, text_color);
         let text_w = measure(&title, &st);
         let bw = text_w + 90.0;
         if let Some(path) = rounded_rect(40.0 + dx, 40.0 + dy, bw, 84.0, 10.0) {
-            pm.fill_path(&path, &paint(with_alpha(parse_color("$secondary", brand), 0.92)), FillRule::Winding, Transform::identity(), None);
+            if accent.is_some() {
+                pm.fill_path(&path, &paint(Color::from_rgba8(0, 0, 0, 150)), FillRule::Winding, Transform::from_translate(3.0, 4.0), None);
+            }
+            let fill = accent.unwrap_or_else(|| with_alpha(parse_color("$secondary", brand), 0.92));
+            pm.fill_path(&path, &paint(fill), FillRule::Winding, Transform::identity(), None);
         }
         if let Some(rect) = Rect::from_xywh(40.0 + dx, 40.0 + dy, 14.0, 84.0) {
-            pm.fill_rect(rect, &paint(primary), Transform::identity(), None);
+            pm.fill_rect(rect, &paint(if accent.is_some() { Color::WHITE } else { primary }), Transform::identity(), None);
         }
         let (ascent, descent) = line_metrics(&st);
         draw_line(pm, glyphs, &title, 80.0 + dx, 40.0 + dy + (84.0 - ascent - descent) / 2.0 + ascent, &st, 1.0, None);
@@ -1589,7 +1785,7 @@ pub fn draw_onair(
         Some(field) if data_time.is_some() => {
             let future = data_time.map(|t| t - chrono::Utc::now().timestamp() > 1800).unwrap_or(false);
             let kicker = match field {
-                super::scene::DataField::Futurecast => format!("{} {}", scene.data.model_product.source().label(), scene.data.model_product.label().to_uppercase()),
+                super::scene::DataField::Futurecast => futurecast_kicker(scene.data.model_product),
                 _ if future => "FORECAST VALID".to_string(),
                 f => f.viewer_label().to_uppercase(),
             };
@@ -1602,7 +1798,7 @@ pub fn draw_onair(
             Some(chrono::Utc::now().timestamp()),
         ),
         _ if scene.radar_replay.is_some() || scene.history_time.is_some() => ("OBSERVED RADAR REPLAY".to_string(), radar_time),
-        _ => ("RADAR".to_string(), radar_time),
+        _ => (radar_kicker(radar_forecast).to_string(), radar_time),
     };
     if scene.show_timestamp && (scene.radar.enabled || scene.data.field.is_some()) {
         if let Some(t) = time.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
@@ -1725,19 +1921,43 @@ pub fn draw_onair(
         let mut name_style = style(&brand.font_display, Weight::Black, 36.0 * size, parse_color("$text", brand));
         let available = x + 420.0 * size - text_x;
         for (text, baseline, text_style) in [(caption, y + 40.0 * size, &mut caption_style), (settings.sponsor_name.as_str(), y + 84.0 * size, &mut name_style)] {
-            let scale = (available / measure(text, text_style).max(1.0)).min(1.0);
-            draw_line(pm, glyphs, text, text_x, baseline, text_style, scale, None);
+            // Shrink the font so the line fits the card. (The fit factor used to be passed as the
+            // opacity argument: long names were drawn faded and ran past the card's edge.)
+            let fit = (available / measure(text, text_style).max(1.0)).min(1.0);
+            text_style.size *= fit;
+            draw_line(pm, glyphs, text, text_x, baseline, text_style, 1.0, None);
         }
+    }
+
+    if scene.show_conditions {
+        // Current conditions card, same look as the time box (conditions_box.rs).
+        let (dx, dy) = off("conditions");
+        let (city, current) = crate::conditions_box::snapshot();
+        let (temp, feels, wind, rh) = crate::conditions_box::values(current.as_ref());
+        let (bx, by) = (40.0 + dx, 150.0 + dy);
+        let (bw, bh) = (crate::conditions_box::W, crate::conditions_box::H);
+        if let Some(path) = rounded_rect(bx, by, bw, bh, 10.0) {
+            pm.fill_path(&path, &paint(panel_color(brand, 0.82)), FillRule::Winding, Transform::identity(), None);
+        }
+        let small = style(&brand.font_body, Weight::Bold, 16.0, primary);
+        let big = style(&brand.font_display, Weight::Black, 58.0, parse_color("$text", brand));
+        let body = style(&brand.font_body, Weight::SemiBold, 19.0, parse_color("$text", brand));
+        draw_line(pm, glyphs, &city.to_uppercase(), bx + 18.0, by + 28.0, &small, 1.0, None);
+        let text = current.as_ref().and_then(|c| c.text_description.clone()).unwrap_or_default();
+        let day = (6..19).contains(&chrono::Timelike::hour(&chrono::Local::now()));
+        if !text.is_empty() {
+            crate::gfx::icons::draw_icon(pm, crate::gfx::icons::IconKind::from_condition(&text), bx + 16.0, by + 38.0, 72.0, day);
+        }
+        draw_line(pm, glyphs, &temp, bx + 100.0, by + 94.0, &big, 1.0, None);
+        let side_x = bx + 110.0 + measure(&temp, &big);
+        draw_line(pm, glyphs, &format!("Feels {feels}"), side_x, by + 66.0, &body, 1.0, None);
+        draw_line(pm, glyphs, &format!("RH {rh}"), side_x, by + 92.0, &body, 1.0, None);
+        draw_line(pm, glyphs, &format!("Wind {wind}"), bx + 18.0, by + 132.0, &body, 1.0, None);
     }
 
     if scene.show_clock {
         let (dx, dy) = off("clock");
-        let now = chrono::Local::now();
-        let label = if settings.clock_24h {
-            now.format("%H:%M").to_string()
-        } else {
-            now.format("%-I:%M").to_string()
-        };
+        let label = clock_label(chrono::Local::now().naive_local().time(), settings.clock_24h);
         let st = style(&brand.font_display, Weight::Bold, 46.0, parse_color("$text", brand));
         let tw = measure(&label, &st);
         let bw = tw + 60.0;
@@ -1794,9 +2014,13 @@ pub fn onair_boxes(scene: &MapScene, w: f32, h: f32, has_logo: bool, has_sponsor
     if scene.show_sponsor && has_sponsor {
         boxes.push(("sponsor", scene.sponsor_rect(w)));
     }
+    if scene.show_conditions {
+        let (dx, dy) = off("conditions");
+        boxes.push(("conditions", (40.0 + dx, 150.0 + dy, crate::conditions_box::W, crate::conditions_box::H)));
+    }
     if scene.show_clock {
         let (dx, dy) = off("clock");
-        boxes.push(("clock", (w - 280.0 + dx, h - 136.0 + dy, 240.0, 96.0)));
+        boxes.push(("clock", (w - 340.0 + dx, h - 136.0 + dy, 300.0, 96.0)));
     }
     if scene.show_locator {
         let (dx, dy) = off("locator");
@@ -1850,6 +2074,109 @@ mod badge_tests {
         pm.save_png(dir.join("empty-outlook-note.png")).unwrap();
     }
 
+    /// A square alert ring around (lat, lon); rings are (lon, lat) like GeoJSON.
+    fn square(lat: f64, lon: f64, d: f64) -> Vec<(f64, f64)> {
+        vec![(lon - d, lat - d), (lon + d, lat - d), (lon + d, lat + d), (lon - d, lat + d), (lon - d, lat - d)]
+    }
+
+    #[test]
+    fn higher_threat_ranks_win() {
+        let a = |e: &str| crate::data::Alert { event: e.into(), ..Default::default() };
+        assert!(a("Tornado Watch").threat_rank() > a("Severe Thunderstorm Watch").threat_rank());
+        assert!(a("Severe Thunderstorm Watch").threat_rank() > a("Flash Flood Watch").threat_rank());
+        assert!(a("Flash Flood Watch").threat_rank() > a("Flood Watch").threat_rank());
+        assert!(a("Flood Watch").threat_rank() > a("Wind Advisory").threat_rank());
+        assert!(a("Severe Thunderstorm Warning").threat_rank() > a("Tornado Watch").threat_rank());
+        assert!(a("Tornado Warning").threat_rank() > a("Flash Flood Warning").threat_rank());
+    }
+
+    #[test]
+    fn storm_track_hit_matches_the_cone() {
+        let t = StormTrack { lat: 38.4, lon: -87.0, heading_deg: 90.0, speed_mph: 40.0, minutes: 60, cone_deg: 18.0, ..Default::default() };
+        // Straight ahead, 20 mi east: inside, ~30 min away.
+        let (la, lo) = destination(38.4, -87.0, 90.0, 20.0 * KM_PER_MILE);
+        let m = storm_track_hit(&t, la, lo).expect("inside");
+        assert!((m - 30.0).abs() < 2.0, "{m}");
+        // Behind the storm and far to the side: outside.
+        let (la, lo) = destination(38.4, -87.0, 270.0, 20.0 * KM_PER_MILE);
+        assert!(storm_track_hit(&t, la, lo).is_none());
+        let (la, lo) = destination(38.4, -87.0, 0.0, 25.0 * KM_PER_MILE);
+        assert!(storm_track_hit(&t, la, lo).is_none());
+        // Every outline point is on the cone's edge (inside with a small tolerance).
+        for (la, lo) in cone_outline(&t) {
+            let (la2, lo2) = ((la * 0.999 + t.lat * 0.001), (lo * 0.999 + t.lon * 0.001));
+            assert!(storm_track_hit(&t, la2, lo2).is_some() || haversine_km(t.lat, t.lon, la, lo) < 5.0);
+        }
+    }
+
+    /// Overlapping watches (higher threat wins), a storm cone, and a warning call-out with a long
+    /// county list (CWX_QA_NEW_DIR set).
+    #[test]
+    fn qa_watch_priority_cone_callout() {
+        let Some(dir) = std::env::var_os("CWX_QA_NEW_DIR").map(std::path::PathBuf::from) else { return };
+        let mut pm = Pixmap::new(1920, 1080).unwrap();
+        pm.fill(Color::from_rgba8(30, 32, 38, 255));
+        let vp = Viewport::new(crate::config::GeoView { lat: 38.2, lon: -87.2, zoom: 7.0 }, 1920, 1080);
+        let expires = (chrono::Utc::now() + chrono::Duration::minutes(381)).to_rfc3339();
+        let flood = crate::data::Alert { id: "f".into(), event: "Flood Watch".into(), polygons: vec![square(38.2, -87.6, 0.9)], ..Default::default() };
+        let svr = crate::data::Alert { id: "s".into(), event: "Severe Thunderstorm Watch".into(), polygons: vec![square(38.0, -87.0, 0.7)], expires: Some(expires), area_desc: "Gibson, IN; Pike, IN; Posey, IN; Spencer, IN; Vanderburgh, IN; Warrick, IN; Daviess, KY; Henderson, KY; Hopkins, KY; McLean, KY; Muhlenberg, KY; Union, KY; Webster, KY".into(), ..Default::default() };
+        draw_alerts(&mut pm, &vp, &[svr.clone(), flood], true, false);
+        let brand = crate::config::Settings::default().brand;
+        let mut glyphs = GlyphCache::default();
+        let track = StormTrack { lat: 38.6, lon: -88.2, heading_deg: 70.0, speed_mph: 40.0, ..Default::default() };
+        draw_storm_track(&mut pm, &mut glyphs, &vp, &track, &brand, None);
+        crate::map::layers::draw_alert_blip(&mut pm, &mut glyphs, &vp, &svr, 2.0, &brand, false, false);
+        pm.save_png(dir.join("watch-priority-cone-callout.png")).unwrap();
+    }
+
+    /// The compact call-out: the map title becomes the warning in its colour and a small Type /
+    /// Until box points at the polygon, clear of the title and the bottom bars (CWX_QA_NEW_DIR set).
+    #[test]
+    fn qa_compact_callout() {
+        let Some(dir) = std::env::var_os("CWX_QA_NEW_DIR").map(std::path::PathBuf::from) else { return };
+        let settings = crate::config::Settings::default();
+        let brand = settings.brand.clone();
+        let mut glyphs = GlyphCache::default();
+        let expires = (chrono::Utc::now() + chrono::Duration::minutes(21)).to_rfc3339();
+        let tor = crate::data::Alert {
+            id: "t".into(),
+            event: "Tornado Warning".into(),
+            polygons: vec![square(37.75, -87.75, 0.18)],
+            expires: Some(expires),
+            area_desc: "Union, KY; Henderson, KY; Webster, KY".into(),
+            ..Default::default()
+        };
+        for (name, lat, lon) in [("compact-callout-right.png", 38.2, -88.4), ("compact-callout-left.png", 38.0, -87.0)] {
+            let mut pm = Pixmap::new(1920, 1080).unwrap();
+            pm.fill(Color::from_rgba8(60, 58, 44, 255));
+            let vp = Viewport::new(crate::config::GeoView { lat, lon, zoom: 7.4 }, 1920, 1080);
+            draw_alerts(&mut pm, &vp, std::slice::from_ref(&tor), true, false);
+            crate::map::layers::draw_alert_blip(&mut pm, &mut glyphs, &vp, &tor, 2.0, &brand, false, true);
+            let mut scene = MapScene { title: "TORNADO WARNING".into(), custom_title: true, show_title: true, title_accent: Some([255, 0, 0]), ..Default::default() };
+            scene.show_legend = true;
+            draw_onair(&mut pm, &mut glyphs, &scene, &settings, None, false, None, None, None);
+            // A crawler-height band, to show the box stays above it.
+            if let Some(r) = Rect::from_xywh(0.0, 1080.0 - 64.0, 1920.0, 64.0) {
+                pm.fill_rect(r, &paint(Color::from_rgba8(10, 20, 60, 230)), Transform::identity(), None);
+            }
+            pm.save_png(dir.join(name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn pointer_box_avoids_the_polygon_and_the_bars() {
+        let vp = Viewport::new(crate::config::GeoView { lat: 38.0, lon: -87.0, zoom: 7.0 }, 1920, 1080);
+        for poly in [(1200.0, 400.0, 1400.0, 560.0), (300.0, 600.0, 520.0, 800.0), (900.0, 200.0, 1000.0, 300.0)] {
+            let anchor = ((poly.0 + poly.2) / 2.0, (poly.1 + poly.3) / 2.0);
+            let (bw, bh) = (420.0, 180.0);
+            let (x, y) = crate::map::layers::pointer_box_origin(&vp, anchor, poly, (bw, bh));
+            assert!(y >= 150.0 && y + bh <= 1080.0 - 190.0, "{poly:?} -> {y}");
+            assert!(x >= 40.0 && x + bw <= 1880.0, "{poly:?} -> {x}");
+            let overlap = x < poly.2 && x + bw > poly.0 && y < poly.3 && y + bh > poly.1;
+            assert!(!overlap, "{poly:?} covered by box at {x},{y}");
+        }
+    }
+
     /// Renders storm badges on a dark map (CWX_QA_NEW_DIR set) for a visual check.
     #[test]
     fn qa_storm_badges() {
@@ -1892,7 +2219,7 @@ mod badge_tests {
             scene.warnings = true;
             scene.show_legend = true;
             scene.show_timestamp = false;
-            draw_onair(&mut pm, &mut glyphs, &scene, &settings, None, None, None, None);
+            draw_onair(&mut pm, &mut glyphs, &scene, &settings, None, false, None, None, None);
             // Keep the bottom half of each frame (legend, credit, clock).
             let strip = tiny_skia::Pixmap::from_vec(
                 pm.data()[(h as usize / 2) * w as usize * 4..].to_vec(),

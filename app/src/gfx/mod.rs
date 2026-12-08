@@ -34,8 +34,14 @@ use tiny_skia::Color;
 use crate::config::Brand;
 
 /// Parse "#RGB", "#RRGGBB", "#RRGGBBAA", "rgba(r,g,b,a)" or a brand token ("$primary", …).
+/// Brand kit tokens: `$kit.<name>` (a kit colour, e.g. `$kit.navy`) and `$stationblock` (the
+/// colour behind the station logo). `a|b` falls back to `b` when `a` doesn't resolve, so a
+/// template can say `$stationblock|#7A0A10` and keep its own colour until a kit sets one.
 pub fn parse_color(value: &str, brand: &Brand) -> Color {
-    let value = value.trim();
+    value.split('|').find_map(|v| resolve_color(v.trim(), brand)).unwrap_or(Color::WHITE)
+}
+
+fn resolve_color(value: &str, brand: &Brand) -> Option<Color> {
     let resolved = match value {
         "$primary" => brand.primary.as_str(),
         "$secondary" => brand.secondary.as_str(),
@@ -44,9 +50,13 @@ pub fn parse_color(value: &str, brand: &Brand) -> Color {
         "$muted" => brand.muted.as_str(),
         "$alert" => brand.alert.as_str(),
         "$warning" => brand.warning.as_str(),
-        other => other,
+        "$stationblock" => brand.station_block.as_str(),
+        other => match other.strip_prefix("$kit.") {
+            Some(name) => brand.kit_colors.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())?,
+            None => other,
+        },
     };
-    parse_hex(resolved).unwrap_or(Color::WHITE)
+    parse_hex(resolved)
 }
 
 pub fn parse_hex(value: &str) -> Option<Color> {

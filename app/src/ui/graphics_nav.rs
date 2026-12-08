@@ -106,6 +106,63 @@ pub fn subgroup(t: &TemplateInfo, all: &[&'static TemplateInfo]) -> String {
     String::new()
 }
 
+/// The catalog (about 12,000 templates) indexed once: the Graphics Studio library used to rebuild
+/// the list, the category list and every category's count on each redraw.
+pub struct Index {
+    pub all: Vec<&'static TemplateInfo>,
+    pub categories: Vec<&'static str>,
+    by_cat: std::collections::HashMap<String, Vec<&'static TemplateInfo>>,
+}
+
+impl Index {
+    /// Templates in a navigation category (case-insensitive), in catalog order.
+    pub fn in_cat(&self, category: &str) -> &[&'static TemplateInfo] {
+        self.by_cat.get(&category.to_lowercase()).map(Vec::as_slice).unwrap_or(&[])
+    }
+    pub fn count(&self, category: &str) -> usize {
+        self.in_cat(category).len()
+    }
+}
+
+pub fn index() -> &'static Index {
+    static INDEX: std::sync::OnceLock<Index> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let all: Vec<&'static TemplateInfo> = crate::gfx::templates::all().collect();
+        let mut by_cat: std::collections::HashMap<String, Vec<&'static TemplateInfo>> = std::collections::HashMap::new();
+        for t in &all {
+            by_cat.entry(crate::gfx::templates::nav_category(t.category).to_lowercase()).or_default().push(t);
+        }
+        Index { categories: crate::gfx::templates::categories(), all, by_cat }
+    })
+}
+
+/// [`subgroup`] for every catalog template, computed once. The Graphics Studio library calls this
+/// for each template on every redraw (and inside sorts); the uncached version searched the whole
+/// template list per call (catalog keys like `set_catalog__g01707` never find their base), which
+/// froze the UI thread for 2-4 seconds per redraw on big categories.
+pub fn subgroup_cached(t: &TemplateInfo) -> &'static str {
+    static CACHE: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> = std::sync::OnceLock::new();
+    let map = CACHE.get_or_init(|| {
+        let all: Vec<&'static TemplateInfo> = crate::gfx::templates::all().collect();
+        let names: std::collections::HashMap<&'static str, &'static str> = all.iter().map(|o| (o.key, o.name)).collect();
+        all.iter()
+            .map(|o| {
+                let s = if let Some(s) = crate::gfx::explain_set::subcategory(o.key) {
+                    s.to_string()
+                } else if let Some(s) = crate::gfx::history_set::subcategory(o.key) {
+                    s.to_string()
+                } else if let Some((base, _)) = o.key.split_once("__") {
+                    clean_name(names.get(base).copied().unwrap_or(o.name))
+                } else {
+                    String::new()
+                };
+                (o.key, &*Box::leak(s.into_boxed_str()))
+            })
+            .collect()
+    });
+    map.get(t.key).copied().unwrap_or("")
+}
+
 /// "Tornado Top Years (Portrait)" → "Tornado Top Years".
 pub fn clean_name(name: &str) -> String {
     let mut out = name;

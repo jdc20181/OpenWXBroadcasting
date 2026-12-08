@@ -41,6 +41,8 @@ pub const CATALOG: &[(&str, &str)] = &[
     ("station", "Station name"),
     ("station_short", "Short station name"),
     ("tagline", "Station tagline"),
+    ("dayname", "Your name for a severe-risk day (Settings > Branding; also .top / .bottom)"),
+    ("brand_emblem", "Brand kit emblem (media name, for Image layers)"),
     ("sponsor", "Sponsor name"),
     ("sponsor_line", "Sponsor line, e.g. Brought to you by …"),
     ("sponsor_logo", "Sponsor logo (use as an Image layer's media)"),
@@ -203,6 +205,16 @@ impl Bindings {
         b.set("presenter_photo", settings.presenter_photo_media.as_deref().or(settings.brand.logo_media.as_deref()).unwrap_or_default());
         // The station logo replaces the station name on graphics (Settings > Output) when set.
         b.set("station_logo", if settings.logo_on_graphics { settings.brand.logo_media.as_deref().unwrap_or_default() } else { "" });
+        // Brand kit: the stacked logo for boxes that aren't wide, and the emblem on its own.
+        b.set("station_logo_stacked", if settings.logo_on_graphics { settings.brand.logo_stacked_media.as_deref().unwrap_or_default() } else { "" });
+        b.set("brand_emblem", settings.brand.emblem_media.as_deref().unwrap_or_default());
+        // Risk-day name (Settings > Branding): whole, and split for two-line titles (all but the
+        // last word / the last word): "Weather Aware" + "Day".
+        let day_name = if settings.brand.day_name.trim().is_empty() { crate::config::DEFAULT_DAY_NAME } else { settings.brand.day_name.trim() };
+        let (top, bottom) = day_name.rsplit_once(' ').unwrap_or((day_name, ""));
+        b.set("dayname", day_name);
+        b.set("dayname.top", top);
+        b.set("dayname.bottom", bottom);
         b.set("location", &settings.home_label);
         // Coverage area (Regional Outlook): covday{j}.* headings, cov{i}.* rows, d{j} cells.
         b.set("cov.area", &crate::social_graphics::coverage_area(settings));

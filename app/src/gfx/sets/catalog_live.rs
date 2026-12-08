@@ -1425,7 +1425,7 @@ fn spc(s: Spec, c: &LiveCtx) -> Option<Input> {
     } else {
         let mut legend: Vec<(String, String)> = Vec::new();
         for a in day.areas(layer) {
-            if a.label.to_ascii_uppercase().contains("SIG") {
+            if a.is_intensity() {
                 continue;
             }
             let label = if a.label.contains('%') { a.label.clone() } else { a.label.parse::<f32>().map(|v| format!("{:.0}%", if v < 1. { v * 100. } else { v })).unwrap_or_else(|_| a.label.clone()) };
@@ -1437,11 +1437,56 @@ fn spc(s: Spec, c: &LiveCtx) -> Option<Input> {
         }
         (legend, format!("SPC {layer} probability"))
     };
+    // "County risk map": every county in the view filled with the highest SPC category at its
+    // centre (the on-air risk map's rule), plus an explicit "No severe risk" class, instead of
+    // the outline polygons the other SPC maps draw.
+    let county_fill = layer == "categorical" && t == "County risk map";
+    let mut legend_owned = legend_owned;
+    let mut county_fills: Option<std::collections::BTreeMap<String, usize>> = None;
+    if county_fill {
+        legend_owned.push(("No severe risk".into(), "#2E4258".into()));
+        let none = legend_owned.len() - 1;
+        let scope = default_scope(s, &c.settings);
+        if let Some(all) = crate::map::boundaries::counties_named() {
+            let cats = ["TSTM", "MRGL", "SLGT", "ENH", "MDT", "HIGH"];
+            let fills = board::selected(&all, &scope)
+                .into_iter()
+                .filter_map(|county| {
+                    // coverage::centre returns (lat, lon).
+                    let (lat, lon) = crate::coverage::centre(&county.rings)?;
+                    let cat = day
+                        .areas("categorical")
+                        .iter()
+                        .filter(|a| a.rings.iter().any(|r| crate::data::point_in_ring(r, lon, lat)))
+                        .filter_map(|a| {
+                            let l = a.label.to_ascii_uppercase();
+                            cats.iter().position(|k| l.contains(k)).filter(|i| *i < none)
+                        })
+                        .max()
+                        .unwrap_or(none);
+                    Some((county.fips.clone(), cat))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
+            if !fills.is_empty() {
+                county_fills = Some(fills);
+            }
+        }
+    }
     let legend: Vec<(&str, &str)> = legend_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let mut sc = scene(s, c, if layer == "categorical" { "Risk of severe storms" } else { "Chance within 25 miles of a point" }, &legend, &title, &valid, if zones.is_empty() { "No risk area outlined for this area" } else { "Official SPC outlook areas" });
-    let highest = zones.iter().map(|z| z.category).max();
-    sc.panels[0].headline = cut(match highest { Some(i) => format!("Highest: {}", legend[i].0), None => "No severe risk outlined".into() }, 58);
-    sc.panels[0].zones = Some(zones);
+    if county_fill {
+        // Missing county outlines (first run, nothing downloaded yet) stays unavailable.
+        let fills = county_fills?;
+        let none = legend.len() - 1;
+        let highest = fills.values().copied().filter(|v| *v != none).max();
+        sc.panels[0].headline = cut(match highest { Some(i) => format!("Highest: {}", legend[i].0), None => "No severe risk in these counties".into() }, 58);
+        sc.panels[0].detail = cut("Each county shows the SPC category at its centre", 125);
+        sc.panels[0].counties = Some(fills);
+    } else {
+        let highest = zones.iter().map(|z| z.category).max();
+        sc.panels[0].headline = cut(match highest { Some(i) => format!("Highest: {}", legend[i].0), None => "No severe risk outlined".into() }, 58);
+        sc.panels[0].zones = Some(zones);
+    }
     let mut f = frame(&title, &valid, "NOAA Storm Prediction Center outlook • Updated several times a day", if layer == "categorical" { "" } else { "%" });
     f.scene = Some(sc);
     input(s, "NOAA Storm Prediction Center (spc.noaa.gov)", valid, vec![f])

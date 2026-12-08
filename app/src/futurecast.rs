@@ -327,6 +327,15 @@ pub struct ModelLoop {
 }
 
 impl ModelLoop {
+    /// Rough memory held by the loop's decoded fields (for the memory report in the dev log).
+    pub fn approx_bytes(&self) -> usize {
+        let v = |o: &Option<Vec<f32>>| o.as_ref().map_or(0, |v| v.len() * 4);
+        self.frames
+            .iter()
+            .map(|f| f.rate.len() * 4 + f.kind.len() * 2 + v(&f.temperature) + v(&f.reflectivity) + v(&f.apcp) + f.surface.iter().map(v).sum::<usize>())
+            .sum()
+    }
+
     pub fn pin(&self) -> RunPin { RunPin { run: self.run, start: self.start_time() } }
 
     pub fn start_time(&self) -> i64 {
