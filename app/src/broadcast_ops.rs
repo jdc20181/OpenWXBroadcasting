@@ -528,6 +528,8 @@ pub struct ObsHealth {
     pub fps: f64,
     pub audio_sync_ms: Option<f64>,
     pub stream_timecode: String,
+    /// Where OBS streams to: its service name and server ("YouTube - RTMPS auto"). Never the key.
+    pub stream_target: String,
 }
 
 pub async fn obs_health(url: String, password: String, mic_input: String) -> anyhow::Result<(ObsHealth, u64)> {
@@ -542,6 +544,10 @@ pub async fn obs_health(url: String, password: String, mic_input: String) -> any
             .ok()
             .and_then(|v| v["inputAudioSyncOffset"].as_f64())
     };
+    // Only the service name and server are read; the stream key is never touched.
+    let service = crate::obs::raw_request(&url, &password, "GetStreamServiceSettings", serde_json::json!({})).await.unwrap_or_default();
+    let ss = &service["streamServiceSettings"];
+    let stream_target = format!("{} {}", ss["service"].as_str().unwrap_or(""), ss["server"].as_str().unwrap_or("")).trim().to_string();
     let n = |v: &serde_json::Value, k: &str| v[k].as_f64().unwrap_or(0.0);
     let bytes = stream["outputBytes"].as_u64().unwrap_or(0);
     Ok((
@@ -558,6 +564,7 @@ pub async fn obs_health(url: String, password: String, mic_input: String) -> any
             fps: n(&stats, "activeFps"),
             audio_sync_ms: sync,
             stream_timecode: stream["outputTimecode"].as_str().unwrap_or("").to_string(),
+            stream_target,
         },
         bytes,
     ))

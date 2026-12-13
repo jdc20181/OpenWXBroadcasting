@@ -240,6 +240,34 @@ pub fn storm_timing() -> GraphicDoc {
     doc
 }
 
+/// When will it arrive (CWXB-233): counties shaded by when the model brings snow (or any
+/// precipitation) in three time windows, little to none in grey, with a calendar date badge.
+pub fn arrival_map(snow: bool) -> GraphicDoc {
+    let key = if snow { "snow" } else { "precip" };
+    let (title, none) = if snow { ("When Will the Snow Arrive?", "Little to no snow") } else { ("When Will the Rain Arrive?", "Little to none") };
+    let mut doc = GraphicDoc::new(title, if snow { "Winter" } else { "Forecast" }, Some(Fill::linear("#050B18", "#0E1E38", 160.0)));
+    header(&mut doc, title, "{{location}}");
+    doc.layers.push(Layer::risk_map("Arrival map", 80.0, 170.0, 1180.0, 790.0, &format!("arrival:{key}")).with_anim(AnimKind::Fade, 0.2, 0.5));
+    doc.layers.push(panel("Legend panel", 1300.0, 190.0, 540.0, 760.0).with_anim(AnimKind::Fade, 0.3, 0.4));
+    doc.layers.push(caps(text("Legend title", (1320.0, 205.0, 500.0, 56.0), &format!("Early look | {{{{arrival.{key}.model}}}}"), DISPLAY, 32.0, Weight::Black, "#FFFFFF", Align::Left), 1.5).with_anim(AnimKind::Rise, 0.35, 0.4));
+    for i in 0..4 {
+        let y = 280.0 + i as f32 * 125.0;
+        let d = 0.4 + i as f32 * 0.1;
+        let (color, label) = if i < 3 {
+            (crate::gfx::riskmap::ARRIVAL_COLORS[i], format!("{{{{arrival.{key}.band{}}}}}", i + 1))
+        } else {
+            (crate::gfx::riskmap::ARRIVAL_NONE, none.to_string())
+        };
+        doc.layers.push(Layer::rect(&format!("Band {i} swatch"), 1330.0, y, 96.0, 100.0, Fill::solid(color), 12.0).with_anim(AnimKind::Zoom, d, 0.4));
+        doc.layers.push(wrapped(caps(text(&format!("Band {i} time"), (1446.0, y + 4.0, 230.0, 92.0), &label, DISPLAY, if i < 3 { 44.0 } else { 30.0 }, Weight::Black, "#FFFFFF", Align::Left), 1.0)).with_anim(AnimKind::Rise, d, 0.4));
+    }
+    doc.layers.push(Layer::date_badge("Date badge", 1690.0, 300.0, 140.0, 190.0, &format!("{{{{arrival.{key}.date}}}}"), false).with_anim(AnimKind::Zoom, 0.6, 0.45));
+    doc.layers.push(wrapped(text("Legend note", (1330.0, 800.0, 490.0, 140.0), "First hour the model shows it in each county. Timing can change with new model runs.", BODY, 26.0, Weight::SemiBold, "#B9C6DA", Align::Left)).with_anim(AnimKind::Fade, 0.8, 0.4));
+    footer(&mut doc, "{{station}}", &format!("Model: {{{{arrival.{key}.model}}}} (NOAA)"));
+    doc.look = "modern".into();
+    doc
+}
+
 /// Storms Possible with the county risk map: the map beside the level and hazard meters.
 pub fn severe_day_map(day: u8) -> GraphicDoc {
     let p = if day == 1 { "spc.home".to_string() } else { format!("spc.day{day}.home") };

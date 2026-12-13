@@ -1,6 +1,6 @@
 [package]
 name = "openwx-broadcaster"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 license-file = "../LICENSE"
 description = "OpenWX Broadcasting - broadcast weather radar, graphics and presentation studio for community weather stations"
@@ -34,7 +34,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 futures-util = "0.3"
 
 # Data
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -87,10 +87,14 @@ social-render = { package = "openwx-social-render", path = "../crates/social-ren
 rml_rtmp = "0.8.0"
 rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+fast_image_resize = "6.2.0"
+memmap2 = "0.9"
+rmp-serde = "1.3.1"
+bzip2 = "0.6.1"
 
 # Windows' built-in AAC encoder (Media Foundation) puts music into exported MP4s without ffmpeg.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_Media_MediaFoundation", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_Security_Credentials"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_Media_MediaFoundation", "Win32_System_Threading", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_Security_Credentials", "Win32_System_ProcessStatus"] }
 
 [build-dependencies]
 winresource = "0.1"

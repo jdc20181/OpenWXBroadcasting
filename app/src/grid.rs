@@ -69,8 +69,9 @@ pub enum Var {
 }
 const VARS: usize = 34;
 
-/// Which forecast model fills the grid. GFS is read from NOAA directly; the others come from
-/// Open-Meteo (`models=`), where Blend lets Open-Meteo pick the best model per place and hour.
+/// Which forecast model fills the grid. None comes from Open-Meteo: GFS, HRRR, NBM and RRFS
+/// (the Nam slot) from NOAA, GEM from NOAA's copy, ECMWF from ECMWF open data, ICON from DWD,
+/// and Blend averages NOAA GFS, GEM and NBM (grid_noaa.rs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum GridModel {
     Blend,
@@ -182,14 +183,14 @@ pub fn kuchera_ratio(t_sfc: f32, t850: f32, t700: f32) -> f32 {
 }
 
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PrecipKind {
     Rain,
     Mix,
     Snow,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WxGrid {
     pub north: f64,
     pub south: f64,
@@ -210,8 +211,10 @@ pub struct WxGrid {
     /// Model the grid came from.
     pub model: GridModel,
     /// Fields computed once per fetch at the grid nodes: highs, lows, 24 h change, peak gust, ice.
+    #[serde(skip)]
     derived: [std::sync::OnceLock<Vec<f32>>; 5],
     /// Mesoscale analysis fields at the grid nodes, cached per (field, model hour).
+    #[serde(skip)]
     analysis: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<(DataField, usize), std::sync::Arc<Vec<f32>>>>>,
 }
 

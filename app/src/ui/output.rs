@@ -25,6 +25,10 @@ impl OutputView {
     pub fn new(app: Entity<AppState>, frames: Entity<FrameStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // The picture area opens at exactly the output size (Settings > Output size), so window
+        // capture in OBS gets every pixel. Larger than the screen: the window system caps it.
+        let dims = app.read(cx).settings.output_dims();
+        fit_to_output(window, dims);
         let subscriptions = vec![
             cx.observe(&frames, |_, _, cx| cx.notify()),
             // CWXB-125: the Program window reopens on the same monitor and size.
@@ -96,6 +100,14 @@ impl OutputView {
                 self.show_hint = !self.show_hint;
                 cx.notify();
             }
+            "s" if !window.is_fullscreen() => {
+                let dims = self.app.read(cx).settings.output_dims();
+                fit_to_output(window, dims);
+                self.app.update(cx, |s, cx| {
+                    s.toast(crate::app::ToastKind::Info, format!("Program window sized to {}x{}", dims.0, dims.1));
+                    cx.notify();
+                });
+            }
             _ => {}
         }
     }
@@ -135,8 +147,15 @@ impl Render for OutputView {
                         .bg(rgba(0x000000B0))
                         .text_size(px(12.))
                         .text_color(c(0xC8CED8))
-                        .child("F fullscreen • Space/→ next scene • ← previous • B black • H hide this"),
+                        .child("F fullscreen • S fit to output size • Space/→ next scene • ← previous • B black • H hide this"),
                 )
             })
     }
+}
+
+/// Sizes the window so its picture area is exactly `dims` screen pixels (window sizes are in
+/// scaled units, so divide by the display scale).
+pub fn fit_to_output(window: &mut Window, dims: (u32, u32)) {
+    let scale = window.scale_factor().max(0.5);
+    window.resize(size(px(dims.0 as f32 / scale), px(dims.1 as f32 / scale)));
 }

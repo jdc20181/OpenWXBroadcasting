@@ -58,6 +58,11 @@ fn api_base() -> &'static RwLock<String> {
     BASE.get_or_init(|| RwLock::new(String::new()))
 }
 
+/// The backend base in use (passed to the data process).
+pub fn current_api_base() -> String {
+    api_base().read().map(|b| b.clone()).unwrap_or_default()
+}
+
 pub fn set_api_base(base: &str) {
     if let Ok(mut current) = api_base().write() {
         *current = base.trim_end_matches('/').to_owned();

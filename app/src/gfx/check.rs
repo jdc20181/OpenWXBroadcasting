@@ -54,7 +54,7 @@ const SAMPLE: &[(&str, &str)] = &[
     ("condition", "Partly Cloudy"),
     ("alert0.event", "Severe Thunderstorm Warning"),
     ("alert0.headline", "Severe Thunderstorm Warning until 5:45 PM"),
-    ("alert0.area", "Dubois, Pike and Spencer Counties"),
+    ("alert0.area", "Fairfax, Arlington and Montgomery Counties"),
     ("alert0.expires", "Until 5:45 PM"),
     ("alert0.instruction", "Move to an interior room on the lowest floor of a sturdy building."),
     ("spc.day1", "Slight"),

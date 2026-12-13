@@ -5,15 +5,49 @@ use super::Source;
 
 struct LambertGrid {
     projection: Lcc,
+    /// Earth radii a, b and lat_0, lon_0, lat_1, lat_2 (degrees): rebuilds `projection` when the
+    /// fields arrive in another process (CWXB-219).
+    params: [f64; 6],
     origin: (f64, f64),
     step: (f64, f64),
     width: usize,
     height: usize,
 }
 
+fn lcc_from(params: [f64; 6]) -> Result<Lcc> {
+    let [a, b, lat_0, lon_0, lat_1, lat_2] = params;
+    Lcc::new(&LccParams { ellipsoid: Ellipsoid::from_a_and_b(a, b), lat_0, lon_0, lat_1, lat_2 }).map_err(anyhow::Error::msg)
+}
+
 pub(super) struct ProjectedFields {
     grid: LambertGrid,
     pub values: [Option<Vec<f32>>; 9],
+}
+
+/// What crosses the process boundary: everything but the projection object itself.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProjectedWire {
+    params: [f64; 6],
+    origin: (f64, f64),
+    step: (f64, f64),
+    width: usize,
+    height: usize,
+    values: [Option<Vec<f32>>; 9],
+}
+
+impl serde::Serialize for ProjectedFields {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let g = &self.grid;
+        ProjectedWire { params: g.params, origin: g.origin, step: g.step, width: g.width, height: g.height, values: self.values.clone() }.serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ProjectedFields {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let w = ProjectedWire::deserialize(d)?;
+        let projection = lcc_from(w.params).map_err(serde::de::Error::custom)?;
+        Ok(Self { grid: LambertGrid { projection, params: w.params, origin: w.origin, step: w.step, width: w.width, height: w.height }, values: w.values })
+    }
 }
 
 impl std::fmt::Debug for ProjectedFields {
@@ -105,13 +139,8 @@ pub(super) fn decode(bytes: &[u8], source: Source, lead: i64) -> Result<Projecte
         } else {
             let (a, b) = spec.earth_shape.radii().context("Unknown GRIB Earth shape")?;
             let degrees = |value: f64| value * 1e-6;
-            let projection = Lcc::new(&LccParams {
-                ellipsoid: Ellipsoid::from_a_and_b(a, b),
-                lat_0: degrees(spec.lad as f64),
-                lon_0: degrees(spec.lov as f64),
-                lat_1: degrees(spec.latin1 as f64),
-                lat_2: degrees(spec.latin2 as f64),
-            }).map_err(anyhow::Error::msg)?;
+            let params = [a, b, degrees(spec.lad as f64), degrees(spec.lov as f64), degrees(spec.latin1 as f64), degrees(spec.latin2 as f64)];
+            let projection = lcc_from(params)?;
             let origin = projection.project(&(degrees(spec.first_point_lon as f64).to_radians(), degrees(spec.first_point_lat as f64).to_radians()), false)
                 .map_err(anyhow::Error::msg)?;
             let step = (
@@ -119,7 +148,7 @@ pub(super) fn decode(bytes: &[u8], source: Source, lead: i64) -> Result<Projecte
                 spec.dy as f64 * if spec.scanning_mode.scans_positively_for_j() { 0.001 } else { -0.001 },
             );
             ensure!(step.0 != 0.0 && step.1 != 0.0, "Invalid regional grid spacing");
-            grid = Some(LambertGrid { projection, origin, step, width, height });
+            grid = Some(LambertGrid { projection, params, origin, step, width, height });
             expected_definition = Some(definition);
         }
         let indices = field.ij()?;

@@ -10,18 +10,22 @@ const MAX_FRAMES: usize = 900;
 pub struct Clip {
     frames: Vec<(u32, Vec<u8>)>,
     pub audio: Option<std::sync::Arc<[u8]>>,
+    /// Media library filename it was loaded from (the on-air process loads its own copy).
+    pub name: String,
 }
 
 impl Clip {
     pub fn load(name: &str) -> Result<Self> {
         let path = Path::new(name);
         ensure!(path.file_name().is_some_and(|file| file == path.as_os_str()), "Invalid media library filename");
-        Self::load_path(&crate::config::LibraryPaths::get().media.join(path))
+        let mut clip = Self::load_path(&crate::config::LibraryPaths::get().media.join(path))?;
+        clip.name = name.to_string();
+        Ok(clip)
     }
 
     fn load_path(path: &Path) -> Result<Self> {
         ensure!(fs::metadata(path)?.len() <= 128 * 1024 * 1024, "Clip file exceeds 128 MB");
-        let mut clip = Self { frames: Vec::new(), audio: None };
+        let mut clip = Self { frames: Vec::new(), audio: None, name: String::new() };
         let mut total = 0;
         match path.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
             "gif" => {

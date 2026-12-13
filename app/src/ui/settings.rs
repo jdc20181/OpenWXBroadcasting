@@ -18,7 +18,7 @@ use crate::{
 #[path = "settings_coverage.rs"]
 mod coverage_tab;
 
-const TEXT_FIELDS: usize = 53;
+const TEXT_FIELDS: usize = 54;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsCategory {
@@ -70,6 +70,10 @@ pub struct SettingsView {
     cov_towns: Vec<(String, Entity<InputState>)>,
     cov_slot: std::rc::Rc<crate::ui::frame_view::ImageSlot>,
     cov_image: Option<(String, std::sync::Arc<RenderImage>)>,
+    /// Go Live destinations (saved as they're edited, not through the draft).
+    destinations: Entity<crate::ui::destinations::DestinationsPanel>,
+    /// Cameras found for the presenter webcam (looked up when it's turned on).
+    cameras: Vec<crate::camera::CameraInfo>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -148,6 +152,7 @@ fn field_values(s: &Settings) -> [String; TEXT_FIELDS] {
         s.stream_key.clone(),
         s.golive_schedule_at.clone(),
         if s.golive_schedule_minutes == 0 { String::new() } else { s.golive_schedule_minutes.to_string() },
+        s.crawl_idle_label.clone(),
     ]
 }
 
@@ -205,11 +210,13 @@ const FIELD_LABELS: [&str; TEXT_FIELDS] = [
     "Stream key (keep private: anyone with it can stream to your page)",
     "Scheduled start, local time (e.g. 2026-12-06 19:00 or 12/06/2026 7:00 PM; blank = none)",
     "Scheduled length in minutes (blank = until you stop it)",
+    "Crawl label with no alerts (blank = the station's short name)",
 ];
 
 impl SettingsView {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let draft = app.read(cx).settings.clone();
+        let draft_webcam = draft.webcam_on;
         let values = field_values(&draft);
         let fields = values
             .iter()
@@ -222,6 +229,10 @@ impl SettingsView {
         let sponsor_rows = draft.sponsors.iter().cloned().map(|sponsor| SponsorRow::new(sponsor, window, cx)).collect();
         let cov_name = cx.new(|cx| InputState::new(window, cx).placeholder("Region name (blank = home & surrounding counties)").default_value(draft.coverage.name.clone()));
         let cov_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search a county to add"));
+        let destinations = {
+            let app = app.clone();
+            cx.new(|cx| crate::ui::destinations::DestinationsPanel::new(app, cx))
+        };
         let _subscriptions = vec![cx.subscribe_in(&cov_search, window, |this, state, e: &InputEvent, _, cx| {
             if matches!(e, InputEvent::Change) {
                 this.cov_query = state.read(cx).value().to_string();
@@ -245,6 +256,8 @@ impl SettingsView {
             cov_towns: Vec::new(),
             cov_slot: crate::ui::frame_view::ImageSlot::new(),
             cov_image: None,
+            destinations,
+            cameras: if draft_webcam { crate::camera::list() } else { Vec::new() },
             _subscriptions,
         }
     }
@@ -368,7 +381,7 @@ impl SettingsView {
         group("DCWeather account")
             .child(muted(format!(
                 "Sign this studio in to {} to use its sponsor list and post graphics to its Facebook page (Publishing > DCWeather Facebook). Your password stays on the site: you approve a short code there. The site address is the data address under General.",
-                if base.trim().is_empty() { "dcweather.xyz" } else { base.trim() }
+                if base.trim().is_empty() { "your website (not set)" } else { base.trim() }
             )))
             .when(!signed_in, |g| {
                 // How to get the code (owner: "no instructions on how to get a broadcast code").
@@ -568,6 +581,7 @@ impl SettingsView {
         s.stream_key = self.value(50, cx).trim().to_string();
         s.golive_schedule_at = self.value(51, cx).trim().to_string();
         s.golive_schedule_minutes = self.value(52, cx).trim().parse().unwrap_or(0);
+        s.crawl_idle_label = self.value(53, cx).trim().to_string();
         s.brand.day_name = { let v = self.value(48, cx); if v.trim().is_empty() { crate::config::DEFAULT_DAY_NAME.to_string() } else { v.trim().to_string() } };
         s
     }
@@ -1038,9 +1052,10 @@ impl SettingsView {
         let settings = self.collect(cx);
         self.draft = settings.clone();
         self.app.update(cx, |s, cx| {
-            // Shortcuts are set live (Shortcuts group), not through the draft.
+            // Shortcuts and stream destinations are set live (their own panels), not through the draft.
             let mut settings = settings;
             settings.shortcuts = s.settings.shortcuts.clone();
+            settings.stream_destinations = s.settings.stream_destinations.clone();
             s.apply_settings(settings);
             s.modal = Modal::None;
             s.refresh_data(cx);
@@ -1054,9 +1069,10 @@ impl SettingsView {
         self.draft = settings.clone();
         let key = key.to_string();
         self.app.update(cx, |s, cx| {
-            // Shortcuts are set live (Shortcuts group), not through the draft.
+            // Shortcuts and stream destinations are set live (their own panels), not through the draft.
             let mut settings = settings;
             settings.shortcuts = s.settings.shortcuts.clone();
+            settings.stream_destinations = s.settings.stream_destinations.clone();
             s.apply_settings(settings);
             s.modal = Modal::None;
             if let Some(doc) = crate::gfx::templates::build(&key) {
@@ -1257,6 +1273,22 @@ impl SettingsView {
                                             cx.notify();
                                         }))
                                     })).collect::<Vec<_>>()))
+                                    .child(muted("With no weather alerts (always in 24/7 mode): the crawl rotates the regional forecast and current conditions, and the red label becomes your logo or label."))
+                                    .child(toggle("crawl-idle-always", "Also outside 24/7 mode", d.crawl_idle_always).on_click(cx.listener(|this, _, _, cx| {
+                                        this.draft.crawl_idle_always = !this.draft.crawl_idle_always;
+                                        cx.notify();
+                                    })))
+                                    .child(toggle("crawl-idle-logo", "Show the station logo in the label box (when one is set)", d.crawl_idle_use_logo).on_click(cx.listener(|this, _, _, cx| {
+                                        this.draft.crawl_idle_use_logo = !this.draft.crawl_idle_use_logo;
+                                        cx.notify();
+                                    })))
+                                    .child(self.field(53))
+                                    .child(row().flex_wrap().gap(px(3.)).child(muted("Swap forecast / conditions every")).children([1u32, 2, 3, 5].into_iter().enumerate().map(|(i, m)| {
+                                        chip(("crawl-idle-min", i), format!("{m} min"), d.crawl_idle_minutes == m).on_click(cx.listener(move |this, _, _, cx| {
+                                            this.draft.crawl_idle_minutes = m;
+                                            cx.notify();
+                                        }))
+                                    }).collect::<Vec<_>>()))
     }
 
     fn field(&self, i: usize) -> Div {
@@ -1438,6 +1470,10 @@ impl Render for SettingsView {
                     .child(self.field(2))
                     .child(muted("Your name for a day with a severe weather risk, used on the risk-day cards ({{dayname}})."))
                     .child(self.field(48))
+                    .child(toggle("set-madestamp", "Show when each graphic was made (a small \"Made Fri 2:05 PM\" on every full-screen graphic)", d.brand.made_stamp).on_click(cx.listener(|this, _, _, cx| {
+                        this.draft.brand.made_stamp = !this.draft.brand.made_stamp;
+                        cx.notify();
+                    })))
             ))
             .when(category == SettingsCategory::Branding, |body| body.child(
                 group("Meet the forecaster")
@@ -1520,6 +1556,10 @@ impl Render for SettingsView {
                         this.draft.clock_24h = !this.draft.clock_24h;
                         cx.notify();
                     })))
+                    .child(toggle("set-prefetch", "Load model data in the background at start (GFS, HRRR and NBM for the home view, kept current) so models open instantly", d.model_prefetch).on_click(cx.listener(|this, _, _, cx| {
+                        this.draft.model_prefetch = !this.draft.model_prefetch;
+                        cx.notify();
+                    })))
                     .child(toggle("set-sig-hatch", "Hatch significant severe areas on risk maps", d.spc_sig_hatch).on_click(cx.listener(|this, _, _, cx| {
                         this.draft.spc_sig_hatch = !this.draft.spc_sig_hatch;
                         cx.notify();
@@ -1574,10 +1614,112 @@ impl Render for SettingsView {
                             cx.notify();
                         }))
                     }).collect::<Vec<_>>()))
+                    .child(muted("Output size: the Program window, Go Live and recordings. Program is drawn at 1920x1080 and scaled to this size; 4K needs a graphics card encoder to keep up (Auto picks it when there is one)."))
+                    .child(row().flex_wrap().gap(px(5.)).children([("720p", "720p"), ("1080p", "1080p (Full HD)"), ("1440p", "1440p"), ("2160p", "4K (2160p)"), ("custom", "Custom")].into_iter().enumerate().map(|(i, (key, text))| {
+                        chip(("set-outsize", i), text, d.output_size == key || (key == "1080p" && !["720p", "1440p", "2160p", "custom"].contains(&d.output_size.as_str()))).on_click(cx.listener(move |this, _, _, cx| {
+                            this.draft.output_size = key.to_string();
+                            cx.notify();
+                        }))
+                    }).collect::<Vec<_>>()))
+                    .when(d.output_size == "custom", |g| g.child(row().flex_wrap().gap(px(5.)).children([(1280u32, 720u32), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160), (1080, 1920), (1080, 1080)].into_iter().enumerate().map(|(i, (w, h))| {
+                        chip(("set-outcustom", i), format!("{w}x{h}"), d.output_custom_w == w && d.output_custom_h == h).on_click(cx.listener(move |this, _, _, cx| {
+                            this.draft.output_custom_w = w;
+                            this.draft.output_custom_h = h;
+                            cx.notify();
+                        }))
+                    }).collect::<Vec<_>>())))
+                    .child(muted(format!("Now: {}x{}. In the Program window, press S to size its picture to exactly this (for OBS window capture).", d.output_dims().0, d.output_dims().1)))
+                    .child(muted("Video encoder for Go Live and recordings:"))
+                    .child(row().flex_wrap().gap(px(5.)).children([("auto", "Auto (graphics card when available)"), ("hardware", "Graphics card only"), ("software", "CPU (OpenH264)")].into_iter().enumerate().map(|(i, (key, text))| {
+                        chip(("set-venc", i), text, d.video_encoder == key || (key == "auto" && !["hardware", "software"].contains(&d.video_encoder.as_str()))).on_click(cx.listener(move |this, _, _, cx| {
+                            this.draft.video_encoder = key.to_string();
+                            cx.notify();
+                        }))
+                    }).collect::<Vec<_>>()))
+                    .child(toggle("set-softcuts", "Dissolve instead of a hard cut whenever something goes to air (show scenes set to Cut still cut)", d.soft_cuts).on_click(cx.listener(|this, _, _, cx| {
+                        this.draft.soft_cuts = !this.draft.soft_cuts;
+                        cx.notify();
+                    })))
+                    .child(toggle("set-standby", "Put the Standby slide on Program when the app opens (it stays until you take something)", d.standby_on_start).on_click(cx.listener(|this, _, _, cx| {
+                        this.draft.standby_on_start = !this.draft.standby_on_start;
+                        cx.notify();
+                    })))
+                    .child(row().flex_wrap().gap(px(5.)).child(muted("Standby slide")).children(std::iter::once(("Starting Soon (built in)".to_string(), String::new())).chain(self.app.read(cx).graphics.iter().filter(|g| g.category == "Show" || g.name.to_lowercase().contains("open") || g.name.to_lowercase().contains("title")).take(8).map(|g| (g.name.clone(), g.name.clone()))).enumerate().map(|(i, (text, key))| {
+                        chip(("set-standby-gfx", i), text, d.standby_graphic == key).on_click(cx.listener(move |this, _, _, cx| {
+                            this.draft.standby_graphic = key.clone();
+                            cx.notify();
+                        }))
+                    }).collect::<Vec<_>>()))
+                    .child(toggle("set-isolation", "Process isolation: Program, the Program window, Go Live and recordings run in a separate on-air process that keeps playing if the studio freezes, crashes or restarts; model downloads and video exports run in their own helper processes", d.process_isolation).on_click(cx.listener(|this, _, _, cx| {
+                        this.draft.process_isolation = !this.draft.process_isolation;
+                        cx.notify();
+                    })))
+                    .child(toggle("set-mapproc", "Map renderers in their own processes (restarted automatically if one crashes, stalls or uses too much memory; applies after restarting the app)", d.map_process && d.process_isolation).on_click(cx.listener(|this, _, _, cx| {
+                        this.draft.map_process = !this.draft.map_process;
+                        cx.notify();
+                    })))
+                    .child(muted(match crate::isolation::client::health() {
+                        (true, 0, _) => "On-air process: connected.".to_string(),
+                        (true, n, _) => format!("On-air process: connected ({n} restarts this session)."),
+                        (false, _, Some(e)) => format!("On-air process: not running ({e})."),
+                        (false, _, None) => "On-air process: starts with the first stream, recording or Program window.".to_string(),
+                    }))
+                    .child(muted({
+                        let (ready, fps, mb, window) = crate::isolation::client::program_health();
+                        if ready {
+                            format!("Program drawn in the on-air process: {fps:.0} fps, {mb} MB{}.", if window { ", Program window open there" } else { "" })
+                        } else {
+                            "Program drawn in the studio (the on-air process takes it over when it starts).".to_string()
+                        }
+                    }))
                     .child(toggle("set-ontop", "Output window always on top", d.output_always_on_top).on_click(cx.listener(|this, _, _, cx| {
                         this.draft.output_always_on_top = !this.draft.output_always_on_top;
                         cx.notify();
                     })))
+            ))
+            .when(category == SettingsCategory::Output, |body| body.child(
+                group("Presenter webcam (on Program)")
+                    .child(muted("Puts you on camera in a corner of Program, the stream and recordings. Off until you turn it on."))
+                    .child(toggle("set-webcam", "Show the webcam on Program", d.webcam_on).on_click(cx.listener(|this, _, _, cx| {
+                        this.draft.webcam_on = !this.draft.webcam_on;
+                        if this.draft.webcam_on && this.cameras.is_empty() {
+                            this.cameras = crate::camera::list();
+                        }
+                        cx.notify();
+                    })))
+                    .when(d.webcam_on, |g| {
+                        let cams = self.cameras.clone();
+                        g.child(row().flex_wrap().gap(px(5.)).child(muted("Camera")).children(cams.into_iter().enumerate().map(|(i, cam)| {
+                            let on = d.webcam_device == cam.id || (d.webcam_device.is_empty() && i == 0);
+                            let id = cam.id.clone();
+                            chip(("set-cam", i), cam.name.clone(), on).on_click(cx.listener(move |this, _, _, cx| {
+                                this.draft.webcam_device = id.clone();
+                                cx.notify();
+                            }))
+                        }).collect::<Vec<_>>()).child(button_small("set-cam-refresh", "Find cameras").on_click(cx.listener(|this, _, _, cx| {
+                            this.cameras = crate::camera::list();
+                            cx.notify();
+                        }))))
+                        .child(row().flex_wrap().gap(px(5.)).child(muted("Corner")).children([("top-left", "Top left"), ("top-right", "Top right"), ("bottom-left", "Bottom left"), ("bottom-right", "Bottom right")].into_iter().enumerate().map(|(i, (key, text))| {
+                            chip(("set-cam-corner", i), text, d.webcam_corner == key).on_click(cx.listener(move |this, _, _, cx| {
+                                this.draft.webcam_corner = key.to_string();
+                                cx.notify();
+                            }))
+                        }).collect::<Vec<_>>()))
+                        .child(row().flex_wrap().gap(px(5.)).child(muted("Size")).children([(0.18f32, "Small"), (0.25, "Medium"), (0.33, "Large")].into_iter().enumerate().map(|(i, (v, text))| {
+                            chip(("set-cam-size", i), text, (d.webcam_size - v).abs() < 0.01).on_click(cx.listener(move |this, _, _, cx| {
+                                this.draft.webcam_size = v;
+                                cx.notify();
+                            }))
+                        }).collect::<Vec<_>>()))
+                        .child(row().flex_wrap().gap(px(5.)).child(muted("Shape")).children([("rounded", "Rounded"), ("square", "Square"), ("circle", "Circle")].into_iter().enumerate().map(|(i, (key, text))| {
+                            chip(("set-cam-shape", i), text, d.webcam_shape == key).on_click(cx.listener(move |this, _, _, cx| {
+                                this.draft.webcam_shape = key.to_string();
+                                cx.notify();
+                            }))
+                        }).collect::<Vec<_>>()))
+                        .when_some(crate::camera::error(), |g, e| g.child(muted(format!("Camera problem: {e}"))))
+                    })
             ))
             .when(category == SettingsCategory::Output, |body| body.child(self.shortcuts_group(cx)))
             .when(category == SettingsCategory::Weather, |body| body.child(
@@ -1669,9 +1811,8 @@ impl Render for SettingsView {
             ))
             .when(category == SettingsCategory::Integrations, |body| body.child(
                 group("Go Live (stream without OBS)")
-                    .child(muted("The GO LIVE button in the title bar sends Program straight to this server. Picture only: no microphone or computer sound is sent. Facebook: Live Producer > Streaming software, copy the Server URL and Stream key."))
-                    .child(self.field(49))
-                    .child(self.field(50))
+                    .child(muted("The GO LIVE button in the title bar sends Program to every destination below that's on, at the same time. Sound: the stream music or silence; no microphone or computer sound is sent."))
+                    .child(self.destinations.clone())
                     .child(muted("Scheduled stream: starts by itself at this time (if the app is open), and ends after the length you set."))
                     .child(row().gap(px(8.)).child(div().flex_1().child(self.field(51))).child(div().w(px(220.)).child(self.field(52))))
                     .child(match crate::golive::parse_schedule(&self.value(51, cx)) {

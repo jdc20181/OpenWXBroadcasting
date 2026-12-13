@@ -12,7 +12,7 @@ const RESOLUTION: f64 = 0.25;
 #[path = "futurecast_projected.rs"]
 mod projected;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Source { Gfs, Hrrr, Nbm }
 
 impl Source {
@@ -160,7 +160,7 @@ impl Product {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Region {
     south: f64,
     west: f64,
@@ -203,7 +203,7 @@ impl Region {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct ModelFrame {
     pub time: i64,
     north: f64,
@@ -316,7 +316,7 @@ impl ModelFrame {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct ModelLoop {
     pub region: Region,
     pub hours: u32,
@@ -340,6 +340,17 @@ impl ModelLoop {
 
     pub fn start_time(&self) -> i64 {
         self.frames[0].time
+    }
+
+    /// First frame time (Unix s) at or after `from` with precipitation at a point: snow only
+    /// (`snow`, the arrival or changeover to snow) or any type, at `min_rate` or more
+    /// (CWXB-233 arrival map). None: not in this loop.
+    pub fn first_arrival(&self, lat: f64, lon: f64, from: i64, snow: bool, min_rate: f32) -> Option<i64> {
+        self.frames
+            .iter()
+            .filter(|frame| frame.time >= from && frame.has_product(Product::Precipitation))
+            .find(|frame| frame.sample(lat, lon).is_some_and(|(rate, kind)| rate >= min_rate && (!snow || kind == PrecipKind::Snow)))
+            .map(|frame| frame.time)
     }
 
     pub fn timeline_hours(&self, span: u32, product: Product) -> impl Iterator<Item = u32> + '_ {

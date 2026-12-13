@@ -163,6 +163,14 @@ pub enum LayerKind {
     RiskMap {
         spec: String,
     },
+    /// Calendar date badge (CWXB-235): the date the graphic is for, as a calendar page.
+    /// `date`: "" (today), "+N", a weekday ("monday"), a date ("2026-12-14") or a binding.
+    /// `made`: add a "Made <day time>" line under the page.
+    DateBadge {
+        date: String,
+        #[serde(default)]
+        made: bool,
+    },
     RiskMeter {
         value: String,
         style: String,
@@ -283,6 +291,7 @@ impl LayerKind {
             LayerKind::Diagram { .. } => "Diagram",
             LayerKind::RiskMeter { .. } => "Risk meter",
             LayerKind::RiskMap { .. } => "Risk map",
+            LayerKind::DateBadge { .. } => "Date badge",
         }
     }
 }
@@ -542,6 +551,11 @@ impl Layer {
     /// County outlook map around home; `spec` is "hazard:day" (e.g. "tornado:1").
     pub fn risk_map(name: &str, x: f32, y: f32, w: f32, h: f32, spec: &str) -> Self {
         Self::new(name, x, y, w, h, LayerKind::RiskMap { spec: spec.into() })
+    }
+
+    /// Calendar date badge (CWXB-235); `date` as in `LayerKind::DateBadge`.
+    pub fn date_badge(name: &str, x: f32, y: f32, w: f32, h: f32, date: &str, made: bool) -> Self {
+        Self::new(name, x, y, w, h, LayerKind::DateBadge { date: date.into(), made })
     }
 
     pub fn meter(name: &str, x: f32, y: f32, w: f32, h: f32, value: &str, style: &str) -> Self {

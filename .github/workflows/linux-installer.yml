@@ -38,7 +38,17 @@ jobs:
       - name: Build the .deb and .AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1" # lets the AppImage tools run without FUSE on the runner
-        run: cargo packager --release -p openwx-broadcaster --formats deb,appimage
+        # cargo-packager caches its AppRun launcher as mode 0744, and appimagetool (builds since
+        # Nov 2026) refuses an AppRun other users can't execute. If the AppImage step fails, make
+        # the cached launcher 0755 and package the AppImage again (the app build is already done).
+        run: |
+          if ! cargo packager --release -p openwx-broadcaster --formats deb,appimage; then
+            echo "::warning::AppImage packaging failed; fixing the cached AppRun mode and retrying"
+            chmod 755 "$HOME"/.cache/.cargo-packager/AppImage/AppRun-*
+            rm -rf dist/.cargo-packager/appimage
+            cargo packager --release -p openwx-broadcaster --formats appimage
+          fi
+          ls -la dist
 
       - name: Name the installers
         run: |

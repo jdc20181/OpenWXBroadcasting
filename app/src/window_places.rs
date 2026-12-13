@@ -47,6 +47,12 @@ fn table() -> &'static Mutex<BTreeMap<String, Saved>> {
     })
 }
 
+/// Windows this process moved (only these are written back).
+fn touched() -> &'static Mutex<std::collections::BTreeSet<String>> {
+    static T: OnceLock<Mutex<std::collections::BTreeSet<String>>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
 /// The visible width and height of a place on a monitor (0 when it misses that monitor).
 pub fn visible(place: &Place, monitor: (f32, f32, f32, f32)) -> (f32, f32) {
     let (mx, my, mw, mh) = monitor;
@@ -102,12 +108,26 @@ pub fn remember(name: &str, window: &Window, cx: &App) {
     }
     t.insert(name.to_string(), saved);
     drop(t);
+    if let Ok(mut m) = touched().lock() {
+        m.insert(name.to_string());
+    }
     static PENDING: AtomicBool = AtomicBool::new(false);
     if !PENDING.swap(true, Ordering::SeqCst) {
         let _ = std::thread::Builder::new().name("window-places".into()).spawn(|| {
             std::thread::sleep(Duration::from_secs(1));
             PENDING.store(false, Ordering::SeqCst);
-            let json = table().lock().ok().and_then(|t| serde_json::to_string_pretty(&*t).ok());
+            // The studio and the on-air process (Program window) both save here: start from the
+            // file as it is now and put only this process's windows over it.
+            let json = table().lock().ok().and_then(|t| {
+                let mut merged: BTreeMap<String, Saved> = std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+                let mine = touched().lock().map(|m| m.clone()).unwrap_or_default();
+                for name in mine {
+                    if let Some(v) = t.get(&name) {
+                        merged.insert(name, v.clone());
+                    }
+                }
+                serde_json::to_string_pretty(&merged).ok()
+            });
             if let Some(json) = json {
                 let _ = std::fs::write(path(), json);
             }

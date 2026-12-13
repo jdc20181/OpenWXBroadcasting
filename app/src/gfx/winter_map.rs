@@ -144,6 +144,76 @@ pub fn pick(map: &WinterMap, w: f64, h: f64, x: f64, y: f64) -> Option<String> {
     s.counties.iter().find(|c| c.rings.iter().any(|r| inside(r, lon, lat))).map(|c| c.fips.clone())
 }
 
+/// The models the split-screen panel can play (CWXB-231): (label, source, product).
+pub const MODEL_PANELS: [(&str, crate::futurecast::Source, crate::futurecast::Product); 4] = [
+    ("NBM snowfall", crate::futurecast::Source::Nbm, crate::futurecast::Product::Snowfall),
+    ("NBM ice", crate::futurecast::Source::Nbm, crate::futurecast::Product::Ice),
+    ("HRRR simulated radar", crate::futurecast::Source::Hrrr, crate::futurecast::Product::HrrrReflectivity),
+    ("GFS rain / snow", crate::futurecast::Source::Gfs, crate::futurecast::Product::Precipitation),
+];
+
+/// The hours (into the loop) a model panel steps through for `product`.
+pub fn model_panel_hours(model: &crate::futurecast::ModelLoop, product: crate::futurecast::Product) -> Vec<u32> {
+    model.timeline_hours(model.hours, product).collect()
+}
+
+/// Model panel beside the winter map (CWXB-231): the same counties and framing as `draw_map`
+/// at `w` x `h`, shaded by one model frame, so the forecaster can paint from it. Returns the
+/// frame's valid time (Unix s), or None when the model has no frame for the product.
+pub fn draw_model_panel(pm: &mut Pixmap, map: &WinterMap, model: &crate::futurecast::ModelLoop, product: crate::futurecast::Product, hour: u32) -> Option<i64> {
+    use crate::futurecast::Product;
+    use crate::map::scene::DataField;
+    let s = shape(map)?;
+    let (w, h) = (pm.width(), pm.height());
+    let fit = Fit::new(s.bbox, w as f64, h as f64);
+    let frame = model.frame(hour as f32, model.hours, product)?;
+    pm.fill(Color::from_rgba8(8, 16, 32, 255));
+    // Land: the region's counties in a dark grey, then the model over them.
+    let paths: Vec<_> = s.counties.iter().map(|c| county_path(c, &fit, 0.0, 0.0)).collect();
+    for path in paths.iter().flatten() {
+        pm.fill_path(path, &paint(Color::from_rgba8(38, 46, 60, 255)), FillRule::EvenOdd, Transform::identity(), None);
+    }
+    let mut clip = Mask::new(w, h);
+    if let Some(clip) = clip.as_mut() {
+        for path in paths.iter().flatten() {
+            clip.fill_path(path, FillRule::EvenOdd, true, Transform::identity());
+        }
+    }
+    // Coarse samples scaled up smoothly (like the map's model layers).
+    const BLOCK: u32 = 4;
+    let (sw, sh) = ((w / BLOCK).max(1), (h / BLOCK).max(1));
+    let mut small = Pixmap::new(sw, sh)?;
+    {
+        let data = small.data_mut();
+        for j in 0..sh {
+            for i in 0..sw {
+                let (lon, lat) = fit.from((i * BLOCK + BLOCK / 2) as f64, (j * BLOCK + BLOCK / 2) as f64);
+                let rgba = match product {
+                    Product::Precipitation => frame.sample(lat, lon).and_then(|(rate, kind)| crate::grid::precip_rgba(rate, kind, 0.95)),
+                    Product::Ice => frame.value(product, lat, lon).and_then(|v| crate::grid::field_rgba(DataField::IceTotal, v, 0.95)),
+                    Product::HrrrReflectivity => frame.value(product, lat, lon).and_then(crate::twc::rain).map(|[r, g, b]| [r, g, b, 242]),
+                    _ => frame.value(product, lat, lon).and_then(|v| crate::grid::field_rgba(DataField::SnowTotal, v, 0.95)),
+                };
+                if let Some([r, g, b, a]) = rgba {
+                    let k = ((j * sw + i) * 4) as usize;
+                    let af = a as f32 / 255.0;
+                    data[k] = (r as f32 * af) as u8;
+                    data[k + 1] = (g as f32 * af) as u8;
+                    data[k + 2] = (b as f32 * af) as u8;
+                    data[k + 3] = a;
+                }
+            }
+        }
+    }
+    let pp = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
+    pm.draw_pixmap(0, 0, small.as_ref(), &pp, Transform::from_scale(BLOCK as f32, BLOCK as f32), clip.as_ref());
+    let line = Stroke { width: 1.0, ..Stroke::default() };
+    for path in paths.iter().flatten() {
+        pm.stroke_path(path, &paint(Color::from_rgba8(14, 22, 38, 150)), &line, Transform::identity(), None);
+    }
+    Some(frame.time)
+}
+
 /// The lon/lat under a point of a winter map drawn `w` x `h` (for drawing zones by click).
 pub fn to_lonlat(map: &WinterMap, w: f64, h: f64, x: f64, y: f64) -> Option<(f64, f64)> {
     let s = shape(map)?;
@@ -307,7 +377,13 @@ pub fn draw_map(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask
             }
         }
         for zone in &map.zones {
-            reserved.extend(draw_zone(&mut off, glyphs, zone, &fit, unit, font, clip.as_ref()));
+            if zone.shape.is_empty() {
+                reserved.extend(draw_zone(&mut off, glyphs, zone, &fit, unit, font, clip.as_ref()));
+            } else {
+                let pts: Vec<(f32, f32)> = zone.points.iter().map(|(lon, lat)| fit.to(*lon, *lat)).collect();
+                let [r, g, b] = rgb(&zone.color);
+                reserved.extend(draw_shape(&mut off, glyphs, zone, &pts, (r, g, b), unit, font, clip.as_ref()));
+            }
         }
     }
 
@@ -427,6 +503,137 @@ fn draw_zone(off: &mut Pixmap, glyphs: &mut GlyphCache, zone: &winter::Zone, fit
     tiny_skia::Rect::from_xywh(cx - pw / 2.0, cy - ph / 2.0, pw, ph)
 }
 
+/// The outline of a two-point shape (CWXB-228): box from opposite corners, circle from centre
+/// and edge, arrow from tail to tip (a shaft and a head, as one filled outline).
+fn shape_path(shape: &str, a: (f32, f32), b: (f32, f32), unit: f32) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    match shape {
+        "box" => {
+            let (x0, y0, x1, y1) = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
+            return crate::gfx::render::rounded_rect(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0), 10.0 * unit);
+        }
+        "circle" => {
+            let r = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt().max(1.0);
+            pb.push_circle(a.0, a.1, r);
+        }
+        "arrow" => {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 1.0 {
+                return None;
+            }
+            let (ux, uy) = (dx / len, dy / len);
+            let (nx, ny) = (-uy, ux);
+            // Shaft half-width and head size scale with the frame, capped by the arrow's length.
+            let half = (11.0 * unit).min(len * 0.12);
+            let head_len = (60.0 * unit).min(len * 0.45);
+            let head_half = half * 2.9;
+            let neck = (b.0 - ux * head_len, b.1 - uy * head_len);
+            let p = |x: f32, y: f32, n: f32| (x + nx * n, y + ny * n);
+            let pts = [p(a.0, a.1, half), p(neck.0, neck.1, half), p(neck.0, neck.1, head_half), b, p(neck.0, neck.1, -head_half), p(neck.0, neck.1, -half), p(a.0, a.1, -half)];
+            pb.move_to(pts[0].0, pts[0].1);
+            for q in &pts[1..] {
+                pb.line_to(q.0, q.1);
+            }
+            pb.close();
+        }
+        _ => return None,
+    }
+    pb.finish()
+}
+
+/// A box, circle or arrow zone: boxes and circles like an area (translucent fill, white dashed
+/// edge, label tag in the middle, kept inside the map); arrows solid with a white outline and
+/// their label at the tail. One point so far shows just the corner dot.
+#[allow(clippy::too_many_arguments)]
+fn draw_shape(off: &mut Pixmap, glyphs: &mut GlyphCache, zone: &winter::Zone, pts: &[(f32, f32)], rgb_: (u8, u8, u8), unit: f32, font: &str, clip: Option<&Mask>) -> Vec<tiny_skia::Rect> {
+    let mut keep = Vec::new();
+    // An arrow's head stays clear of town placards (they are drawn after the zones).
+    if zone.shape == "arrow" {
+        if let Some(&tip) = pts.get(1) {
+            let s = 70.0 * unit;
+            keep.extend(tiny_skia::Rect::from_xywh(tip.0 - s / 2.0, tip.1 - s / 2.0, s, s));
+        }
+    }
+    keep.extend(draw_shape_inner(off, glyphs, zone, pts, rgb_, unit, font, clip));
+    keep
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shape_inner(off: &mut Pixmap, glyphs: &mut GlyphCache, zone: &winter::Zone, pts: &[(f32, f32)], (r, g, b): (u8, u8, u8), unit: f32, font: &str, clip: Option<&Mask>) -> Option<tiny_skia::Rect> {
+    let dot = |off: &mut Pixmap, (x, y): (f32, f32)| {
+        let mut pb = PathBuilder::new();
+        pb.push_circle(x, y, 7.0 * unit);
+        if let Some(p) = pb.finish() {
+            off.fill_path(&p, &paint(Color::WHITE), FillRule::Winding, Transform::identity(), None);
+            let st = Stroke { width: 2.5 * unit, ..Stroke::default() };
+            off.stroke_path(&p, &paint(Color::from_rgba8(r, g, b, 255)), &st, Transform::identity(), None);
+        }
+    };
+    let (Some(&a), Some(&bp)) = (pts.first(), pts.get(1)) else {
+        dot(off, pts[0]);
+        return None;
+    };
+    let path = shape_path(&zone.shape, a, bp, unit)?;
+    let arrow = zone.shape == "arrow";
+    if arrow {
+        // Solid arrow with a white edge and a soft shadow, drawn over the whole map.
+        off.fill_path(&path, &paint(Color::from_rgba8(0, 0, 0, 90)), FillRule::Winding, Transform::from_translate(3.0 * unit, 4.0 * unit), None);
+        off.fill_path(&path, &paint(Color::from_rgba8(r, g, b, 255)), FillRule::Winding, Transform::identity(), None);
+        let st = Stroke { width: (3.0 * unit).max(1.5), line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+        off.stroke_path(&path, &paint(Color::from_rgba8(255, 255, 255, 240)), &st, Transform::identity(), None);
+    } else {
+        let edge_clip = if zone.open { None } else { clip };
+        off.fill_path(&path, &paint(Color::from_rgba8(r, g, b, 120)), FillRule::Winding, Transform::identity(), clip);
+        let mut st = Stroke { width: (4.0 * unit).max(2.0), line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+        st.dash = tiny_skia::StrokeDash::new(vec![16.0 * unit, 9.0 * unit], 0.0);
+        off.stroke_path(&path, &paint(Color::from_rgba8(255, 255, 255, 230)), &st, Transform::identity(), edge_clip);
+        let inner = Stroke { width: (2.0 * unit).max(1.0), ..Stroke::default() };
+        off.stroke_path(&path, &paint(Color::from_rgba8(r, g, b, 255)), &inner, Transform::identity(), edge_clip);
+    }
+    if zone.open {
+        dot(off, a);
+        dot(off, bp);
+    }
+    let label = zone.label.trim();
+    if label.is_empty() {
+        return None;
+    }
+    // Tag: box/circle centre; arrow tail (the tip points at the place, the words sit behind it).
+    let (cx, cy) = match zone.shape.as_str() {
+        "box" => ((a.0 + bp.0) / 2.0, (a.1 + bp.1) / 2.0),
+        _ => a,
+    };
+    let st = TextStyle { family: font.to_string(), weight: Weight::Black, size: 30.0 * unit, color: Color::WHITE, letter_spacing: 0.5 * unit };
+    let text = label.to_uppercase();
+    let (asc, desc) = line_metrics(&st);
+    let tw = measure(&text, &st);
+    let (pw, ph) = (tw + 30.0 * unit, asc + desc + 16.0 * unit);
+    // An arrow's tag sits behind the tail, away from the tip.
+    let (cx, cy) = if arrow {
+        let (dx, dy) = (bp.0 - a.0, bp.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        let back = (pw / 2.0).max(ph / 2.0) + 8.0 * unit;
+        (cx - dx / len * back, cy - dy / len * back)
+    } else {
+        (cx, cy)
+    };
+    // Keep the whole tag inside the drawing.
+    let (ow, oh) = (off.width() as f32, off.height() as f32);
+    let cx = cx.clamp(pw / 2.0 + 4.0 * unit, (ow - pw / 2.0 - 4.0 * unit).max(pw / 2.0));
+    let cy = cy.clamp(ph / 2.0 + 4.0 * unit, (oh - ph / 2.0 - 4.0 * unit).max(ph / 2.0));
+    if let Some(p) = crate::gfx::render::rounded_rect(cx - pw / 2.0 + 3.0 * unit, cy - ph / 2.0 + 4.0 * unit, pw, ph, ph / 2.0) {
+        off.fill_path(&p, &paint(Color::from_rgba8(0, 0, 0, 90)), FillRule::Winding, Transform::identity(), None);
+    }
+    if let Some(p) = crate::gfx::render::rounded_rect(cx - pw / 2.0, cy - ph / 2.0, pw, ph, ph / 2.0) {
+        off.fill_path(&p, &paint(Color::from_rgba8(12, 18, 32, 225)), FillRule::Winding, Transform::identity(), None);
+        let s = Stroke { width: 2.5 * unit, ..Stroke::default() };
+        off.stroke_path(&p, &paint(Color::from_rgba8(r, g, b, 255)), &s, Transform::identity(), None);
+    }
+    draw_line(off, glyphs, &text, cx - tw / 2.0, cy - (asc + desc) / 2.0 + asc, &st, 1.0, None);
+    tiny_skia::Rect::from_xywh(cx - pw / 2.0, cy - ph / 2.0, pw, ph)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_blips(off: &mut Pixmap, glyphs: &mut GlyphCache, map: &WinterMap, s: &StateShape, fit: &Fit, _paths: &[Option<tiny_skia::Path>], unit: f32, font: &str, (dw, dh): (u32, u32), reserved: Vec<tiny_skia::Rect>) {
     let value_st = TextStyle { family: font.to_string(), weight: Weight::Black, size: 40.0 * unit, color: Color::WHITE, letter_spacing: 0.0 };
@@ -530,6 +737,50 @@ fn draw_blips(off: &mut Pixmap, glyphs: &mut GlyphCache, map: &WinterMap, s: &St
 mod tests {
     use crate::winter::{WinterGrid, WinterKind, WinterMap};
 
+    /// Live check (network, --ignored; writes to CWX_QA_NEW_DIR): fetches an NBM and an HRRR loop
+    /// through the app's relay and draws the split-screen model panel over Indiana (CWXB-231).
+    #[test]
+    #[ignore]
+    fn qa_model_panel_live() {
+        let Some(dir) = std::env::var_os("CWX_QA_NEW_DIR").map(std::path::PathBuf::from) else { return };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _ = rt.block_on(crate::map::boundaries::ensure_loaded());
+        let mut map = WinterMap::new(WinterKind::Snow, "18");
+        map.focus = Some(crate::winter::Focus { lon: -86.93, lat: 38.39, km: 161.0 });
+        let base = crate::config::Settings::default().api_base;
+        let region = crate::futurecast::Region::for_view(crate::config::GeoView { lat: 38.4, lon: -86.9, zoom: 7.0 }).unwrap();
+        for (i, (label, source, product)) in super::MODEL_PANELS.iter().enumerate().filter(|(i, _)| [0usize, 2].contains(i)) {
+            let hours = if *source == crate::futurecast::Source::Hrrr { 18 } else { 48 };
+            let model = match crate::net::runtime().block_on(crate::futurecast::fetch(&base, region, hours, *source, None)) {
+                Ok(m) => m,
+                Err(e) => {
+                    println!("{label}: fetch failed: {e:#}");
+                    continue;
+                }
+            };
+            let steps = super::model_panel_hours(&model, *product);
+            println!("{label}: {} frames ({steps:?})", steps.len());
+            // The frame with the most in the area (largest sampled value), so the colours show.
+            let (mut hour, mut max) = (steps.first().copied().unwrap_or(0), f32::MIN);
+            for h in &steps {
+                if let Some(frame) = model.frame(*h as f32, model.hours, *product) {
+                    for j in 0..40 {
+                        for i in 0..40 {
+                            let (lat, lon) = (37.6 + j as f64 * 0.06, -88.2 + i as f64 * 0.08);
+                            if let Some(v) = frame.value(*product, lat, lon).filter(|v| *v > max) {
+                                (max, hour) = (v, *h);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut pm = tiny_skia::Pixmap::new(960, 640).unwrap();
+            let time = super::draw_model_panel(&mut pm, &map, &model, *product, hour);
+            println!("{label}: hour {hour} (max {max}) valid {time:?}");
+            pm.save_png(dir.join(format!("model-panel-{i}.png"))).unwrap();
+        }
+    }
+
     /// Renders sample winter maps to CWX_QA_NEW_DIR (lake-effect style: heavy north-west).
     #[test]
     fn qa_winter_maps() {
@@ -573,8 +824,11 @@ mod tests {
         let values = (0..ny).flat_map(|j| (0..nx).map(move |i| (i as f32 / 15.0 * 2.0 + (1.0 - j as f32 / 15.0) * 6.0).max(0.0))).collect();
         map.grid = Some(WinterGrid { model: crate::grid::GridModel::Gfs, hours: 48, north, south, west, east, nx, ny, values, ..Default::default() });
         map.zones = vec![
-            crate::winter::Zone { label: "Accumulation possible".into(), color: "#3F8FFF".into(), points: vec![(-88.6, 41.6), (-85.2, 41.7), (-84.9, 40.3), (-86.9, 39.6), (-88.9, 40.2)], open: false },
-            crate::winter::Zone { label: "Flakes possible".into(), color: "#9FD8FF".into(), points: vec![(-89.4, 39.2), (-85.6, 39.0), (-84.4, 38.0), (-86.6, 37.3), (-89.2, 37.9)], open: false },
+            crate::winter::Zone { label: "Accumulation possible".into(), color: "#3F8FFF".into(), points: vec![(-88.6, 41.6), (-85.2, 41.7), (-84.9, 40.3), (-86.9, 39.6), (-88.9, 40.2)], open: false, shape: String::new() },
+            crate::winter::Zone { label: "Flakes possible".into(), color: "#9FD8FF".into(), points: vec![(-89.4, 39.2), (-85.6, 39.0), (-84.4, 38.0), (-86.6, 37.3), (-89.2, 37.9)], open: false, shape: String::new() },
+            crate::winter::Zone { label: "Heaviest snow".into(), color: "#B05CC8".into(), points: vec![(-85.9, 41.5), (-84.9, 40.8)], open: false, shape: "box".into() },
+            crate::winter::Zone { label: "Watch this area".into(), color: "#F2D21E".into(), points: vec![(-85.6, 38.6), (-85.1, 38.6)], open: false, shape: "circle".into() },
+            crate::winter::Zone { label: "Snow moves in".into(), color: "#F2D21E".into(), points: vec![(-91.2, 38.2), (-89.6, 38.9)], open: false, shape: "arrow".into() },
         ];
         for (name, focus) in [("region", None), ("home-area", Some(crate::winter::Focus { lon: -86.93, lat: 38.39, km: 161.0 }))] {
             map.focus = focus;

@@ -263,6 +263,8 @@ pub fn build_style(
                     };
                 }
             }
+            // Dual-pol (CC / ZDR) is decoded and drawn by the app (map::dualpol): no tiles.
+            RadarSource::Site if scene.radar.product.is_dual_pol() => {}
             RadarSource::Site => {
                 let site = scene.radar.resolved_site(scene.view.lat, scene.view.lon);
                 let tiles = format!(

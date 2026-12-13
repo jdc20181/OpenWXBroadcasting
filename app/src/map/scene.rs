@@ -23,7 +23,7 @@ pub enum RadarSource {
 }
 
 /// Single-site NEXRAD Level III products available as map tiles.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum SiteProduct {
     #[default]
     SuperRes,
@@ -31,15 +31,21 @@ pub enum SiteProduct {
     Velocity,
     StormRelative,
     EchoTops,
+    /// Correlation coefficient (dual-pol, N0C): the tornado debris signature (CWXB-226).
+    Correlation,
+    /// Differential reflectivity (dual-pol, N0X) (CWXB-226).
+    DiffReflectivity,
 }
 
 impl SiteProduct {
-    pub const ALL: [SiteProduct; 5] = [
+    pub const ALL: [SiteProduct; 7] = [
         SiteProduct::SuperRes,
         SiteProduct::Reflectivity,
         SiteProduct::Velocity,
         SiteProduct::StormRelative,
         SiteProduct::EchoTops,
+        SiteProduct::Correlation,
+        SiteProduct::DiffReflectivity,
     ];
 
     pub fn code(self) -> &'static str {
@@ -49,6 +55,8 @@ impl SiteProduct {
             SiteProduct::Velocity => "N0U",
             SiteProduct::StormRelative => "N0S",
             SiteProduct::EchoTops => "NET",
+            SiteProduct::Correlation => "N0C",
+            SiteProduct::DiffReflectivity => "N0X",
         }
     }
 
@@ -59,6 +67,8 @@ impl SiteProduct {
             SiteProduct::Velocity => "Base Velocity",
             SiteProduct::StormRelative => "Storm-Relative Velocity",
             SiteProduct::EchoTops => "Echo Tops",
+            SiteProduct::Correlation => "Correlation Coefficient",
+            SiteProduct::DiffReflectivity => "Differential Reflectivity",
         }
     }
 
@@ -69,11 +79,19 @@ impl SiteProduct {
             SiteProduct::Velocity => "VEL",
             SiteProduct::StormRelative => "SRV",
             SiteProduct::EchoTops => "TOPS",
+            SiteProduct::Correlation => "CC",
+            SiteProduct::DiffReflectivity => "ZDR",
         }
     }
 
     pub fn is_velocity(self) -> bool {
         matches!(self, SiteProduct::Velocity | SiteProduct::StormRelative)
+    }
+
+    /// Dual-pol products come from the NWS Level III feed and are drawn by the app, not as
+    /// IEM map tiles (map::dualpol).
+    pub fn is_dual_pol(self) -> bool {
+        matches!(self, SiteProduct::Correlation | SiteProduct::DiffReflectivity)
     }
 }
 
@@ -673,6 +691,8 @@ pub enum AnnotationKind {
     Ruler,
     /// Darkens everything outside a circle to highlight a storm.
     Spotlight,
+    /// Rectangle between two opposite corners (CWXB-228).
+    Box,
 }
 
 impl AnnotationKind {
@@ -694,6 +714,7 @@ impl AnnotationKind {
             AnnotationKind::Low => "Low",
             AnnotationKind::Ruler => "Ruler",
             AnnotationKind::Spotlight => "Spotlight",
+            AnnotationKind::Box => "Box",
         }
     }
 

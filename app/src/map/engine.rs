@@ -19,6 +19,7 @@ use maplibre::{
 
 use crate::config::{tile_cache_dir, GeoView, FRAME_H, FRAME_W};
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum MapCommand {
     Camera(GeoView),
     Style(serde_json::Value),
@@ -62,6 +63,18 @@ impl MapEngine {
 
     /// A map rendered at `width` x `height` (comparison panels).
     pub fn start_sized(style: serde_json::Value, view: GeoView, width: u32, height: u32) -> Self {
+        // CWXB-219 stage 5: in the studio the renderer runs in its own map process.
+        if REMOTE.load(std::sync::atomic::Ordering::Relaxed) {
+            match crate::isolation::map_process::start(style.clone(), view, width, height) {
+                Ok(engine) => return engine,
+                Err(e) => log::warn!("map process unavailable ({e:#}); rendering the map in the studio"),
+            }
+        }
+        Self::start_local(style, view, width, height)
+    }
+
+    /// The renderer on a thread of this process.
+    pub(crate) fn start_local(style: serde_json::Value, view: GeoView, width: u32, height: u32) -> Self {
         maplibre::raster::set_tile_filter(crate::map::winter_radar::filter);
         let (tx, rx) = mpsc::channel();
         let frame = Arc::new(Mutex::new(None));
@@ -92,6 +105,12 @@ impl MapEngine {
             status,
             size: (width, height),
         }
+    }
+
+    /// An engine whose renderer lives elsewhere (the map process): commands go out on `tx`,
+    /// frames and status arrive in the shared slots.
+    pub(crate) fn from_parts(tx: Sender<MapCommand>, frame: Arc<Mutex<Option<MapFrame>>>, status: Arc<Mutex<EngineStatus>>, size: (u32, u32)) -> Self {
+        Self { tx, frame, status, size }
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -126,7 +145,14 @@ impl MapEngine {
     }
 }
 
-fn set_status(status: &Arc<Mutex<EngineStatus>>, update: impl FnOnce(&mut EngineStatus)) {
+static REMOTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Render maps in separate map processes from now on (the studio, with process isolation on).
+pub fn set_remote(on: bool) {
+    REMOTE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn set_status(status: &Arc<Mutex<EngineStatus>>, update: impl FnOnce(&mut EngineStatus)) {
     if let Ok(mut s) = status.lock() {
         update(&mut s);
     }
@@ -140,7 +166,7 @@ fn camera(view: GeoView) -> CameraOptions {
     }
 }
 
-fn run(
+pub(crate) fn run(
     style: serde_json::Value,
     view: GeoView,
     width: u32,

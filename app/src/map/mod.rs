@@ -1,4 +1,5 @@
 pub mod boundaries;
+pub mod dualpol;
 pub mod engine;
 pub mod extras;
 pub mod geo;

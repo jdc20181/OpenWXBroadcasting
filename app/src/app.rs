@@ -31,17 +31,20 @@ pub enum Workspace {
     Winter,
     Graphics,
     Show,
+    /// Going live: destinations, output, music, webcam, 24/7, OBS (CWXB-219 plan, Phase 2).
+    Live,
     Data,
     Media,
 }
 
 impl Workspace {
-    pub const ALL: [Workspace; 7] = [
+    pub const ALL: [Workspace; 8] = [
         Workspace::Map,
         Workspace::Severe,
         Workspace::Winter,
         Workspace::Graphics,
         Workspace::Show,
+        Workspace::Live,
         Workspace::Data,
         Workspace::Media,
     ];
@@ -53,6 +56,7 @@ impl Workspace {
             Workspace::Winter => "Winter Studio",
             Workspace::Graphics => "Graphics",
             Workspace::Show => "Show",
+            Workspace::Live => "Live",
             Workspace::Data => "Data Discovery",
             Workspace::Media => "Media",
         }
@@ -66,6 +70,7 @@ impl Workspace {
             Workspace::Winter => "Winter",
             Workspace::Graphics => "Graphics",
             Workspace::Show => "Show",
+            Workspace::Live => "Live",
             Workspace::Data => "Data",
             Workspace::Media => "Media",
         }
@@ -242,7 +247,12 @@ pub struct AppState {
     pub as_run: crate::as_run::AsRun,
     pub recording: Option<Recording>,
     /// Go Live stream (Program straight to Facebook / RTMP), when on.
-    pub golive: Option<crate::golive::LiveStream>,
+    pub golive: Option<crate::isolation::client::GoLive>,
+    /// A show scene is being taken: its own transition is used as chosen (no soft cut).
+    pub scene_take: bool,
+    /// 24/7 channel mode (CWXB-147), when on. Never on at start-up.
+    pub channel: Option<crate::app_channel::ChannelRun>,
+    pub idle_crawl: crate::app_channel::IdleCrawlCache,
     /// Go Live triggers (Settings > Integrations > Go Live): the stream was started by severe
     /// weather (it may stop on its own), a scheduled stream's end, when things went quiet, the
     /// schedule already started, severe already handled this episode, warnings in coverage.
@@ -268,6 +278,8 @@ pub struct AppState {
     pub toasts: Vec<Toast>,
     toast_serial: u64,
     pub output_window: Option<AnyWindowHandle>,
+    /// CWXB-219 stage 2: the Program window is open in the on-air process.
+    pub remote_output: bool,
     last_clock: i64,
     /// Futurecast / data loop playing.
     pub data_playing: bool,
@@ -277,6 +289,10 @@ pub struct AppState {
     pub site_replay_loading: bool,
     model_retry: [Instant; 3],
     pub model_error: [Option<String>; 3],
+    /// Model prefetch: the first data refresh is done, so models can load in the background.
+    prefetch_ready: bool,
+    /// "Reload model data" was asked for at this Unix time: anything fetched earlier is refetched.
+    prefetch_forced_at: i64,
     grid_view_changed: Instant,
     lightning_loading: bool,
     lightning_at: Instant,
@@ -312,17 +328,17 @@ pub struct AppState {
 /// Preview / Take. Program keeps `program` (rendered by `AppState::engine`) while Map Studio
 /// edits `AppState::live`, rendered by this preview's own engines. Take swaps the two engine
 /// sets, so the staged map goes to air already drawn.
-struct PanelCtx<'a> {
-    data: &'a WxSnapshot,
-    api_base: &'a str,
-    refresh: i64,
-    time: Option<i64>,
-    earliest: Option<i64>,
+pub(crate) struct PanelCtx<'a> {
+    pub(crate) data: &'a WxSnapshot,
+    pub(crate) api_base: &'a str,
+    pub(crate) refresh: i64,
+    pub(crate) time: Option<i64>,
+    pub(crate) earliest: Option<i64>,
 }
 
 /// Start/stop the comparison-panel engines for a scene's layout and keep their styles current.
 /// Panel 1 is the main engine; panels 2-4 get their own MapLibre instances.
-fn sync_panel_set(ctx: &PanelCtx, scene: &MapScene, engines: &mut Vec<MapEngine>, styles: &mut Vec<String>) {
+pub(crate) fn sync_panel_set(ctx: &PanelCtx, scene: &MapScene, engines: &mut Vec<MapEngine>, styles: &mut Vec<String>) {
     let layout = scene.layout;
     let wanted = layout.count() - 1;
     let size = layout.panel_size();
@@ -457,6 +473,11 @@ impl AppState {
         crate::audio::set_presentation_mix(settings.presentation_muted, settings.graphic_volume);
         crate::stream_music::apply_settings(&settings);
         net::set_api_base(&settings.api_base);
+        // CWXB-219 stage 5: the studio's map renderers run in map processes.
+        if settings.process_isolation && settings.map_process {
+            crate::isolation::map_process::clean_stale();
+            crate::map::engine::set_remote(true);
+        }
         let live = MapScene::from_settings(&settings);
         let style = build_style(&live, None, None, &settings.api_base, 0);
         let engine = MapEngine::start(style.clone(), live.view);
@@ -524,6 +545,9 @@ impl AppState {
             as_run: Default::default(),
             recording: None,
             golive: None,
+            scene_take: false,
+            channel: None,
+            idle_crawl: Default::default(),
             golive_auto: false,
             golive_until: None,
             golive_quiet_since: None,
@@ -540,6 +564,7 @@ impl AppState {
             toasts: Vec::new(),
             toast_serial: 0,
             output_window: None,
+            remote_output: false,
             last_clock: 0,
             data_playing: false,
             last_tick: Instant::now(),
@@ -547,6 +572,8 @@ impl AppState {
             model_loading: false,
             site_replay_loading: false,
             model_retry: [Instant::now(); 3],
+            prefetch_ready: false,
+            prefetch_forced_at: 0,
             model_error: [None, None, None],
             grid_view_changed: Instant::now(),
             lightning_loading: false,
@@ -668,9 +695,12 @@ impl AppState {
         let slots = self.live.overlay_slots.each_ref().map(|id| id.as_ref().and_then(|id| {
             self.graphics.iter().find(|graphic| graphic.id == *id && graphic.is_overlay()).cloned()
         }));
+        let earliest = self.radar_frames.first().copied();
         self.compositor.update(|p| {
             p.live_map = live;
             p.radar_time = time;
+            p.refresh_key = refresh;
+            p.radar_earliest = earliest;
             p.panel_engines = panels;
             p.primary_engine = Some(primary);
             p.preview = preview_bus;
@@ -784,10 +814,45 @@ impl AppState {
             }
             None => {
                 self.active_tab = None;
-                self.leave_preview();
+                if self.settings.map_preview_take && self.map_preview.is_some() {
+                    // Hold map until Take: the On air tab stages from what is on air.
+                    if let Some(program) = self.map_preview.as_ref().map(|p| p.program.clone()) {
+                        let view = program.view;
+                        self.live = program;
+                        self.fly = None;
+                        self.set_view(view);
+                        self.sync_map();
+                    }
+                } else {
+                    self.leave_preview();
+                }
             }
         }
         self.ui_dirty = true;
+    }
+
+    /// Hold map until Take (optional, off by default): Map Studio edits go to a staged map and
+    /// reach Program only on Take (Send map to air, or the Take shortcut), with a dissolve.
+    /// Turning it off puts any staged changes on air.
+    pub fn set_hold_map(&mut self, on: bool) {
+        self.settings.map_preview_take = on;
+        if let Err(e) = self.settings.save() {
+            log::warn!("save settings: {e}");
+        }
+        if on {
+            self.set_map_preview(true);
+            self.toast(ToastKind::Info, "Hold map until Take: your edits wait off air until you send the map to air");
+        } else if self.active_tab.is_none() {
+            self.set_map_preview(false);
+            self.toast(ToastKind::Info, "Map edits go straight to air again");
+        }
+    }
+
+    /// Keeps hold mode's staged map in place (start-up, after a show, after tabs close).
+    pub fn hold_map_tick(&mut self) {
+        if self.settings.map_preview_take && self.map_preview.is_none() && !self.show_running {
+            self.set_map_preview(true);
+        }
     }
 
     pub fn close_work_tab(&mut self, index: usize) {
@@ -817,7 +882,7 @@ impl AppState {
 
     /// Put the visible work tab on air.
     pub fn send_tab_to_air(&mut self) {
-        if self.active_tab.is_some() {
+        if self.active_tab.is_some() || (self.settings.map_preview_take && self.map_preview.is_some()) {
             self.take_map_preview(Transition::Fade);
         } else {
             // On the on-air tab: put the map back on Program when a graphic (or a Winter /
@@ -1078,10 +1143,16 @@ impl AppState {
                 return;
             }
         }
+        self.start_grid_fetch(cx, view, model, extended, air, long, false);
+    }
+
+    /// Download and apply a model grid (`quiet`: the background prefetch, no toasts).
+    fn start_grid_fetch(&mut self, cx: &mut Context<Self>, view: crate::config::GeoView, model: crate::grid::GridModel, extended: bool, air: bool, long: bool, quiet: bool) {
         self.grid_loading = true;
-        self.toast(ToastKind::Info, format!("Loading {} model data for this view…", crate::grid::effective_model(model, view, extended).label()));
+        if !quiet { self.toast(ToastKind::Info, format!("Loading {} model data for this view…", crate::grid::effective_model(model, view, extended).label())); }
+        let isolate = self.settings.process_isolation;
         cx.spawn(async move |this, cx| {
-            let result = net::spawn(crate::grid::fetch(view, extended, air, model, long)).await;
+            let result = net::spawn(crate::isolation::data_worker::grid(isolate, view, extended, air, model, long)).await;
             let _ = this.update(cx, |state, cx| {
                 state.grid_loading = false;
                 let now = chrono::Local::now();
@@ -1127,7 +1198,7 @@ impl AppState {
                         } else {
                             format!("Model data failed: {e}")
                         };
-                        state.toast(ToastKind::Error, text);
+                        if !quiet { state.toast(ToastKind::Error, text); }
                     }
                     Err(e) => {
                         state.health.grid = FeedStatus { ok: false, message: e.to_string(), at: Some(now) };
@@ -1168,14 +1239,21 @@ impl AppState {
                 return;
             }
         };
-        self.model_loading = true;
-        self.model_error[i] = None;
-        let base = self.settings.api_base.clone();
         let pin = self.live.data.model_pins[i];
+        self.start_model_fetch(cx, source, region, hours, pin, false);
+    }
+
+    /// Download and apply one Futurecast loop (`quiet`: the background prefetch, no error shown).
+    fn start_model_fetch(&mut self, cx: &mut Context<Self>, source: crate::futurecast::Source, region: crate::futurecast::Region, hours: u32, pin: Option<crate::futurecast::RunPin>, quiet: bool) {
+        let i = source.index();
+        self.model_loading = true;
+        if !quiet { self.model_error[i] = None; }
+        let base = self.settings.api_base.clone();
+        let isolate = self.settings.process_isolation;
         cx.spawn(async move |this, cx| {
             let request_base = base.clone();
             let result = net::spawn(async move {
-                crate::futurecast::fetch(&request_base, region, hours, source, pin).await
+                crate::isolation::data_worker::model(isolate, request_base, region, hours, source, pin).await
             }).await;
             let _ = this.update(cx, |state, cx| {
                 state.model_loading = false;
@@ -1198,13 +1276,95 @@ impl AppState {
                             Err(e) => e.to_string(),
                             Ok(Ok(_)) => unreachable!(),
                         };
-                        state.model_error[i] = Some(format!("{} unavailable: {message}", source.label()));
+                        if !quiet { state.model_error[i] = Some(format!("{} unavailable: {message}", source.label())); }
                         state.model_retry[i] = Instant::now() + Duration::from_secs(60);
                     }
                 }
                 cx.notify();
             });
         }).detach();
+        cx.notify();
+    }
+
+    /// Model data ahead of time: once the first data refresh is done, load the model grid and
+    /// the Futurecast loops (GFS, HRRR, NBM) in the background and keep them current, so opening
+    /// a model is instant. Uses the home view, or the map's own view where a model layer is
+    /// already on it (so this and the normal fetch agree). One job at a time, below the normal
+    /// path's thresholds (grid 60 min, models 30 min).
+    pub fn prefetch_models(&mut self, cx: &mut Context<Self>) {
+        const PREFETCH_HOURS: u32 = 48;
+        if !self.prefetch_ready || self.fly.is_some() || self.grid_loading || self.model_loading {
+            return;
+        }
+        let forced = self.prefetch_forced_at;
+        let always = self.settings.model_prefetch;
+        if !always && forced == 0 {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let home = self.settings.home;
+        // Is this piece (fetched at `fetched`, good for `max_age` seconds) due?
+        let due = |fetched: Option<i64>, max_age: i64| match fetched {
+            None => true,
+            Some(t) => t < forced || (always && now - t >= max_age),
+        };
+        // The grid (map data layers, wind, isobars).
+        let live_grid = self.wants_grid();
+        let view = if live_grid { self.live.view } else { home };
+        let model = self.live.data.grid_model;
+        let field = self.live.data.field;
+        let extended = self.settings.severe_grid || field.is_some_and(crate::map::scene::DataField::needs_upper_air);
+        let air = self.settings.air_quality || field.is_some_and(crate::map::scene::DataField::needs_air);
+        let long = live_grid && self.live.data.loop_hours > crate::grid::SHORT_RANGE;
+        let effective = crate::grid::effective_model(model, view, extended);
+        let current = self.data.grid.as_ref().filter(|g| {
+            g.covers(view) && g.model == effective && (g.extended || !extended) && (g.air || !air)
+                && (!long || g.available_hours(None) > crate::grid::SHORT_RANGE + 6)
+        });
+        let backoff = !self.health.grid.ok && self.health.grid.at.is_some_and(|t| (chrono::Local::now() - t).num_seconds() < 300);
+        if !backoff && self.grid_view_changed.elapsed() > Duration::from_millis(900) && due(current.map(|g| g.fetched_at), 60 * 60) {
+            let loud = forced > 0 && current.is_none_or(|g| g.fetched_at < forced);
+            self.start_grid_fetch(cx, view, model, extended, air, long, !loud);
+            return;
+        }
+        // The Futurecast loops.
+        for source in [crate::futurecast::Source::Gfs, crate::futurecast::Source::Hrrr, crate::futurecast::Source::Nbm] {
+            let i = source.index();
+            if Instant::now() < self.model_retry[i] {
+                continue;
+            }
+            let used = self.live.model_products().any(|product| product.source() == source);
+            let (view, hours) = if used {
+                (self.live.view, self.live.data.loop_hours.clamp(1, crate::futurecast::MAX_LEAD))
+            } else {
+                (home, PREFETCH_HOURS)
+            };
+            let pin = self.live.data.model_pins[i];
+            let Ok(region) = crate::futurecast::Region::for_view(view) else { continue };
+            if region.validate(source).is_err() {
+                continue;
+            }
+            let current = self.data.model(source).filter(|m| m.region.covers(view) && m.hours >= hours && pin.is_none_or(|pin| pin == m.pin()));
+            let max_age = if pin.is_some() { i64::MAX / 2 } else { 30 * 60 };
+            if due(current.map(|m| m.fetched_at), max_age) {
+                let loud = forced > 0 && current.is_none_or(|m| m.fetched_at < forced);
+                self.start_model_fetch(cx, source, region, hours, pin, !loud);
+                return;
+            }
+        }
+    }
+
+    /// "Reload model data": refetch the model grid and every Futurecast loop now, whatever their
+    /// age (the background prefetch does it one at a time).
+    pub fn reload_model_data(&mut self, cx: &mut Context<Self>) {
+        self.prefetch_forced_at = chrono::Utc::now().timestamp();
+        self.prefetch_ready = true;
+        self.model_retry = [Instant::now(); 3];
+        self.health.grid.at = None;
+        for e in self.model_error.iter_mut() {
+            *e = None;
+        }
+        self.toast(ToastKind::Info, "Reloading model data: grid, GFS, HRRR and NBM");
         cx.notify();
     }
 
@@ -1414,6 +1574,14 @@ impl AppState {
     pub fn update_live(&mut self, f: impl FnOnce(&mut MapScene)) {
         let before_view = self.live.view;
         f(&mut self.live);
+        // A cone made or drawn just now gets its time, so the 3-hour clean-up (and the cone's
+        // own clock) start from here. Cones restored from an old session keep theirs.
+        let now = chrono::Utc::now().timestamp();
+        for t in self.live.storm_track.iter_mut().chain(self.live.extra_tracks.iter_mut()) {
+            if t.placed_at <= 0 {
+                t.placed_at = now;
+            }
+        }
         if self.live.view != before_view {
             let view = self.live.view;
             self.set_view(view);
@@ -1584,6 +1752,9 @@ impl AppState {
 
     fn start_transition(&self, kind: Transition) -> Option<ActiveTransition> {
         match kind {
+            // A short dissolve instead of a hard cut (Settings > Soft cuts), except where a show
+            // scene asks for a cut on purpose.
+            Transition::Cut if self.settings.soft_cuts && !self.scene_take => Some(ActiveTransition { kind: Transition::Fade, started: Instant::now(), seconds: 0.35 }),
             Transition::Cut | Transition::Fly => None,
             other => Some(ActiveTransition {
                 kind: other,
@@ -1705,6 +1876,12 @@ impl AppState {
     // ---- Shows -------------------------------------------------------------------------------
 
     pub fn go_to_scene(&mut self, index: usize) {
+        self.scene_take = true;
+        self.go_to_scene_inner(index);
+        self.scene_take = false;
+    }
+
+    fn go_to_scene_inner(&mut self, index: usize) {
         let Some(scene) = self.show.scenes.get(index).cloned() else {
             return;
         };
@@ -1819,7 +1996,7 @@ impl AppState {
         let next = match self.show_pos {
             None => 0,
             Some(i) if i + 1 < len => i + 1,
-            Some(_) if self.show.loop_show && !self.exporting_show => 0,
+            Some(_) if (self.show.loop_show || self.channel.is_some()) && !self.exporting_show => 0,
             Some(_) => {
                 self.show_running = false;
                 return;
@@ -1951,7 +2128,7 @@ impl AppState {
     /// Whether anything needs map or Program frames right now.
     fn frames_needed(&self) -> bool {
         matches!(self.workspace, Workspace::Map | Workspace::Severe | Workspace::Show)
-            || self.output_window.is_some()
+            || self.output_open()
             || self.recording.is_some()
             || self.golive.is_some()
             || self.replay_export.is_some()
@@ -2294,9 +2471,6 @@ impl AppState {
             let roads = net::spawn(net::road_events(base));
             let spc48 = net::spawn(net::spc_day48());
             let mesoscale = net::spawn(net::mesoscale());
-            let (radar, overview, local, map_alerts, cells, spc) =
-                futures_util::join!(radar, overview, local, map_alerts, cells, spc);
-            let (reports, roads, mesoscale, spc48) = futures_util::join!(reports, roads, mesoscale, spc48);
 
             fn flatten<T>(r: Result<anyhow::Result<T>, tokio::task::JoinError>) -> anyhow::Result<T> {
                 match r {
@@ -2304,17 +2478,21 @@ impl AppState {
                     Err(e) => Err(anyhow::anyhow!("task failed: {e}")),
                 }
             }
-            let radar = flatten(radar);
+            // The radar frame list goes on the map the moment it arrives (well under a second),
+            // never waiting for the slowest feed (NOAA map services can take 40 s to time out).
+            let radar = flatten(radar.await);
+            let _ = this.update(cx, |state, cx| {
+                state.apply_radar(radar);
+                cx.notify();
+            });
+            // Then the core feeds (conditions, warnings, storm cells, SPC) as soon as they are in;
+            // the slower extras (reports, roads, mesoscale discussions, days 4-8) after.
+            let (overview, local, map_alerts, cells, spc) = futures_util::join!(overview, local, map_alerts, cells, spc);
             let overview = flatten(overview);
             let local = flatten(local);
             let map_alerts = flatten(map_alerts);
             let cells = flatten(cells);
             let spc = flatten(spc);
-            let reports = flatten(reports);
-            let roads = flatten(roads);
-            let mesoscale = flatten(mesoscale);
-            let spc48 = flatten(spc48);
-
             let _ = this.update(cx, |state, cx| {
                 // The fast loop already put newer warnings on the map: keep those.
                 let (local, map_alerts) = if state.alerts_applied.is_some_and(|t| t > started) {
@@ -2322,11 +2500,21 @@ impl AppState {
                 } else {
                     (local, map_alerts)
                 };
-                state.apply_extras(reports, roads, mesoscale, spc48);
-                state.apply_data(radar, overview, local, map_alerts, cells, spc);
+                state.apply_data(overview, local, map_alerts, cells, spc);
                 state.detect_warning_changes();
                 state.refresh_tracks_from_alerts();
+                cx.notify();
+            });
+            let (reports, roads, mesoscale, spc48) = futures_util::join!(reports, roads, mesoscale, spc48);
+            let reports = flatten(reports);
+            let roads = flatten(roads);
+            let mesoscale = flatten(mesoscale);
+            let spc48 = flatten(spc48);
+
+            let _ = this.update(cx, |state, cx| {
+                state.apply_extras(reports, roads, mesoscale, spc48);
                 state.refreshing = false;
+                state.prefetch_ready = true;
                 if std::mem::take(&mut state.reload_after_refresh) {
                     state.reload_renderers();
                 }
@@ -2336,10 +2524,32 @@ impl AppState {
         .detach();
     }
 
+    /// The radar frame list, applied on its own as soon as it arrives. A failed fetch keeps the
+    /// frames already loaded (and says so in Data health).
+    pub fn apply_radar(&mut self, radar: anyhow::Result<crate::data::RadarIndex>) {
+        let now = chrono::Local::now();
+        match radar {
+            Ok(radar) => {
+                self.health.radar = FeedStatus { ok: true, message: format!("{} frames", radar.radar.past.len()), at: Some(now) };
+                let was_on_latest = self.radar_index + 1 >= self.radar_frames.len();
+                let mut data = (*self.data).clone();
+                data.radar = Some(radar);
+                self.data = Arc::new(data);
+                let data = self.data.clone();
+                self.compositor.update(|p| p.data = data);
+                self.sync_map();
+                if was_on_latest {
+                    self.radar_index = self.radar_frames.len().saturating_sub(1);
+                    self.sync_map();
+                }
+            }
+            Err(e) => self.health.radar = FeedStatus { ok: false, message: e.to_string(), at: Some(now) },
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_data(
         &mut self,
-        radar: anyhow::Result<crate::data::RadarIndex>,
         overview: anyhow::Result<crate::data::Overview>,
         local: anyhow::Result<Vec<crate::data::Alert>>,
         map_alerts: anyhow::Result<Vec<crate::data::Alert>>,
@@ -2363,17 +2573,6 @@ impl AppState {
         }
         let mut data = (*self.data).clone();
 
-        self.health.radar = feed_status(
-            &radar,
-            radar
-                .as_ref()
-                .map(|r| format!("{} frames", r.radar.past.len()))
-                .unwrap_or_default(),
-            now,
-        );
-        if let Ok(radar) = radar {
-            data.radar = Some(radar);
-        }
         self.health.overview = feed_status(&overview, "Conditions + forecast".into(), now);
         if let Ok(overview) = overview {
             data.overview = Some(overview);
@@ -2711,10 +2910,12 @@ impl AppState {
     }
 
     /// Start streaming Program; `note` is the toast on success. False if it could not start.
-    fn start_golive(&mut self, note: &str) -> bool {
-        let fps = crate::program::output_fps_whole(self.settings.output_fps);
-        match crate::golive::LiveStream::start(&self.compositor, &self.settings.stream_url, &self.settings.stream_key, fps) {
+    pub(crate) fn start_golive(&mut self, note: &str) -> bool {
+        match crate::isolation::client::GoLive::start(&self.compositor, &self.settings) {
             Ok(stream) => {
+                let n = self.settings.stream_destinations.iter().filter(|d| d.enabled).count();
+                let place = if stream.is_remote() { "in the on-air process" } else { "in the studio" };
+                self.log(0, format!("Go Live: {}x{} @ {} fps on the {} encoder, to {n} destination(s), {place}", stream.info.width, stream.info.height, stream.info.fps, stream.encoder));
                 self.golive = Some(stream);
                 self.toast(ToastKind::Info, note.to_string());
                 true
@@ -2824,12 +3025,22 @@ impl AppState {
             self.finishing_recordings.push(recording.stop_in_background(&self.compositor));
             self.toast(ToastKind::Info, "Finishing the video… keep the app open until it says it's saved");
         } else {
-            match Recording::start(
-                &self.compositor,
-                self.settings.record_format,
-                crate::program::output_fps_whole(self.settings.output_fps),
-                LibraryPaths::get().exports,
-            ) {
+            let (width, height) = self.settings.output_dims();
+            let out = crate::record::VideoOut { width, height, encoder: self.settings.video_encoder.clone() };
+            let fps = crate::program::output_fps_whole(self.settings.output_fps);
+            // CWXB-219: in the on-air process when it's on, so a studio crash still saves the file.
+            let remote = if self.settings.process_isolation {
+                Recording::start_remote(&self.compositor, self.settings.record_format, fps, LibraryPaths::get().exports, out.clone())
+                    .inspect_err(|e| log::warn!("recording in the studio: on-air process unavailable ({e})"))
+                    .ok()
+            } else {
+                None
+            };
+            let started = match remote {
+                Some(r) => Ok(r),
+                None => Recording::start(&self.compositor, self.settings.record_format, fps, LibraryPaths::get().exports, Some(out)),
+            };
+            match started {
                 Ok(recording) => {
                     self.recording = Some(recording);
                     self.toast(ToastKind::Info, "Recording program output");
@@ -2999,7 +3210,7 @@ pub struct FrameStore {
     program_serial: u64,
 }
 
-fn to_image(frame: &BusFrame) -> Option<Arc<RenderImage>> {
+pub(crate) fn to_image(frame: &BusFrame) -> Option<Arc<RenderImage>> {
     let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra.as_ref().clone())?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
 }
@@ -3143,6 +3354,7 @@ pub fn init(cx: &mut App) {
         let Ok(compositor) = weak_state.update(cx, |s, cx| {
             s.maybe_fetch_futurecast(cx);
             s.maybe_fetch_grid(cx);
+            s.prefetch_models(cx);
             s.maybe_fetch_lightning(cx);
             if let Some(mode) = s.pending_mode.take() {
                 s.set_severe_mode(mode, cx);
@@ -3577,6 +3789,43 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
         self.log(1, format!("Removed storm track: {}", track.label));
     }
 
+    /// Remove every storm track cone (right-click menu, Severe Weather panel).
+    pub fn clear_tracks(&mut self) {
+        let n = usize::from(self.live.storm_track.is_some()) + self.live.extra_tracks.len();
+        if n == 0 {
+            return;
+        }
+        self.update_live(|l| {
+            l.storm_track = None;
+            l.extra_tracks.clear();
+            l.follow_storm = false;
+        });
+        self.log(1, format!("Cleared {n} storm track(s)"));
+        self.toast(ToastKind::Info, if n == 1 { "Storm track cleared".to_string() } else { format!("{n} storm tracks cleared") });
+    }
+
+    /// Remove what's drawn on the map (arrows, circles, text, range rings); tracks, layers and
+    /// the on-air items stay.
+    pub fn clear_drawings(&mut self) {
+        let n = self.live.annotations.len() + usize::from(self.live.range_rings.is_some());
+        if n == 0 {
+            return;
+        }
+        self.update_live(|l| {
+            l.annotations.clear();
+            l.range_rings = None;
+        });
+        self.toast(ToastKind::Info, "Drawings cleared");
+    }
+
+    /// End the warning call-out (title, box and any lower third it added).
+    pub fn clear_callout(&mut self) {
+        if self.live.selected_alert.is_some() {
+            self.select_alert(None);
+            self.toast(ToastKind::Info, "Call-out cleared");
+        }
+    }
+
     /// Put a storm track cone on a storm cell (from the map inspector), following it on refresh.
     pub fn track_cell(&mut self, cell: &crate::data::StormCell) {
         let Some(m) = cell.motion.as_ref().filter(|m| m.speed_mph >= 3.0) else {
@@ -3651,14 +3900,57 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
         let now = chrono::Utc::now().timestamp();
         let mut changed = false;
         let mut live = self.live.clone();
+        // Cones whose warning has ended, or that nothing has updated for hours (an old cone
+        // restored at launch), leave the map, checked before re-aiming so an old cone can't
+        // latch onto a new storm. Only after a good alerts refresh for the warning rule, so a
+        // failed feed never wipes the cones.
+        let active: Vec<crate::data::Alert> = self.data.map_alerts.iter().chain(self.data.local_alerts.iter()).cloned().collect();
+        let alerts_ok = self.health.alerts.ok;
+        let before = usize::from(live.storm_track.is_some()) + live.extra_tracks.len();
+        let keep = |t: &crate::map::scene::StormTrack| !track_expired(t, &active, alerts_ok, now);
+        live.extra_tracks.retain(|t| keep(t));
+        if live.storm_track.as_ref().is_some_and(|t| !keep(t)) {
+            live.storm_track = live.extra_tracks.pop();
+        }
+        let removed = before - (usize::from(live.storm_track.is_some()) + live.extra_tracks.len());
         for track in live.storm_track.iter_mut().chain(live.extra_tracks.iter_mut()) {
             changed |= aim_track(track, &alerts, &self.data.cells, now);
         }
-        if changed {
+        if changed || removed > 0 {
             self.update_live(|l| *l = live);
-            self.log(0, "Storm cones moved with their storms");
+            if changed {
+                self.log(0, "Storm cones moved with their storms");
+            }
+            if removed > 0 {
+                self.log(1, format!("Removed {removed} storm track(s): warning ended or not updated for 3 hours"));
+            }
         }
     }
+}
+
+/// How long a cone may go without an update (its storm moved, its warning updated) before it is
+/// taken off the map.
+pub(crate) const TRACK_STALE_SECS: i64 = 3 * 3600;
+
+/// True when a storm cone should leave the map: made from a warning that is no longer active
+/// (by id, or any warning of the same event within 30 km, since a reissue gets a new id), or not
+/// updated for [`TRACK_STALE_SECS`] (cones from before tracks were time-stamped count as old).
+/// `alerts_ok` false (the alerts feed failed): only the age rule applies.
+pub(crate) fn track_expired(track: &crate::map::scene::StormTrack, alerts: &[crate::data::Alert], alerts_ok: bool, now: i64) -> bool {
+    if track.placed_at <= 0 || now - track.placed_at > TRACK_STALE_SECS {
+        return true;
+    }
+    if !alerts_ok || track.source_alert.is_empty() {
+        return false;
+    }
+    let live = alerts.iter().any(|a| {
+        if a.id == track.source_alert {
+            return true;
+        }
+        (track.source_event.is_empty() || a.event == track.source_event)
+            && a.centroid().is_some_and(|(lat, lon)| crate::map::geo::haversine_km(lat, lon, track.lat, track.lon) < 30.0)
+    });
+    !live
 }
 
 /// Move one storm cone onto its storm as of `now`: its source warning's latest motion line
@@ -3834,7 +4126,8 @@ impl AppState {
     /// the alert's full-screen graphic (the one published to Facebook) and goes back to what was
     /// on air after `alert_cutin_seconds`. Only Program changes; no tab, map or editor is touched.
     pub fn alert_cutin(&mut self, id: &str) {
-        if !self.settings.alert_cutin || !self.is_streaming() || self.show_running || self.black {
+        let channel = self.channel.is_some();
+        if !self.settings.alert_cutin || !(self.is_streaming() || channel) || (self.show_running && !channel) || self.black {
             return;
         }
         let Some(alert) = self.find_alert(id) else { return };
@@ -3849,6 +4142,13 @@ impl AppState {
             },
         };
         self.mark_aired(id);
+        if channel && self.show_running {
+            // 24/7 mode: the show waits while the warning is on, then carries on.
+            self.pause_show();
+            if let Some(run) = self.channel.as_mut() {
+                run.cutin_paused_show = true;
+            }
+        }
         let until = Instant::now() + Duration::from_secs(u64::from(self.settings.alert_cutin_seconds.clamp(5, 120)));
         self.take_graphic(saved.clone(), Transition::Fade);
         self.cutin = Some((saved.id, until, back));
@@ -3867,6 +4167,11 @@ impl AppState {
             return false;
         }
         let Some((_, _, back)) = self.cutin.take() else { return false };
+        if let Some(run) = self.channel.as_mut().filter(|r| r.cutin_paused_show) {
+            run.cutin_paused_show = false;
+            self.resume_show();
+            return true;
+        }
         match back {
             Some(doc) => {
                 let doc = self.graphics.iter().find(|g| g.id == doc.id).cloned().unwrap_or(doc);
@@ -4140,5 +4445,52 @@ impl AppState {
             .as_ref()
             .and_then(|r| r.latest_past())
             .map(|f| (chrono::Utc::now().timestamp() - f.time) / 60)
+    }
+}
+
+#[cfg(test)]
+mod track_expiry_tests {
+    use super::{track_expired, TRACK_STALE_SECS};
+    use crate::data::Alert;
+    use crate::map::scene::StormTrack;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn warning(id: &str, event: &str, lat: f64, lon: f64) -> Alert {
+        let d = 0.1;
+        Alert { id: id.into(), event: event.into(), polygons: vec![vec![(lon - d, lat - d), (lon + d, lat - d), (lon + d, lat + d), (lon - d, lat + d), (lon - d, lat - d)]], ..Default::default() }
+    }
+
+    fn cone(source: &str, placed_at: i64) -> StormTrack {
+        StormTrack { lat: 38.1, lon: -87.2, heading_deg: 65.0, speed_mph: 35.0, placed_at, source_alert: source.into(), source_event: if source.is_empty() { String::new() } else { "Tornado Warning".into() }, ..Default::default() }
+    }
+
+    #[test]
+    fn warning_cone_stays_while_its_warning_is_active() {
+        assert!(!track_expired(&cone("urn:A", NOW - 600), &[warning("urn:A", "Tornado Warning", 38.1, -87.2)], true, NOW));
+    }
+
+    #[test]
+    fn warning_cone_stays_when_the_warning_is_reissued_nearby() {
+        assert!(!track_expired(&cone("urn:A", NOW - 600), &[warning("urn:B", "Tornado Warning", 38.15, -87.1)], true, NOW));
+    }
+
+    #[test]
+    fn warning_cone_goes_when_its_warning_ended() {
+        assert!(track_expired(&cone("urn:A", NOW - 600), &[], true, NOW));
+        // Another kind of warning nearby doesn't keep it.
+        assert!(track_expired(&cone("urn:A", NOW - 600), &[warning("urn:C", "Flood Warning", 38.1, -87.2)], true, NOW));
+    }
+
+    #[test]
+    fn failed_alerts_feed_never_clears_warning_cones() {
+        assert!(!track_expired(&cone("urn:A", NOW - 600), &[], false, NOW));
+    }
+
+    #[test]
+    fn old_or_untimed_cones_go() {
+        assert!(track_expired(&cone("", NOW - TRACK_STALE_SECS - 60), &[], true, NOW));
+        assert!(track_expired(&cone("", 0), &[], true, NOW), "a cone from before tracks were timed");
+        assert!(!track_expired(&cone("", NOW - 3600), &[], true, NOW), "a storm-cell cone an hour old stays");
     }
 }

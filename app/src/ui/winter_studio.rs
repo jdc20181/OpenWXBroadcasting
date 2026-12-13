@@ -38,6 +38,13 @@ const COMPARE: [GridModel; 5] = [GridModel::Gfs, GridModel::Nam, GridModel::Hrrr
 const ZONE_LABELS: [&str; 5] = ["Flakes possible", "Accumulation possible", "Heavy snow possible", "Icing possible", "Mixed precipitation"];
 /// Zone colours: snow blues, ice pink, a mix purple, a highlight yellow.
 const ZONE_COLORS: [&str; 5] = ["#9FD8FF", "#3F8FFF", "#E5679A", "#B05CC8", "#F2D21E"];
+/// Zone shapes (CWXB-228): (winter::Zone::shape, chip text, how to draw it).
+const ZONE_SHAPES: [(&str, &str, &str); 4] = [
+    ("", "Area", "Outline an area by clicking around it on the map, then Finish."),
+    ("box", "Box", "Click two opposite corners on the map."),
+    ("circle", "Circle", "Click the centre, then the edge."),
+    ("arrow", "Arrow", "Click where the arrow starts, then where it points."),
+];
 
 /// Graphics in Graphics Studio that go with a winter storm (Codex's graphic sets): the
 /// alerts map, reported totals, cold maps and multi-panel timelines (CWXB-83 items 2, 6, 7, 10).
@@ -57,9 +64,26 @@ enum Brush {
     Off,
     Band(usize),
     NoSnow,
+    /// Clicks set the county to the typed amount (CWXB-230).
+    Amount,
     Erase,
     /// Clicks add corners to the zone being drawn.
     Zone,
+}
+
+/// The model loop shown beside the map (CWXB-231).
+struct ModelSide {
+    /// Index into winter_map::MODEL_PANELS.
+    pick: usize,
+    /// Frame index into the model's hours for the product.
+    step: usize,
+    playing: bool,
+    image: Option<Arc<RenderImage>>,
+    slot: Rc<ImageSlot>,
+    /// "Sat 7 PM · frame 3 of 12", or why there is nothing to show.
+    caption: String,
+    /// Bumped on every render request; a finished render for an older one is dropped.
+    gen: u64,
 }
 
 /// One model in the side-by-side comparison.
@@ -84,6 +108,8 @@ pub struct WinterStudio {
     slot: Rc<ImageSlot>,
     preview: Option<Arc<RenderImage>>,
     render_gen: u64,
+    /// Split screen: a model loop beside the map (CWXB-231). None = off.
+    side: Option<ModelSide>,
     dirty: bool,
     title: Entity<InputState>,
     subtitle: Entity<InputState>,
@@ -101,7 +127,13 @@ pub struct WinterStudio {
     /// Side-by-side model maps while comparing (None: the normal preview).
     compare: Option<Vec<CompareCell>>,
     zone_label: Entity<InputState>,
+    /// Exact amount for the Amount brush ("4.5").
+    amount_input: Entity<InputState>,
+    /// The last county set with the Amount brush: (name, amount), shown under the brush.
+    last_amount: Option<(String, f32)>,
     zone_color: usize,
+    /// Index into ZONE_SHAPES for the next zone.
+    zone_shape: usize,
     /// The forecaster has checked the drawn zones (needed before they go into a graphic).
     zones_reviewed: bool,
     _subscriptions: Vec<Subscription>,
@@ -120,6 +152,7 @@ impl WinterStudio {
         let state_input = cx.new(|cx| InputState::new(window, cx).placeholder("States, e.g. IN or IN, KY, IL"));
         let zone_label = cx.new(|cx| InputState::new(window, cx).placeholder("Zone label"));
         zone_label.update(cx, |s, cx| s.set_value(ZONE_LABELS[0].to_string(), window, cx));
+        let amount_input = cx.new(|cx| InputState::new(window, cx).placeholder("Amount, e.g. 4.5"));
         let mut subs = vec![cx.observe(&app, |_, _, cx| cx.notify())];
         for (input, field) in [(&title, 0u8), (&subtitle, 1), (&period, 2), (&state_input, 3)] {
             subs.push(cx.subscribe_in(input, window, move |this, state, e: &InputEvent, _, cx| {
@@ -150,6 +183,7 @@ impl WinterStudio {
             slot: ImageSlot::new(),
             preview: None,
             render_gen: 0,
+            side: None,
             dirty: true,
             title,
             subtitle,
@@ -165,7 +199,10 @@ impl WinterStudio {
             cache: HashMap::new(),
             compare: None,
             zone_label,
+            amount_input,
+            last_amount: None,
             zone_color: 0,
+            zone_shape: 0,
             zones_reviewed: false,
             _subscriptions: subs,
         };
@@ -179,6 +216,10 @@ impl WinterStudio {
     fn changed(&mut self, cx: &mut Context<Self>) {
         winter::save(&self.map);
         self.dirty = true;
+        // The model beside the map follows a new area (states / home area) at once.
+        if self.side.as_ref().is_some_and(|s| !s.playing) {
+            self.render_side(cx);
+        }
         cx.notify();
     }
 
@@ -240,16 +281,17 @@ impl WinterStudio {
         // New zones need a fresh check before they go on air.
         self.zones_reviewed = false;
         let label = self.zone_label.read(cx).value().trim().to_string();
-        self.map.zones.push(winter::Zone { label, color: ZONE_COLORS[self.zone_color].to_string(), points: Vec::new(), open: true });
+        self.map.zones.push(winter::Zone { label, color: ZONE_COLORS[self.zone_color].to_string(), points: Vec::new(), open: true, shape: ZONE_SHAPES[self.zone_shape].0.to_string() });
         self.brush = Brush::Zone;
         self.changed(cx);
     }
 
-    /// Close the zone being drawn (one with fewer than 3 corners is dropped).
+    /// Close the zone being drawn (an area with fewer than 3 corners, or a box / circle / arrow
+    /// with fewer than 2 points, is dropped).
     fn finish_zone(&mut self) {
         if let Some(z) = self.map.zones.last_mut().filter(|z| z.open) {
             z.open = false;
-            if z.points.len() < 3 {
+            if z.points.len() < z.points_needed() {
                 self.map.zones.pop();
             }
             winter::save(&self.map);
@@ -258,6 +300,97 @@ impl WinterStudio {
         if self.brush == Brush::Zone {
             self.brush = Brush::Off;
         }
+    }
+
+    // --- Model beside the map (CWXB-231) ------------------------------------------------------
+
+    /// Turn the split-screen model on (playing) or off.
+    fn toggle_side(&mut self, cx: &mut Context<Self>) {
+        if self.side.take().is_some() {
+            cx.notify();
+            return;
+        }
+        // Snow maps start on NBM snowfall, ice maps on NBM ice.
+        let pick = if self.map.kind == WinterKind::Ice { 1 } else { 0 };
+        self.side = Some(ModelSide { pick, step: 0, playing: true, image: None, slot: ImageSlot::new(), caption: String::new(), gen: 0 });
+        self.render_side(cx);
+        // The loop: one frame every 0.7 s while playing; ends when the panel is closed.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
+            let open = this
+                .update(cx, |this, cx| {
+                    let Some(side) = this.side.as_mut() else { return false };
+                    if side.playing {
+                        side.step += 1;
+                        this.render_side(cx);
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !open {
+                break;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Draw the current model frame for the side panel in the background.
+    fn render_side(&mut self, cx: &mut Context<Self>) {
+        let Some(side) = self.side.as_mut() else { return };
+        side.gen += 1;
+        let gen = side.gen;
+        let (label, source, product) = crate::gfx::winter_map::MODEL_PANELS[side.pick.min(crate::gfx::winter_map::MODEL_PANELS.len() - 1)];
+        let Some(model) = self.app.read(cx).data.models[source.index()].clone() else {
+            side.caption = format!("{label}: not loaded yet. Open it once in Map Studio, or wait for the background model load.");
+            side.image = None;
+            cx.notify();
+            return;
+        };
+        let hours = crate::gfx::winter_map::model_panel_hours(&model, product);
+        if hours.is_empty() {
+            side.caption = format!("{label}: this model run has no frames for it.");
+            side.image = None;
+            cx.notify();
+            return;
+        }
+        let index = side.step % hours.len();
+        let hour = hours[index];
+        let count = hours.len();
+        let map = self.map.clone();
+        let h24 = self.app.read(cx).settings.clock_24h;
+        let task = cx.background_executor().spawn(async move {
+            let mut pm = tiny_skia::Pixmap::new(960, 640)?;
+            let time = crate::gfx::winter_map::draw_model_panel(&mut pm, &map, &model, product, hour)?;
+            let (w, h) = (pm.width(), pm.height());
+            let mut px = pm.take();
+            for p in px.chunks_exact_mut(4) {
+                p.swap(0, 2);
+                p[3] = 255;
+            }
+            let image = image::RgbaImage::from_raw(w, h, px).map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])))?;
+            Some((image, time))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(side) = this.side.as_mut().filter(|s| s.gen == gen) else { return };
+                match result {
+                    Some((image, time)) => {
+                        let at = chrono::DateTime::from_timestamp(time, 0).map(|t| t.with_timezone(&chrono::Local));
+                        let when = at.map(|t| if h24 { t.format("%a %H:%M").to_string() } else { t.format("%a %-I %p").to_string() }).unwrap_or_default();
+                        side.caption = format!("{label} · {when} · frame {} of {count}", index + 1);
+                        side.image = Some(image);
+                    }
+                    None => {
+                        side.caption = format!("{label}: no data over this map's area.");
+                        side.image = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // --- Model comparison (CWXB-83 item 3) ---------------------------------------------------
@@ -566,6 +699,11 @@ impl WinterStudio {
             let Some(p) = crate::gfx::winter_map::to_lonlat(&self.map, mw as f64, mh as f64, fx - mx as f64, fy - my as f64) else { return };
             if let Some(z) = self.map.zones.last_mut().filter(|z| z.open) {
                 z.points.push(p);
+                // A box, circle or arrow is done after its second point.
+                let done = !z.shape.is_empty() && z.points.len() >= 2;
+                if done {
+                    self.finish_zone();
+                }
                 self.changed(cx);
             }
             return;
@@ -578,6 +716,21 @@ impl WinterStudio {
             }
             Brush::NoSnow => {
                 self.map.overrides.insert(fips, 0.0);
+            }
+            Brush::Amount => {
+                let typed = self.amount_input.read(cx).value().to_string();
+                let Some(v) = parse_amount(&typed) else {
+                    self.app.update(cx, |s, cx| {
+                        s.toast(crate::app::ToastKind::Info, "Type an amount first, e.g. 4.5".to_string());
+                        cx.notify();
+                    });
+                    return;
+                };
+                let name = crate::map::boundaries::counties_named()
+                    .and_then(|all| all.iter().find(|c| c.fips == fips).map(|c| c.name.clone()))
+                    .unwrap_or_else(|| fips.clone());
+                self.last_amount = Some((name, v));
+                self.map.overrides.insert(fips, v);
             }
             Brush::Erase => {
                 self.map.overrides.remove(&fips);
@@ -623,6 +776,19 @@ fn thumbnail(map: &WinterMap, font: &str) -> Option<Arc<RenderImage>> {
 
 /// The value a painted county gets for band `i`: halfway to the next band up (the top band
 /// gets its own threshold plus a little).
+/// A typed county amount: "4.5", "4.5\"", "4.5 in", "4-6" (the middle, 5) (CWXB-230).
+fn parse_amount(text: &str) -> Option<f32> {
+    let t = text.trim().trim_end_matches(|c: char| c == '"' || c.is_alphabetic() || c.is_whitespace()).trim();
+    if t.is_empty() {
+        return None;
+    }
+    let v = match t.split_once('-').filter(|(a, _)| !a.trim().is_empty()) {
+        Some((a, b)) => (a.trim().parse::<f32>().ok()? + b.trim().trim_end_matches('"').parse::<f32>().ok()?) / 2.0,
+        None => t.parse::<f32>().ok()?,
+    };
+    (v.is_finite() && (0.0..=200.0).contains(&v)).then_some(v)
+}
+
 fn band_value(map: &WinterMap, i: usize) -> Option<f32> {
     let b = map.bands.get(i)?;
     let next = map.bands.iter().map(|o| o.min).filter(|m| *m > b.min).fold(f32::MAX, f32::min);
@@ -775,11 +941,11 @@ impl Render for WinterStudio {
             .child(
                 row()
                     .gap(px(6.))
-                    .child(button_small("ws-prev-period", "◀ Previous period").when(m.start == 0, |d| d.opacity(0.4)).on_click(cx.listener(|this, _, _, cx| {
+                    .child(crate::ui::button_icon("ws-prev-period", "arrow-left-s-line", "Previous period", crate::ui::Btn::Small).when(m.start == 0, |d| d.opacity(0.4)).on_click(cx.listener(|this, _, _, cx| {
                         let next = this.map.start.saturating_sub(this.map.hours);
                         this.set_start(next, cx);
                     })))
-                    .child(button_small("ws-next-period", "Next period ▶").when(m.start + 2 * m.hours > m.model.max_hours(), |d| d.opacity(0.4)).on_click(cx.listener(|this, _, _, cx| {
+                    .child(button_small("ws-next-period", "").child("Next period").child(crate::ui::icons::ri("arrow-right-s-line", 13., TEXT)).when(m.start + 2 * m.hours > m.model.max_hours(), |d| d.opacity(0.4)).on_click(cx.listener(|this, _, _, cx| {
                         let next = this.map.start + this.map.hours;
                         if next + this.map.hours <= this.map.model.max_hours() {
                             this.set_start(next, cx);
@@ -822,7 +988,7 @@ impl Render for WinterStudio {
                     }
                 })))
                 .when_some(inputs, |r, (l, v)| r.child(div().flex_1().min_w_0().child(Input::new(&l))).child(div().w(px(64.)).child(Input::new(&v))))
-                .child(button_small(("ws-band-del", i), "✕").on_click(cx.listener(move |this, _, _, cx| {
+                .child(crate::ui::button_icon(("ws-band-del", i), "close-line", "", crate::ui::Btn::Small).on_click(cx.listener(move |this, _, _, cx| {
                     if this.map.bands.len() > 1 {
                         this.map.bands.remove(i);
                         this.reload_inputs = true;
@@ -863,7 +1029,7 @@ impl Render for WinterStudio {
             }))
         });
         let paint_section = section("Paint counties")
-            .child(muted("Pick a band, then click counties on the preview. Painted counties override the model."))
+            .child(muted("Pick a band (or type an exact amount), then click counties on the preview. Painted counties override the model."))
             .child(
                 row()
                     .flex_wrap()
@@ -878,6 +1044,18 @@ impl Render for WinterStudio {
                         cx.notify();
                     }))),
             )
+            // Exact amounts per county (CWXB-230): type it, then click counties.
+            .child(
+                row()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(div().w(px(150.)).child(Input::new(&self.amount_input)))
+                    .child(chip("ws-brush-amount", "Set this amount", brush == Brush::Amount).on_click(cx.listener(|this, _, _, cx| {
+                        this.brush = if this.brush == Brush::Amount { Brush::Off } else { Brush::Amount };
+                        cx.notify();
+                    }))),
+            )
+            .when_some(self.last_amount.clone().filter(|_| brush == Brush::Amount), |s, (name, v)| s.child(muted(format!("{name}: {}", trim_num(v)))))
             .child(
                 row()
                     .gap(px(6.))
@@ -918,7 +1096,7 @@ impl Render for WinterStudio {
                 .items_center()
                 .child(div().size(px(14.)).rounded(px(3.)).bg(crate::ui::hex_color(&z.color)))
                 .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(c(TEXT)).child(if z.label.trim().is_empty() { "(no label)".to_string() } else { z.label.clone() }))
-                .child(button_small(("ws-zone-del", i), "✕").on_click(cx.listener(move |this, _, _, cx| {
+                .child(crate::ui::button_icon(("ws-zone-del", i), "close-line", "", crate::ui::Btn::Small).on_click(cx.listener(move |this, _, _, cx| {
                     if i < this.map.zones.len() {
                         this.map.zones.remove(i);
                         this.changed(cx);
@@ -926,8 +1104,22 @@ impl Render for WinterStudio {
                 })))
         });
         let points = m.zones.last().filter(|z| z.open).map(|z| z.points.len()).unwrap_or(0);
+        let needed = m.zones.last().filter(|z| z.open).map(|z| z.points_needed()).unwrap_or(3);
+        let shape_now = self.zone_shape.min(ZONE_SHAPES.len() - 1);
+        let shape_chips = ZONE_SHAPES.iter().enumerate().map(|(i, (_, text, _))| {
+            chip(("ws-zone-shape", i), *text, shape_now == i).on_click(cx.listener(move |this, _, _, cx| {
+                this.zone_shape = i;
+                // Switching shape while drawing starts that shape over.
+                if this.map.zones.last().is_some_and(|z| z.open) {
+                    this.map.zones.pop();
+                    this.start_zone(cx);
+                }
+                cx.notify();
+            }))
+        });
         let zones_section = section("Draw zones")
-            .child(muted("Outline an area by clicking around it on the map, then Finish. Drawn zones sit on top of the colours."))
+            .child(muted(format!("{} Drawn zones sit on top of the colours.", ZONE_SHAPES[shape_now].2)))
+            .child(row().gap(px(6.)).child(label("Shape")).children(shape_chips))
             .child(row().flex_wrap().gap(px(6.)).children(label_chips))
             .child(Input::new(&self.zone_label))
             .child(row().gap(px(6.)).child(label("Colour")).children(color_chips))
@@ -935,9 +1127,12 @@ impl Render for WinterStudio {
                 row()
                     .flex_wrap()
                     .gap(px(6.))
-                    .when(!drawing, |r| r.child(button_small("ws-zone-start", "Draw a zone").on_click(cx.listener(|this, _, _, cx| this.start_zone(cx)))))
+                    .when(!drawing, |r| {
+                        let start = match ZONE_SHAPES[shape_now].0 { "box" => "Draw a box", "circle" => "Draw a circle", "arrow" => "Draw an arrow", _ => "Draw a zone" };
+                        r.child(button_small("ws-zone-start", start).on_click(cx.listener(|this, _, _, cx| this.start_zone(cx))))
+                    })
                     .when(drawing, |r| {
-                        r.child(button_primary("ws-zone-finish", if points >= 3 { "Finish zone" } else { "Cancel zone" }).on_click(cx.listener(|this, _, _, cx| {
+                        r.child(button_primary("ws-zone-finish", if points >= needed { "Finish zone" } else { "Cancel" }).on_click(cx.listener(|this, _, _, cx| {
                             this.finish_zone();
                             cx.notify();
                         })))
@@ -1079,41 +1274,154 @@ impl Render for WinterStudio {
                 )
                 .child(row().flex_wrap().gap(px(10.)).children(thumbs))
         });
+        // Toolbar in Map Studio's ribbon style (CWXB-232): the same big icon buttons in labelled
+        // groups. The side panel keeps every setting; this is the quick way to the tools.
+        let toolbar = {
+            use crate::ui::map_studio::ribbon::{group, rbig};
+            let brush_now = self.brush;
+            let toggle_brush = |b: Brush| move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.finish_zone();
+                this.brush = if this.brush == b { Brush::Off } else { b };
+                cx.notify();
+            };
+            let mut paint = div().flex().gap(px(2.));
+            for (i, band) in m.bands.iter().enumerate() {
+                paint = paint.child(rbig(("ws-rb-band", i), "brush-line", band.label.clone(), brush_now == Brush::Band(i)).on_click(cx.listener(toggle_brush(Brush::Band(i)))));
+            }
+            let paint = paint
+                .child(rbig("ws-rb-none", "close-line", "None", brush_now == Brush::NoSnow).on_click(cx.listener(toggle_brush(Brush::NoSnow))))
+                .child(rbig("ws-rb-amount", "pencil-line", "Exact amount", brush_now == Brush::Amount).on_click(cx.listener(toggle_brush(Brush::Amount))))
+                .child(rbig("ws-rb-erase", "arrow-go-back-line", "Back to model", brush_now == Brush::Erase).on_click(cx.listener(toggle_brush(Brush::Erase))));
+            let drawing_shape = (brush_now == Brush::Zone).then_some(self.zone_shape);
+            let shape_icons = ["shape-2-line", "shape-line", "checkbox-blank-circle-line", "arrow-right-up-line"];
+            let draw = div().flex().gap(px(2.)).children(ZONE_SHAPES.iter().enumerate().map(|(i, (_, label, _))| {
+                rbig(("ws-rb-shape", i), shape_icons[i], *label, drawing_shape == Some(i)).on_click(cx.listener(move |this, _, _, cx| {
+                    if this.brush == Brush::Zone && this.zone_shape == i {
+                        // A second click on the active shape stops drawing.
+                        this.finish_zone();
+                    } else {
+                        this.zone_shape = i;
+                        this.start_zone(cx);
+                    }
+                    cx.notify();
+                }))
+            }));
+            let models = div()
+                .flex()
+                .gap(px(2.))
+                .child(rbig("ws-rb-compare", "layout-grid-line", "Compare models", self.compare.is_some()).on_click(cx.listener(|this, _, _, cx| {
+                    if this.compare.is_some() {
+                        this.compare = None;
+                        cx.notify();
+                    } else {
+                        this.start_compare(cx);
+                    }
+                })))
+                .child(rbig("ws-rb-side", "layout-column-line", "Model beside", self.side.is_some()).on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))));
+            let output = div()
+                .flex()
+                .gap(px(2.))
+                .child(rbig("ws-csv", "download-2-line", "County list", false).on_click(cx.listener(|this, _, _, cx| this.export_county_csv(cx))))
+                .child(rbig("ws-open-gfx", "palette-line", "Graphics Studio", false).on_click(cx.listener(|this, _, _, cx| this.open_in_graphics(cx))))
+                .child(rbig("ws-air", "broadcast-line", "Take to air", false).on_click(cx.listener(|this, _, _, cx| this.take_to_air(cx))));
+            div()
+                .id("ws-ribbon")
+                .flex()
+                .w_full()
+                .h(px(84.))
+                .flex_shrink_0()
+                .pt(px(3.))
+                .bg(c(PANEL))
+                .border_b_1()
+                .border_color(c(BORDER))
+                .overflow_x_scroll()
+                .child(group("Paint", paint))
+                .child(group("Draw", draw))
+                .child(group("Models", models))
+                .child(group("Output", output))
+        };
         let stage = col()
             .flex_1()
             .min_w_0()
             .h_full()
             .bg(c(BG))
+            .child(toolbar)
             .child(
                 row()
                     .gap(px(8.))
                     .px(px(14.))
-                    .py(px(10.))
+                    .py(px(8.))
                     .border_b_1()
                     .border_color(c(BORDER))
                     .child(div().flex_1().text_size(px(13.)).text_color(c(TEXT)).child(if self.brush == Brush::Zone {
-                        "Drawing a zone: click around the area on the map, then Finish zone".to_string()
+                        format!("Drawing: {}", ZONE_SHAPES[self.zone_shape.min(ZONE_SHAPES.len() - 1)].2)
                     } else if painting {
                         "Painting: click counties on the map".to_string()
                     } else {
                         format!("{} · {}", m.title, m.source_text())
-                    }))
-                    .child(button_small("ws-csv", "County list (CSV)").on_click(cx.listener(|this, _, _, cx| this.export_county_csv(cx))))
-                    .child(button_small("ws-open-gfx", "Edit in Graphics Studio").on_click(cx.listener(|this, _, _, cx| this.open_in_graphics(cx))))
-                    .child(button_primary("ws-air", "Take to air").on_click(cx.listener(|this, _, _, cx| this.take_to_air(cx)))),
+                    })),
             )
             .when_some(compare_view, |s, v| s.child(v))
             .when(self.compare.is_none(), |s| {
-                s.child(
-                    div()
-                        .id("ws-canvas")
-                        .flex_1()
-                        .min_h_0()
-                        .p(px(16.))
-                        .when(painting, |d| d.cursor_crosshair())
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| this.paint_at(e.position, cx)))
-                        .child(frame_canvas(self.preview.clone(), self.slot.clone()).size_full()),
-                )
+                let canvas = div()
+                    .id("ws-canvas")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .p(px(16.))
+                    .when(painting, |d| d.cursor_crosshair())
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| this.paint_at(e.position, cx)))
+                    .child(frame_canvas(self.preview.clone(), self.slot.clone()).size_full());
+                match &self.side {
+                    None => s.child(canvas),
+                    // Split screen (CWXB-231): the map on the left, the model loop on the right.
+                    Some(side) => {
+                        let pick_now = side.pick;
+                        let picks = crate::gfx::winter_map::MODEL_PANELS.iter().enumerate().map(|(i, (label, _, _))| {
+                            chip(("ws-side-pick", i), *label, pick_now == i).on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(side) = this.side.as_mut() {
+                                    side.pick = i;
+                                    side.step = 0;
+                                }
+                                this.render_side(cx);
+                            }))
+                        });
+                        let step = |delta: i64| {
+                            cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                if let Some(side) = this.side.as_mut() {
+                                    side.playing = false;
+                                    side.step = (side.step as i64 + delta).max(0) as usize;
+                                }
+                                this.render_side(cx);
+                            })
+                        };
+                        let panel = col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .p(px(16.))
+                            .gap(px(8.))
+                            .border_l_1()
+                            .border_color(c(BORDER))
+                            .child(row().flex_wrap().gap(px(6.)).children(picks))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(crate::ui::button_icon("ws-side-back", "skip-back-line", "", crate::ui::Btn::Small).on_click(step(-1)))
+                                    .child(crate::ui::button_icon("ws-side-play", if side.playing { "pause-line" } else { "play-line" }, if side.playing { "Pause" } else { "Play" }, crate::ui::Btn::Small).on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(side) = this.side.as_mut() {
+                                            side.playing = !side.playing;
+                                        }
+                                        cx.notify();
+                                    })))
+                                    .child(crate::ui::button_icon("ws-side-next", "skip-forward-line", "", crate::ui::Btn::Small).on_click(step(1)))
+                                    .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(c(MUTED)).child(side.caption.clone())),
+                            )
+                            .child(div().flex_1().min_h_0().child(frame_canvas(side.image.clone(), side.slot.clone()).size_full()));
+                        s.child(row().flex_1().min_h_0().child(canvas).child(panel))
+                    }
+                }
             });
 
         row().size_full().child(sidebar).child(stage)
@@ -1122,6 +1430,19 @@ impl Render for WinterStudio {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typed_county_amounts() {
+        assert_eq!(super::parse_amount("4.5"), Some(4.5));
+        assert_eq!(super::parse_amount(" 4.5\" "), Some(4.5));
+        assert_eq!(super::parse_amount("6 in"), Some(6.0));
+        assert_eq!(super::parse_amount("4-6"), Some(5.0));
+        assert_eq!(super::parse_amount("4-6\""), Some(5.0));
+        assert_eq!(super::parse_amount("0"), Some(0.0));
+        assert_eq!(super::parse_amount(""), None);
+        assert_eq!(super::parse_amount("lots"), None);
+        assert_eq!(super::parse_amount("-3"), None);
+    }
+
     /// Every "More winter graphics" button opens a template this version has.
     #[test]
     fn related_graphics_exist() {

@@ -40,7 +40,7 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("AES Indiana", "https://myaccount.aesindiana.com/OMSDATA/OMSDATA_OSI.xml"),
 ];
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CountyOutage {
     pub name: String,
     pub out: u32,
@@ -61,7 +61,7 @@ impl CountyOutage {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Facility {
     pub name: String,
     /// "hospital", "water", "wastewater", "fire", "ems", "nursing".
@@ -71,7 +71,7 @@ pub struct Facility {
     pub county: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Outages {
     pub counties: Vec<CountyOutage>,
     /// (utility, out, served)

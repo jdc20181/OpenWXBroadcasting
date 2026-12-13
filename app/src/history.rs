@@ -19,7 +19,7 @@ pub struct CaseStudy {
     pub notes: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Event {
     pub case: CaseStudy,
     pub warnings: Vec<crate::data::Alert>,

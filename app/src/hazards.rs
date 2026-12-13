@@ -11,7 +11,7 @@ use anyhow::Result;
 const NHC: &str = "https://mapservices.weather.noaa.gov/tropical/rest/services/tropical/NHC_tropical_weather/MapServer";
 const SPC_FIRE: &str = "https://mapservices.weather.noaa.gov/vector/rest/services/fire_weather/SPC_firewx/MapServer";
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Shape {
     pub label: String,
     /// (lon, lat) rings.
@@ -21,7 +21,7 @@ pub struct Shape {
     pub value: f32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct TrackPoint {
     pub lat: f64,
     pub lon: f64,
@@ -31,7 +31,7 @@ pub struct TrackPoint {
     pub wind_mph: f32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Tropical {
     pub storm: String,
     pub cone: Vec<Shape>,
@@ -45,7 +45,7 @@ pub struct Tropical {
     pub models: Vec<(String, Vec<(f64, f64)>)>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Hazards {
     pub tropical: Tropical,
     pub fire_outlook: Vec<Shape>,
@@ -146,7 +146,7 @@ pub async fn drought_outlook(layer: u32) -> Result<(Vec<Shape>, String, String)>
     Ok((out, target, issued))
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct History {
     /// Month to date: (avg high, avg low, normal high, normal low, precip, normal precip).
     pub month: Option<(f32, f32, f32, f32, f32, f32)>,

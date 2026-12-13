@@ -373,12 +373,12 @@ impl AppState {
     /// Reopen the output window if it closes while a show runs or a recording is on.
     fn watch_output(&mut self) {
         let needed = self.show_running || self.recording.is_some();
-        if needed && self.output_window.is_none() && self.ops2.output_was_needed && !self.want_output {
+        if needed && !self.output_open() && self.ops2.output_was_needed && !self.want_output {
             bo::log_incident("Output window closed", "Reopened automatically during a show / recording");
             self.want_output = true;
             self.toast(ToastKind::Info, "The output window closed during the show; it was reopened");
         }
-        self.ops2.output_was_needed = needed && self.output_window.is_some();
+        self.ops2.output_was_needed = needed && self.output_open();
     }
 
     // ---- Continuity rehearsal ------------------------------------------------------------

@@ -354,6 +354,7 @@ impl GraphicsStudio {
                     LayerKind::Image { media, .. } => *media = v.trim().to_string(),
                     LayerKind::RiskMeter { value, .. } => *value = v.trim().to_string(),
                     LayerKind::RiskMap { spec } => *spec = v.trim().to_string(),
+                    LayerKind::DateBadge { date, .. } => *date = v.trim().to_string(),
                     _ => {}
                 });
             }
@@ -623,6 +624,7 @@ impl GraphicsStudio {
                 LayerKind::Image { media, .. } => media.clone(),
                 LayerKind::RiskMeter { value, .. } => value.clone(),
                 LayerKind::RiskMap { spec } => spec.clone(),
+                LayerKind::DateBadge { date, .. } => date.clone(),
                 _ => String::new(),
             };
             Self::set_input(&self.content.clone(), text, window, cx);
@@ -1158,33 +1160,10 @@ impl GraphicsStudio {
             s.toast(ToastKind::Info, format!("Rendering {seconds:.0} s of video…"));
             cx.notify();
         });
+        // CWXB-219 stage 4: rendered in the low-priority export process when isolation is on.
+        let isolate = settings.process_isolation;
         let task = cx.background_executor().spawn(async move {
-            let render = |t: f32| {
-                let (w, h) = (doc.width, doc.height);
-                if webm {
-                    render_graphic(&doc, &settings, &data, t, w, h, None)
-                } else {
-                    // MP4 has no transparency: overlays go over black.
-                    let mut bg = tiny_skia::Pixmap::new(w.max(1), h.max(1)).expect("pixmap");
-                    bg.fill(tiny_skia::Color::BLACK);
-                    render_graphic(&doc, &settings, &data, t, w, h, Some(&bg))
-                }
-            };
-            let result = if webm {
-                crate::record::export_animation_webm(render, seconds, 30, path)
-            } else {
-                crate::record::export_animation_mp4(render, seconds, 30, path)
-            };
-            result.map(|path| {
-                let note = audio.map(|a| match crate::record::mux_audio(&path, &a, seconds) {
-                    Ok(()) => " with its music".to_string(),
-                    Err(e) => {
-                        log::warn!("video export music: {e}");
-                        format!(" without music: {e}")
-                    }
-                });
-                (path, note.unwrap_or_default())
-            })
+            crate::isolation::export_worker::export_video(isolate, doc, settings, data, seconds, webm, path, audio)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1518,7 +1497,7 @@ impl GraphicsStudio {
                         .gap(px(6.))
                         .pt(px(6.))
                         .cursor_pointer()
-                        .child(div().text_size(px(11.)).text_color(c(MUTED)).child(if collapsed { "▸" } else { "▾" }))
+                        .child(crate::ui::icons::ri(if collapsed { "arrow-right-s-line" } else { "arrow-down-s-line" }, 12., MUTED))
                         .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(MUTED)).child(format!("{label} ({})", in_folder.len())))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.collapsed.remove(&key) {
@@ -1837,6 +1816,7 @@ impl GraphicsStudio {
                     .child(add("add-icon", "Weather icon", || Layer::icon("Icon", 300.0, 300.0, 240.0, "{{condition}}", "{{daypart}}"), cx))
                     .child(add("add-meter", "Risk meter", || Layer::meter("Risk meter", 200.0, 400.0, 1200.0, 110.0, "{{spc.home.level}}", "bar"), cx))
                     .child(add("add-riskmap", "County risk map", || Layer::risk_map("County risk map", 160.0, 200.0, 1100.0, 760.0, "categorical:1"), cx))
+                    .child(add("add-datebadge", "Date badge", || Layer::date_badge("Date badge", 1560.0, 700.0, 260.0, 320.0, "", true), cx))
                     .child(add("add-legend", "Radar legend", || Layer::new("Legend", 80.0, 940.0, 620.0, 96.0, LayerKind::Legend { palette: "{{radar.palette}}".into(), text_color: "#FFFFFF".into() }), cx))
                     .child(add("add-chart", "Chart", || Layer::new("Chart", 160.0, 260.0, 1600.0, 620.0, LayerKind::Chart {
                         chart: ChartKind::Line,
@@ -3176,6 +3156,32 @@ impl GraphicsStudio {
                         let hz = hazard_now.clone();
                         chip(("riskmap-day", d as usize), text, day_now == d).on_click(cx.listener(move |this, _, _, cx| set(this, cx, hz.clone(), d)))
                     }).collect::<Vec<_>>()));
+            }
+            LayerKind::DateBadge { date, made } => {
+                let (date_now, made_now) = (date.trim().to_ascii_lowercase(), *made);
+                let set_date = |this: &mut Self, cx: &mut Context<Self>, value: &'static str| {
+                    this.edit_layer(cx, true, |l| {
+                        if let LayerKind::DateBadge { date, .. } = &mut l.kind {
+                            *date = value.to_string();
+                        }
+                    });
+                };
+                let quick = [("", "Today"), ("+1", "Tomorrow"), ("+2", "In 2 days"), ("+3", "In 3 days")];
+                kind_section = kind_section
+                    .child(muted("The day this graphic is for. Content takes today, +N, a weekday (monday), a date (2026-12-14) or a binding."))
+                    .child(row().flex_wrap().gap(px(4.)).children(quick.into_iter().enumerate().map(|(i, (value, text))| {
+                        chip(("badge-date", i), text, date_now == value || (value.is_empty() && date_now == "today")).on_click(cx.listener(move |this, _, window, cx| {
+                            set_date(this, cx, value);
+                            this.load_inputs(window, cx);
+                        }))
+                    }).collect::<Vec<_>>()))
+                    .child(toggle("badge-made", "Show when it was made (\"Made Fri 2:05 PM\")", made_now).on_click(cx.listener(|this, _, _, cx| {
+                        this.edit_layer(cx, true, |l| {
+                            if let LayerKind::DateBadge { made, .. } = &mut l.kind {
+                                *made = !*made;
+                            }
+                        });
+                    })));
             }
             LayerKind::RiskMeter { style, labels, .. } => {
                 let (style_now, labels_now) = (style.clone(), *labels);

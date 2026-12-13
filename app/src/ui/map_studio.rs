@@ -36,7 +36,7 @@ use crate::{
 mod chrome;
 use chrome::Dd;
 #[path = "map_studio_ribbon.rs"]
-mod ribbon;
+pub(crate) mod ribbon;
 use ribbon::RibbonTab;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +45,7 @@ pub enum Tool {
     Pen,
     Arrow,
     Circle,
+    Box,
     Area,
     RaisedArea,
     RaisedBoundary,
@@ -62,11 +63,12 @@ pub enum Tool {
 }
 
 impl Tool {
-    const DRAW: [Tool; 11] = [
+    const DRAW: [Tool; 12] = [
         Tool::Pan,
         Tool::Pen,
         Tool::Arrow,
         Tool::Circle,
+        Tool::Box,
         Tool::Area,
         Tool::RaisedArea,
         Tool::RaisedBoundary,
@@ -89,6 +91,7 @@ impl Tool {
             Tool::Pen => "Pen",
             Tool::Arrow => "Arrow",
             Tool::Circle => "Circle",
+            Tool::Box => "Box",
             Tool::Area => "Area",
             Tool::RaisedArea => "Raise area",
             Tool::RaisedBoundary => "Raise boundary",
@@ -112,6 +115,7 @@ impl Tool {
             Tool::Pen => "P",
             Tool::Arrow => "A",
             Tool::Circle => "C",
+            Tool::Box => "B",
             Tool::Area => "G",
             Tool::RaisedArea | Tool::RaisedBoundary => "",
             Tool::Text => "T",
@@ -134,6 +138,7 @@ impl Tool {
             Tool::Pen => "Drag to draw freehand. Undo removes the last mark.",
             Tool::Arrow => "Drag from the tail to the point of the arrow.",
             Tool::Circle => "Drag from the centre outward.",
+            Tool::Box => "Drag from one corner to the opposite corner.",
             Tool::Area => "Drag around an area to shade it.",
             Tool::RaisedArea => "Trace around the area. Release at the starting dot, or confirm the closing edge. Esc cancels.",
             Tool::RaisedBoundary => "Click inside a county or state to raise its outline.",
@@ -895,7 +900,7 @@ impl MapStudio {
             color: self.color.clone(),
             width: self.width,
             text,
-            fill: matches!(kind, AnnotationKind::Polygon | AnnotationKind::Circle),
+            fill: matches!(kind, AnnotationKind::Polygon | AnnotationKind::Circle | AnnotationKind::Box),
             motion: None,
             loop_secs: 0.0,
             reveal: false,
@@ -986,12 +991,13 @@ impl MapStudio {
                     });
                 }
             }
-            Tool::Pen | Tool::Area | Tool::Arrow | Tool::Circle | Tool::Spotlight | Tool::Ruler | Tool::Front => {
+            Tool::Pen | Tool::Area | Tool::Arrow | Tool::Circle | Tool::Box | Tool::Spotlight | Tool::Ruler | Tool::Front => {
                 let kind = match self.tool {
                     Tool::Pen => AnnotationKind::Pen,
                     Tool::Area => AnnotationKind::Polygon,
                     Tool::Arrow => AnnotationKind::Arrow,
                     Tool::Spotlight => AnnotationKind::Spotlight,
+                    Tool::Box => AnnotationKind::Box,
                     Tool::Ruler => AnnotationKind::Ruler,
                     Tool::Front => self.front_kind,
                     _ => AnnotationKind::Circle,
@@ -1407,6 +1413,36 @@ impl MapStudio {
         }
         items.push(div().h(px(1.)).my(px(4.)).bg(c(BORDER)).into_any_element());
         items.push(item(99, "map-pin-line", hex_color("#8A94A6"), "This spot".into(), "Conditions and every alert here".into(), None).into_any_element());
+        // Utilities for this spot: plain rows under a divider.
+        let action = |id: &'static str, icon: &'static str, text: &'static str| {
+            row().id(id).gap(px(8.)).px(px(10.)).py(px(6.)).rounded(px(6.)).cursor_pointer().items_center()
+                .hover(|s| s.bg(c(PANEL_2)))
+                .child(div().w(px(4.)))
+                .child(crate::ui::icons::ri(icon, 16., MUTED))
+                .child(div().text_size(px(13.)).text_color(c(TEXT)).child(text))
+        };
+        items.push(div().h(px(1.)).my(px(4.)).bg(c(BORDER)).into_any_element());
+        items.push(action("mm-zoom", "zoom-in-line", "Zoom in here").on_click(cx.listener(move |this, _, _, cx| {
+            this.map_menu = None;
+            this.app.update(cx, |s, cx| {
+                let zoom = (s.live.view.zoom + 1.5).min(14.0);
+                s.fly_to(crate::config::GeoView { lat, lon, zoom }, 0.8);
+                cx.notify();
+            });
+        })).into_any_element());
+        items.push(action("mm-copy", "map-pin-line", "Copy coordinates").on_click(cx.listener(move |this, _, _, cx| {
+            this.map_menu = None;
+            cx.write_to_clipboard(ClipboardItem::new_string(format!("{lat:.4}, {lon:.4}")));
+            this.app.update(cx, |s, cx| {
+                s.toast(ToastKind::Info, format!("Copied {lat:.4}, {lon:.4}"));
+                cx.notify();
+            });
+        })).into_any_element());
+        items.push(action("mm-reset", "restart-line", "Reset map…").on_click(cx.listener(|this, _, _, cx| {
+            this.map_menu = None;
+            this.clear_map(cx);
+        })).into_any_element());
+        let quick = self.quick_actions(Some((lat, lon)), cx);
         Some(
             deferred(
                 anchored().position(at).snap_to_window_with_margin(px(8.)).child(
@@ -1425,7 +1461,9 @@ impl MapStudio {
                             this.map_menu = None;
                             cx.notify();
                         }))
-                        .child(div().px(px(10.)).pt(px(4.)).pb(px(6.)).text_size(px(12.)).font_weight(FontWeight::BOLD).text_color(c(MUTED)).child("What's here? Pick one"))
+                        .child(div().px(px(4.)).pt(px(2.)).pb(px(6.)).child(quick))
+                        .child(div().h(px(1.)).mb(px(4.)).bg(c(BORDER)))
+                        .child(div().px(px(10.)).pt(px(2.)).pb(px(6.)).text_size(px(12.)).font_weight(FontWeight::BOLD).text_color(c(MUTED)).child("What's here? Pick one"))
                         .children(items),
                 ),
             )
@@ -1550,6 +1588,9 @@ impl MapStudio {
                 cx.notify();
             })));
 
+        // Quick actions stay at the top of every side tab.
+        let quick = div().px(px(8.)).py(px(8.)).border_b_1().border_color(c(BORDER)).flex_shrink_0().child(self.quick_actions(None, cx));
+
         let body: AnyElement = match self.tab {
             LeftTab::Radar => self.radar_tab(cx).into_any_element(),
             LeftTab::Satellite => self.satellite_tab(cx).into_any_element(),
@@ -1567,6 +1608,7 @@ impl MapStudio {
             .border_r_1()
             .border_color(c(BORDER))
             .child(tabs)
+            .child(quick)
             .child(div().id("map-left-body").flex_1().min_h_0().overflow_y_scroll().child(body))
     }
 
@@ -2412,6 +2454,17 @@ impl MapStudio {
             )
             .child(
                 section("Storms & lightning")
+                    .when(live.storm_track.is_some() || !live.extra_tracks.is_empty(), |d| {
+                        let n = usize::from(live.storm_track.is_some()) + live.extra_tracks.len();
+                        d.child(row().gap(px(6.)).child(muted(format!("{n} storm track{} on the map. Ones from an ended warning, or not updated for 3 hours, clear by themselves.", if n == 1 { "" } else { "s" }))))
+                            .child(button_small("clear-tracks", "Clear all storm tracks").on_click(cx.listener(|this, _, _, cx| {
+                                this.inspect = None;
+                                this.app.update(cx, |s, cx| {
+                                    s.clear_tracks();
+                                    cx.notify();
+                                });
+                            })))
+                    })
                     .child(toggle("lightning", "Lightning (last 15 min)", live.lightning).on_click(cx.listener(|this, _, _, cx| {
                         this.app.update(cx, |s, _| s.update_live(|l| l.lightning = !l.lightning));
                     })))
@@ -3303,7 +3356,7 @@ impl MapStudio {
             .map(|(i, g)| {
                 let hidden = live.hidden_groups.iter().any(|h| h == g);
                 let g = g.to_string();
-                chip(("lyr-group", i), g.replace('/', " ▸ "), !hidden).on_click(cx.listener(move |this, _, _, cx| {
+                chip(("lyr-group", i), g.replace('/', " / "), !hidden).on_click(cx.listener(move |this, _, _, cx| {
                     let g = g.clone();
                     this.app.update(cx, |s, _| {
                         s.update_live(|l| {
@@ -4137,6 +4190,7 @@ impl MapStudio {
                 Workspace::Winter => "winter studio snow ice snowfall forecast map storm potential",
                 Workspace::Graphics => "graphics studio editor templates design lower third",
                 Workspace::Show => "show builder rundown scenes take automated broadcast present",
+                Workspace::Live => "live go live stream streaming multistream destinations youtube facebook twitch kick rtmp output size 4k encoder webcam camera music 24/7 obs",
                 Workspace::Data => "data discovery products layers palettes",
                 Workspace::Media => "media library images logo photos import exports recordings",
                 Workspace::Map => "",
@@ -4445,15 +4499,81 @@ impl MapStudio {
             self.tool = Tool::Pan;
         }
         self.drag = None;
+        self.inspect = None;
+        self.map_menu = None;
         self.app.update(cx, |s, cx| {
-            s.update_live(|l| {
-                l.storm_track = None;
-                l.extra_tracks.clear();
-                l.follow_storm = false;
-            });
+            s.clear_tracks();
             cx.notify();
         });
         cx.notify();
+    }
+
+    /// Quick actions (top of the right-click menu, and the side panel): clear the call-out, the
+    /// drawings or the storm tracks, refresh radar, and centre here (menu) or reset the map
+    /// (panel). Tiles with nothing to act on are dimmed.
+    fn quick_actions(&mut self, at: Option<(f64, f64)>, cx: &mut Context<Self>) -> Div {
+        let live = &self.app.read(cx).live;
+        let has_callout = live.selected_alert.is_some();
+        let has_drawings = !live.annotations.is_empty() || live.range_rings.is_some();
+        let has_tracks = live.storm_track.is_some() || !live.extra_tracks.is_empty();
+        let tile = |id: &'static str, icon: &'static str, label: &'static str, tip: &'static str, enabled: bool| {
+            col()
+                .id(id)
+                .flex_1()
+                .h(px(54.))
+                .items_center()
+                .justify_center()
+                .gap(px(3.))
+                .rounded(px(8.))
+                .bg(c(PANEL_2))
+                .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(c(crate::ui::HOVER))))
+                .when(!enabled, |d| d.opacity(0.4))
+                .child(crate::ui::icons::ri(icon, 18., TEXT))
+                .child(div().text_size(px(10.)).text_color(c(MUTED)).child(label))
+                .tooltip(move |_, cx| cx.new(|_| crate::ui::graphics_studio::TooltipText(tip.into())).into())
+        };
+        let mut r = row().gap(px(6.)).w_full();
+        r = r.child(tile("qa-callout", "alarm-warning-line", "Call-out", "Clear the warning call-out", has_callout).on_click(cx.listener(move |this, _, _, cx| {
+            if has_callout {
+                this.map_menu = None;
+                this.app.update(cx, |s, cx| {
+                    s.clear_callout();
+                    cx.notify();
+                });
+            }
+        })));
+        r = r.child(tile("qa-drawings", "eraser-line", "Drawings", "Clear drawings and range rings", has_drawings).on_click(cx.listener(move |this, _, _, cx| {
+            if has_drawings {
+                this.map_menu = None;
+                this.app.update(cx, |s, cx| {
+                    s.clear_drawings();
+                    cx.notify();
+                });
+            }
+        })));
+        r = r.child(tile("qa-tracks", "route-line", "Tracks", "Clear all storm tracks", has_tracks).on_click(cx.listener(move |this, _, _, cx| {
+            if has_tracks {
+                this.clear_storm_tracks(cx);
+            }
+        })));
+        r = r.child(tile("qa-radar", "refresh-line", "Radar", "Refresh radar (F5): reloads every frame and tile", true).on_click(cx.listener(|this, _, _, cx| {
+            this.map_menu = None;
+            this.app.update(cx, |s, cx| {
+                s.refresh_radar(cx);
+                cx.notify();
+            });
+        })));
+        match at {
+            Some((lat, lon)) => r.child(tile("qa-center", "focus-3-line", "Center", "Center the map here", true).on_click(cx.listener(move |this, _, _, cx| {
+                this.map_menu = None;
+                this.app.update(cx, |s, cx| {
+                    let zoom = s.live.view.zoom;
+                    s.fly_to(crate::config::GeoView { lat, lon, zoom }, 0.8);
+                    cx.notify();
+                });
+            }))),
+            None => r.child(tile("qa-reset", "restart-line", "Reset", "Reset map: clears drawings, tracks and extra layers; radar, warnings and on-air items stay", true).on_click(cx.listener(|this, _, _, cx| this.clear_map(cx)))),
+        }
     }
 
     fn clear_map(&mut self, cx: &mut Context<Self>) {
@@ -4465,10 +4585,13 @@ impl MapStudio {
             s.data_playing = false;
             s.playing = false;
             s.interrupt_fly();
-            s.set_map_overlay(None);
-            // Clears drawings and the extra layers, but leaves the radar, warnings and the on-air
-            // elements (title, logo, clock) as they are (CWXB-107: Clear map used to turn off
-            // radar, the title and the clock, leaving Program on a bare basemap).
+            // End a call-out the normal way first (a call-out's lower third gives the overlay
+            // back to what was up before it).
+            s.select_alert(None);
+            // Clears drawings, storm tracks and the extra data layers, but leaves the radar,
+            // warnings and the whole on-air presentation as they are: title, logo, clock, the
+            // alert crawl and other overlay graphics, the sponsor and conditions boxes and where
+            // you dragged them (CWXB-107; clearing the crawl mid-show was a production problem).
             let mut clean = MapScene::from_settings(&s.settings);
             let live = &s.live;
             clean.view = live.view;
@@ -4490,8 +4613,16 @@ impl MapStudio {
             clean.counties = live.counties;
             clean.states = live.states;
             clean.boundary_opacity = live.boundary_opacity;
+            clean.show_sponsor = live.show_sponsor;
+            clean.sponsor_size = live.sponsor_size;
+            clean.show_conditions = live.show_conditions;
+            clean.overlay_graphic = live.overlay_graphic.clone();
+            clean.overlay_slots = live.overlay_slots.clone();
+            clean.onair_offsets = live.onair_offsets.clone();
+            clean.warning_towns = live.warning_towns;
+            clean.town_labels = live.town_labels;
             s.update_live(|map| *map = clean);
-            s.compositor.update(|program| program.map_overlay_out = None);
+            s.toast(ToastKind::Info, "Map reset: drawings, storm tracks and extra layers cleared. Radar, warnings and on-air items kept.");
             cx.notify();
         });
         cx.notify();
@@ -4779,7 +4910,7 @@ impl MapStudio {
             })
             .collect::<Vec<_>>();
         let width = self.width;
-        let marks = matches!(self.tool, Tool::Pen | Tool::Arrow | Tool::Circle | Tool::Area | Tool::Text | Tool::Marker);
+        let marks = matches!(self.tool, Tool::Pen | Tool::Arrow | Tool::Circle | Tool::Box | Tool::Area | Tool::Text | Tool::Marker);
         let wants_text = matches!(self.tool, Tool::Text | Tool::Marker);
         let can_animate = self.app.read(cx).live.annotations.last().is_some_and(|mark| mark.kind != AnnotationKind::RaisedArea);
         let group = |name: &'static str, items: Vec<Stateful<Div>>| {
@@ -5091,12 +5222,15 @@ impl MapStudio {
                 .when(ready, |d| d.child(button_primary("data-play", if playing { "Pause" } else { "Play" }).on_click(cx.listener(|this, _, _, cx| {
                     this.app.update(cx, |s, cx| { s.data_playing = !s.data_playing; cx.notify(); });
                 }))))
-                .when(fixed.is_none(), |d| d.child(chip("forecast-range-menu", "Range ▾", self.open_dd == Some(Dd::Range)).on_click(cx.listener(|this, _, _, cx| {
+                .when(fixed.is_none(), |d| d.child(chip("forecast-range-menu", "Range", self.open_dd == Some(Dd::Range)).child(crate::ui::icons::ri("arrow-down-s-line", 12., MUTED)).on_click(cx.listener(|this, _, _, cx| {
                     let range_open = this.open_dd == Some(Dd::Range);
                     this.open_menu = None;
                     this.open_dd = (!range_open).then_some(Dd::Range);
                     cx.notify();
                 }))))
+                .child(button_small("data-reload", "Reload model data").on_click(cx.listener(|this, _, _, cx| {
+                    this.app.update(cx, |s, cx| s.reload_model_data(cx));
+                })))
                 .child(button_small("data-off", "Data off").on_click(cx.listener(|this, _, _, cx| {
                     this.app.update(cx, |s, _| { s.data_playing = false; s.update_live(|l| l.data.field = None); });
                 }))))
@@ -5257,7 +5391,7 @@ impl Render for MapStudio {
         let tab_strip = self.tab_strip(cx);
         // The active tool's options (label text, colour, width, front type) sit right under the
         // ribbon whenever the tool has any.
-        let tool_options = (matches!(self.tool, Tool::Pen | Tool::Arrow | Tool::Circle | Tool::Area | Tool::Text | Tool::Marker | Tool::Front)
+        let tool_options = (matches!(self.tool, Tool::Pen | Tool::Arrow | Tool::Circle | Tool::Box | Tool::Area | Tool::Text | Tool::Marker | Tool::Front)
             && self.open_menu != Some(MapMenu::Draw))
             .then(|| self.toolbar(true, cx).into_any_element());
         let menu_bar = self.menu_bar(cx);

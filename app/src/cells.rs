@@ -24,7 +24,7 @@ pub struct TrackPoint {
     pub flashes: u32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Track {
     /// "S1", "S2"… stable for the life of the storm.
     pub id: String,
@@ -41,13 +41,13 @@ pub struct Track {
     pub ended: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CellEvent {
     pub time: i64,
     pub text: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Cluster {
     pub lat: f64,
     pub lon: f64,
@@ -56,7 +56,7 @@ pub struct Cluster {
     pub motion: Option<(f64, f64)>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Mcs {
     /// (lat, lon) hull around the member cells.
     pub hull: Vec<(f64, f64)>,
@@ -65,7 +65,7 @@ pub struct Mcs {
     pub cells: usize,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Analysis {
     pub tracks: Vec<Track>,
     pub events: Vec<CellEvent>,

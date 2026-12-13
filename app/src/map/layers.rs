@@ -86,6 +86,16 @@ pub fn draw_model_scale_legend(pm: &mut Pixmap, glyphs: &mut GlyphCache, brand: 
     }
 }
 
+/// Shade a dual-pol scan (CC or ZDR) over the view (CWXB-226).
+pub fn render_dualpol(pm: &mut Pixmap, vp: &Viewport, scan: &crate::map::dualpol::RadialScan, product: crate::map::scene::SiteProduct, opacity: f32) {
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0) as u8;
+    let color = match product {
+        crate::map::scene::SiteProduct::Correlation => crate::map::dualpol::cc_color,
+        _ => crate::map::dualpol::zdr_color,
+    };
+    render_samples(pm, vp, |lat, lon| scan.value(lat, lon).and_then(color).map(|[r, g, b]| [r, g, b, alpha]));
+}
+
 fn render_samples(pm: &mut Pixmap, vp: &Viewport, sample: impl Fn(f64, f64) -> Option<[u8; 4]>) {
     const BLOCK: u32 = 4;
     let w = (vp.width as u32 / BLOCK).max(1);
@@ -261,11 +271,15 @@ pub fn draw_city_plots(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, 
         }
         let text = match field {
             DataField::Futurecast => match grid.precip(tf, *lat, *lon) {
-                Some((rate, kind)) if rate >= 0.004 => match kind {
-                    PrecipKind::Snow => "SNOW".to_string(),
-                    PrecipKind::Mix => "MIX".to_string(),
-                    PrecipKind::Rain => "RAIN".to_string(),
-                },
+                Some((rate, kind)) if rate >= 0.004 => {
+                    let word = match kind {
+                        PrecipKind::Snow => "SNOW",
+                        PrecipKind::Mix => "MIX",
+                        PrecipKind::Rain => "RAIN",
+                    };
+                    // CWXB-115: the NWS chance of precipitation for that hour, when fetched.
+                    crate::town_pop::label(word, crate::town_pop::chance(*lat, *lon, grid.time_at(tf)))
+                }
                 _ => match grid.value(DataField::Temperature, tf, *lat, *lon) {
                     Some(t) => format!("{t:.0}°"),
                     None => continue,
@@ -297,12 +311,16 @@ pub fn draw_city_plots(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, 
             },
             // A category (0 none, 1 rain, 2 mix, 3 snow), not an amount: name it, and leave dry
             // towns blank.
-            DataField::PrecipType => match grid.value(field, tf, *lat, *lon).map(|v| v.round() as i32) {
-                Some(1) => "RAIN".to_string(),
-                Some(2) => "MIX".to_string(),
-                Some(3) => "SNOW".to_string(),
-                _ => continue,
-            },
+            DataField::PrecipType => {
+                let word = match grid.value(field, tf, *lat, *lon).map(|v| v.round() as i32) {
+                    Some(1) => "RAIN",
+                    Some(2) => "MIX",
+                    Some(3) => "SNOW",
+                    _ => continue,
+                };
+                // CWXB-115: "RAIN 40%" with the NWS hourly chance of precipitation, when fetched.
+                crate::town_pop::label(word, crate::town_pop::chance(*lat, *lon, grid.time_at(tf)))
+            }
             DataField::RoadHazard => match grid.value(field, tf, *lat, *lon).map(|v| v.round() as i32) {
                 Some(1) => "WET".to_string(),
                 Some(2) => "ICY".to_string(),
@@ -758,9 +776,7 @@ pub fn draw_warning_labels(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewpo
         let text = format!("{} {}", alert.short_code(), when);
         let color = parse_hex(alert.color()).unwrap_or(Color::WHITE);
         // Solid tag in the warning's own colour, with text that contrasts with it.
-        let light = color.red() * 0.299 + color.green() * 0.587 + color.blue() * 0.114 > 0.6;
-        let text_color = if light { Color::from_rgba8(8, 8, 8, 255) } else { Color::WHITE };
-        let st = style(&brand.font_display, Weight::Black, 22.0, text_color);
+        let st = style(&brand.font_display, Weight::Black, 22.0, ink_on(color));
         let w = measure(&text, &st);
         if let Some(path) = rounded_rect(x - w / 2.0 - 11.0, y - 17.0, w + 22.0, 34.0, 6.0) {
             pm.fill_path(&path, &paint(Color::from_rgba8(0, 0, 0, 160)), FillRule::Winding, Transform::from_translate(2.0, 3.0), None);
@@ -770,6 +786,41 @@ pub fn draw_warning_labels(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewpo
         draw_line(pm, glyphs, &text, x - w / 2.0, y + 8.0, &st, 1.0, None);
     }
 }
+
+/// WCAG relative luminance of a colour (0 = black, 1 = white).
+pub fn luminance(c: Color) -> f32 {
+    let lin = |v: f32| if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * lin(c.red()) + 0.7152 * lin(c.green()) + 0.0722 * lin(c.blue())
+}
+
+/// WCAG contrast ratio between two colours (1 to 21).
+pub fn contrast(a: Color, b: Color) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Black or white text, whichever reads better on `bg`.
+pub fn ink_on(bg: Color) -> Color {
+    let (black, white) = (Color::from_rgba8(10, 10, 10, 255), Color::WHITE);
+    if contrast(black, bg) >= contrast(white, bg) { black } else { white }
+}
+
+/// `color`, lightened just enough to read on the dark `bg` (contrast 4.5, the WCAG text level),
+/// so a dark warning colour (maroon, navy) still shows as itself.
+pub fn readable_on(color: Color, bg: Color) -> Color {
+    let mut c = color;
+    for step in 1..=10 {
+        if contrast(c, bg) >= 4.5 {
+            break;
+        }
+        let k = step as f32 / 10.0;
+        c = Color::from_rgba(color.red() + (1.0 - color.red()) * k, color.green() + (1.0 - color.green()) * k, color.blue() + (1.0 - color.blue()) * k, 1.0).unwrap_or(Color::WHITE);
+    }
+    c
+}
+
+/// The neutral call-out panel colour (a near-black slate that suits every warning colour).
+pub const CALLOUT_PANEL: (u8, u8, u8) = (17, 20, 27);
 
 /// The TV-style alert call-out: pulsing outline on the polygon and an animated card with the
 /// event, areas, threat tag and an expiry countdown, tied to the polygon by a leader line.
@@ -800,8 +851,7 @@ pub fn draw_alert_blip(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, 
     let alpha = ease;
     let tag = alert.threat_tag();
     let text_color = parse_color("$text", brand);
-    let dark_text = (color.red() * 0.299 + color.green() * 0.587 + color.blue() * 0.114) > 0.62;
-    let title_color = if dark_text { Color::from_rgba8(10, 10, 10, 255) } else { Color::WHITE };
+    let title_color = ink_on(color);
     let title = style(&brand.font_display, Weight::Black, 36.0, with_alpha(title_color, alpha));
     let body = style(&brand.font_body, Weight::SemiBold, 24.0, with_alpha(text_color, alpha));
     let info = style(&brand.font_display, Weight::Bold, 28.0, with_alpha(text_color, alpha));
@@ -982,10 +1032,13 @@ fn draw_alert_pointer(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, a
     let t = (seconds / 0.4).clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - t).powi(3);
     let alpha = ease;
-    let light = color.red() * 0.299 + color.green() * 0.587 + color.blue() * 0.114 > 0.62;
-    let ink = if light { Color::from_rgba8(10, 10, 10, 255) } else { Color::WHITE };
-    let label = style(&brand.font_display, Weight::Bold, 26.0, with_alpha(ink, alpha));
-    let value = style(&brand.font_body, Weight::SemiBold, 26.0, with_alpha(ink, alpha));
+    // Neutral dark box so any warning colour reads (a bright green or yellow box made white or
+    // black text hard to read); the warning colour stays on the arrow, the top stripe, the edge
+    // and the labels, lightened where needed to read on the dark box.
+    let panel = Color::from_rgba8(CALLOUT_PANEL.0, CALLOUT_PANEL.1, CALLOUT_PANEL.2, 255);
+    let accent = readable_on(color, panel);
+    let label = style(&brand.font_display, Weight::Bold, 26.0, with_alpha(accent, alpha));
+    let value = style(&brand.font_body, Weight::SemiBold, 26.0, with_alpha(Color::WHITE, alpha));
 
     // Layout: a label column sized to the widest label, values wrapped within the frame.
     let (pad, lh, col_gap) = (22.0, 34.0, 16.0);
@@ -996,7 +1049,8 @@ fn draw_alert_pointer(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, a
     let value_w = rows.iter().flat_map(|(_, lines)| lines.iter()).map(|l| measure(l, &value)).fold(0.0, f32::max);
     let bw = (2.0 * pad + label_w + col_gap + value_w).min(max_box_w);
     let line_count: usize = rows.iter().map(|(_, lines)| lines.len().max(1)).sum();
-    let bh = 2.0 * pad - 6.0 + lh * line_count as f32;
+    let stripe = 10.0;
+    let bh = 2.0 * pad - 6.0 + lh * line_count as f32 + stripe;
     let (bx, by) = pointer_box_origin(vp, (ax, ay), (px0, py0, px1, py1), (bw, bh));
 
     // Arrow from the box edge nearest the warning to the polygon's centre.
@@ -1013,8 +1067,8 @@ fn draw_alert_pointer(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, a
         pb.move_to(sx, sy);
         pb.line_to(hx, hy);
         if let Some(path) = pb.finish() {
-            pm.stroke_path(&path, &paint(Color::from_rgba8(0, 0, 0, (150.0 * alpha) as u8)), &stroke(9.0), Transform::identity(), None);
-            pm.stroke_path(&path, &paint(with_alpha(Color::WHITE, alpha)), &stroke(5.0), Transform::identity(), None);
+            pm.stroke_path(&path, &paint(Color::from_rgba8(0, 0, 0, (170.0 * alpha) as u8)), &stroke(10.0), Transform::identity(), None);
+            pm.stroke_path(&path, &paint(with_alpha(color, alpha)), &stroke(6.0), Transform::identity(), None);
         }
         let mut pb = PathBuilder::new();
         pb.move_to(tx, ty);
@@ -1022,28 +1076,28 @@ fn draw_alert_pointer(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, a
         pb.line_to(hx + uy * head * 0.6, hy - ux * head * 0.6);
         pb.close();
         if let Some(path) = pb.finish() {
-            pm.stroke_path(&path, &paint(Color::from_rgba8(0, 0, 0, (150.0 * alpha) as u8)), &stroke(4.0), Transform::identity(), None);
-            pm.fill_path(&path, &paint(with_alpha(Color::WHITE, alpha)), FillRule::Winding, Transform::identity(), None);
+            pm.stroke_path(&path, &paint(Color::from_rgba8(0, 0, 0, (170.0 * alpha) as u8)), &stroke(5.0), Transform::identity(), None);
+            pm.fill_path(&path, &paint(with_alpha(color, alpha)), FillRule::Winding, Transform::identity(), None);
         }
     }
 
-    // Box: drop shadow, white frame, warning-colour fill, a thin inner rule.
+    // Box: drop shadow, neutral dark fill, warning-colour edge and top stripe.
     let grow = 0.92 + 0.08 * ease;
     let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
     let (fx, fy, fw, fh) = (cx - bw * grow / 2.0, cy - bh * grow / 2.0, bw * grow, bh * grow);
     if let Some(path) = rounded_rect(fx, fy, fw, fh, 6.0) {
         pm.fill_path(&path, &paint(Color::from_rgba8(0, 0, 0, (140.0 * alpha) as u8)), FillRule::Winding, Transform::from_translate(4.0, 5.0), None);
-        pm.fill_path(&path, &paint(with_alpha(color, alpha)), FillRule::Winding, Transform::identity(), None);
-        pm.stroke_path(&path, &paint(with_alpha(Color::WHITE, alpha)), &stroke(4.0), Transform::identity(), None);
+        pm.fill_path(&path, &paint(with_alpha(panel, 0.95 * alpha)), FillRule::Winding, Transform::identity(), None);
+        pm.stroke_path(&path, &paint(with_alpha(color, alpha)), &stroke(3.0), Transform::identity(), None);
     }
-    if let Some(path) = rounded_rect(fx + 7.0, fy + 7.0, fw - 14.0, fh - 14.0, 3.0) {
-        pm.stroke_path(&path, &paint(with_alpha(ink, 0.35 * alpha)), &stroke(1.5), Transform::identity(), None);
+    if let Some(rect) = Rect::from_xywh(fx + 3.0, fy + 3.0, (fw - 6.0).max(1.0), stripe * grow) {
+        pm.fill_rect(rect, &paint(with_alpha(color, alpha)), Transform::identity(), None);
     }
     // Text appears once the box has nearly grown in, so it never draws outside it.
     if t < 0.6 {
         return;
     }
-    let mut y = by + pad - 6.0;
+    let mut y = by + pad - 6.0 + stripe;
     for (name, lines) in &rows {
         y += lh;
         draw_line(pm, glyphs, name, bx + pad, y - 8.0, &label, 1.0, None);
@@ -1387,6 +1441,8 @@ pub fn draw_site_legend(pm: &mut Pixmap, glyphs: &mut GlyphCache, product: crate
             &[(0.0, [60, 60, 60]), (15.0, [60, 140, 220]), (30.0, [60, 200, 90]), (40.0, [240, 220, 40]), (50.0, [240, 120, 30]), (65.0, [220, 30, 200])],
             &["0", "15K FT", "30K", "40K", "50K", "65K"],
         ),
+        SiteProduct::Correlation => (crate::map::dualpol::CC_STOPS, &[".20", ".45", ".75", ".90", ".97", "1.05"]),
+        SiteProduct::DiffReflectivity => (crate::map::dualpol::ZDR_STOPS, &["-4 dB", "0", "1.5", "3", "5", "8 dB"]),
         _ => (&[][..], &[][..]),
     };
     // Reflectivity: the scale the map is really drawn in (TWC colours on Modern HD), starting

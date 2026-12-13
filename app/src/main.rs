@@ -5,9 +5,17 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod app_channel;
 mod brandkit;
 mod golive;
+mod isolation;
 mod stream_music;
+mod stream_dest;
+mod crawl_idle;
+mod town_pop;
+mod camera;
+mod stream_out;
+mod video_encode;
 mod crawl_sponsor;
 mod conditions_box;
 mod audio;
@@ -88,10 +96,15 @@ use gpui_kit::{component::TitleBar, *};
 /// Log to %LOCALAPPDATA%\OpenWXBroadcasting\logs (Settings > About shows the path).
 /// The previous run's log is kept as .old.log.
 fn init_logging() {
+    init_logging_to(config::log_path());
+}
+
+/// The log, rotated once per start. The on-air process has its own file, so starting it never
+/// rotates the studio's log.
+fn init_logging_to(path: std::path::PathBuf) {
     let mut builder = env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
     );
-    let path = config::log_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -109,6 +122,50 @@ fn init_logging() {
 }
 
 fn main() {
+    // CWXB-219 stage 3: a data process runs one model download/decode job and exits.
+    if isolation::data_worker::is_data_role() {
+        init_logging_to(config::log_path().with_file_name("data-process.log"));
+        if let Err(e) = isolation::data_worker::run_process() {
+            log::error!("data process: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // CWXB-219 stage 5: a map process renders one map for the studio.
+    if isolation::map_process::is_map_role() {
+        init_logging_to(config::log_path().with_file_name("map-process.log"));
+        if let Err(e) = isolation::map_process::run_process() {
+            log::error!("map process: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // CWXB-219 stage 4: an export process renders one video and exits.
+    if isolation::export_worker::is_export_role() {
+        init_logging_to(config::log_path().with_file_name("export-process.log"));
+        let _ = config::LibraryPaths::get();
+        if let Err(e) = isolation::export_worker::run_process() {
+            log::error!("export process: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // CWXB-219: the on-air process (Go Live + recordings), started by the studio.
+    if isolation::is_output_role() {
+        init_logging_to(config::log_path().with_file_name("onair-process.log"));
+        let _ = net::runtime();
+        let _ = config::LibraryPaths::get();
+        // The link and outputs run on a thread; the main thread runs the window system for the
+        // Program window (stage 2). The process ends when the link loop says so.
+        std::thread::Builder::new().name("onair-link".into()).spawn(|| {
+            if let Err(e) = isolation::child::run() {
+                log::error!("on-air process: {e:#}");
+            }
+            std::process::exit(0);
+        }).expect("start the on-air link");
+        isolation::output_window::run_app();
+        return;
+    }
     init_logging();
     perf::start_watchdog();
     // Start the network runtime before the UI so the first data refresh is immediate.

@@ -254,6 +254,8 @@ pub const TEMPLATES_EXT: &[TemplateInfo] = &[
     TemplateInfo { key: "severe_day_tomorrow", name: "Storms Possible Tomorrow", category: "Severe", description: "Tomorrow's risk level, hazards and the 1-5 scale." },
     TemplateInfo { key: "severe_risk_bug", name: "Severe Risk Bug", category: "Overlays", description: "Corner bug with today's risk level and meter, for over the outlook map (overlay)." },    TemplateInfo { key: "wsw_criteria", name: "Winter Storm Warning Criteria", category: "Winter", description: "Indiana county map of the snow needed for a Winter Storm Warning: 6 inches north, 5 central, 4 far south (NWS Indianapolis)." },
     TemplateInfo { key: "storm_timing", name: "Storm Timing Map", category: "Severe", description: "County map shaded by when storms arrive (next hour, 1-2 hours, 2-3 hours) from the storms' current movement." },
+    TemplateInfo { key: "arrival_snow", name: "When Will the Snow Arrive", category: "Winter", description: "County map shaded by when the model brings snow (or the change to snow), in three time windows, with the date." },
+    TemplateInfo { key: "arrival_precip", name: "When Will the Rain Arrive", category: "Forecast", description: "County map shaded by when the model brings precipitation, in three time windows, with the date." },
     TemplateInfo { key: "severe_day_map", name: "Severe Storms Possible (map)", category: "Severe", description: "County risk map beside the tornado, wind, hail and flooding meters and the timing." },
     TemplateInfo { key: "severe_day_map_tomorrow", name: "Severe Storms Possible Tomorrow (map)", category: "Severe", description: "Tomorrow's county risk map with the hazard meters." },
     TemplateInfo { key: "alert_day", name: "Weather Aware Day", category: "Severe", description: "Bold red card for a day with a severe weather risk: the day and three plain lines from the SPC outlook." },
@@ -634,6 +636,8 @@ pub fn build(key: &str) -> Option<GraphicDoc> {
         "severe_risk_bug" => severe_risk_bug(),
         "wsw_criteria" => super::more::wsw_criteria(),
         "storm_timing" => super::more::storm_timing(),
+        "arrival_snow" => super::more::arrival_map(true),
+        "arrival_precip" => super::more::arrival_map(false),
         "severe_day_map" => super::more::severe_day_map(1),
         "severe_day_map_tomorrow" => super::more::severe_day_map(2),
         "alert_day" => super::more::alert_day(1),
@@ -2131,13 +2135,28 @@ fn camera_wall() -> GraphicDoc {
 #[cfg(test)]
 mod qa_keys {
     /// Visual QA: render the keys in `CWX_QA_KEYS` (comma list) at half size to `CWX_QA_OUT`.
+    /// `CWX_QA_FULL=1` renders at each graphic's own size (16:9, 9:16, 1:1); `CWX_QA_STATION`
+    /// sets the station name shown on them (website showcase renders).
     #[test]
     #[ignore]
     fn qa_render_keys() {
         let (Ok(keys), Ok(out)) = (std::env::var("CWX_QA_KEYS"), std::env::var("CWX_QA_OUT")) else { return };
         let out = std::path::PathBuf::from(out);
         std::fs::create_dir_all(&out).unwrap();
-        let settings = crate::config::Settings::default();
+        let mut settings = crate::config::Settings::default();
+        if let Ok(station) = std::env::var("CWX_QA_STATION") {
+            settings.station_short = station.clone();
+            settings.station_name = station;
+        }
+        // CWX_QA_HOME="lat,lon,zoom,Label" centres home graphics somewhere else (showcase renders).
+        if let Ok(home) = std::env::var("CWX_QA_HOME") {
+            let parts: Vec<&str> = home.splitn(4, ',').collect();
+            if let [lat, lon, zoom, label] = parts.as_slice() {
+                settings.home = crate::config::GeoView { lat: lat.trim().parse().unwrap(), lon: lon.trim().parse().unwrap(), zoom: zoom.trim().parse().unwrap() };
+                settings.home_label = label.trim().to_string();
+            }
+        }
+        let full = std::env::var_os("CWX_QA_FULL").is_some();
         let data = crate::data::WxSnapshot::default();
         // CWX_QA_LIVE=1: load the set graphics' live data (CPC, ENSO, ...) before rendering.
         if std::env::var_os("CWX_QA_LIVE").is_some() {
@@ -2145,7 +2164,8 @@ mod qa_keys {
         }
         for key in keys.split(',').map(str::trim).filter(|k| !k.is_empty()) {
             let Some(doc) = crate::gfx::templates::build_in(key, "modern") else { continue };
-            let pm = crate::program::render_graphic_mode(&doc, &settings, &data, 10_000., 960, 540, None, crate::gfx::check::PreviewData::Sample);
+            let (w, h) = if full { (doc.width, doc.height) } else { (960, 540) };
+            let pm = crate::program::render_graphic_mode(&doc, &settings, &data, 10_000., w, h, None, crate::gfx::check::PreviewData::Sample);
             pm.save_png(out.join(format!("{key}.png"))).unwrap();
         }
     }

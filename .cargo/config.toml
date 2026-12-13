@@ -1,0 +1,5 @@
+# Build the Microsoft C runtime into the Windows exe (static CRT), so the app starts on PCs
+# without the Visual C++ Redistributable ("VCRUNTIME140.dll was not found", first bug report,
+# v0.1.5). The installer is per-user (no admin), so it can't install the redistributable itself.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -60,7 +60,7 @@ fn near_flood(g: &RiverGauge, stage_ft: f64, rate: f64) -> bool {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RiverGauge {
     /// NWS location id, e.g. "JSPI3".
     pub lid: String,
@@ -200,14 +200,14 @@ pub async fn rivers(south: f64, north: f64, west: f64, east: f64) -> Result<Vec<
 }
 
 /// One hydrograph point.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StagePoint {
     /// Unix seconds.
     pub time: i64,
     pub stage: f64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Hydrograph {
     pub lid: String,
     pub observed: Vec<StagePoint>,

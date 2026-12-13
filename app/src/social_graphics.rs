@@ -939,7 +939,7 @@ pub async fn alert_job(pick: AlertPick, station: Station, home_fips: String, api
 // ------------------------------------------------------------------------- forecast ---
 
 /// One day card.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Day {
     pub label: String,
     pub date: NaiveDate,
@@ -1055,7 +1055,7 @@ pub async fn coverage_forecast(places: Vec<Place>) -> Result<Regional> {
 }
 
 /// One section of the NWS Tabular State Forecast (SFT): cities across part of the home state.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Regional {
     /// "SOUTHERN INDIANA"
     pub section: String,
@@ -1721,9 +1721,9 @@ mod tests {
             let day = NaiveDate::from_ymd_opt(2025, 3, 15).unwrap();
             let picks = past_alerts(&home.county_ugc, day, day).await.unwrap();
             let tor = picks.iter().find(|p| p.event == "Tornado Warning").expect("tornado warning in the archive").clone();
-            let station = Station { name: "Dubois County Weather".into(), region: "Dubois County, IN".into(), site: "dcweather.xyz".into(), logo: None, area: String::new() };
+            let station = Station { name: "Example Weather".into(), region: "Sample County".into(), site: "example.org".into(), logo: None, area: String::new() };
             for design in ALERT_DESIGNS {
-                let job = alert_job(tor.clone(), station.clone(), home.fips.clone(), "https://dcweather.xyz".into(), design.into(), None, lines_from_scene(&crate::map::scene::MapScene::default())).await.unwrap();
+                let job = alert_job(tor.clone(), station.clone(), home.fips.clone(), String::new(), design.into(), None, lines_from_scene(&crate::map::scene::MapScene::default())).await.unwrap();
                 std::fs::write(out.join(format!("past-tornado-{design}.png")), render(&job).unwrap()).unwrap();
             }
             let fc = past_forecast(&home, NaiveDate::from_ymd_opt(2025, 3, 14).unwrap()).await.unwrap();
@@ -1759,7 +1759,7 @@ mod tests {
         assert_eq!(b.get("cov6.d0.condition"), Some("No icon"));
         let doc = crate::gfx::templates::build("regional_outlook").expect("template");
         let px = crate::program::render_graphic_mode(&doc, &settings, &data, doc.intro_length() + 1.0, 1920, 1080, None, crate::gfx::check::PreviewData::Live);
-        let station = Station { name: "OpenWX".into(), region: "Dubois County, IN".into(), site: "dcweather.xyz".into(), logo: None, area: String::new() };
+        let station = Station { name: "OpenWX".into(), region: "Sample County".into(), site: "example.org".into(), logo: None, area: String::new() };
         let prefs = Prefs { forecast_scope: "coverage".into(), ..Default::default() };
         let job = forecast_job(&ForecastData { regional: Some(regional), headline: "Mild week".into(), ..Default::default() }, &station, &prefs, &[]);
         assert_eq!(job["title"], "OpenWX Regional Outlook");

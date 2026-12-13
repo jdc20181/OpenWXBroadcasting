@@ -93,7 +93,7 @@ pub fn checks(state: &AppState) -> Vec<Item> {
         )
     });
 
-    out.push(if state.output_window.is_some() {
+    out.push(if state.output_open() {
         item(Verdict::Good, "Output window", "Open")
     } else {
         item(Verdict::Check, "Output window", "Closed. Press F10 to open it")

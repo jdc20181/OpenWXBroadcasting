@@ -86,7 +86,7 @@ impl RibbonTab {
 // ---- Ribbon pieces ----------------------------------------------------------------------------
 
 /// Large ribbon button: icon over a short label.
-fn rbig(id: impl Into<ElementId>, icon: &'static str, text: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+pub(crate) fn rbig(id: impl Into<ElementId>, icon: &'static str, text: impl Into<SharedString>, active: bool) -> Stateful<Div> {
     let color = if active { CYAN } else { TEXT };
     div()
         .id(id)
@@ -111,8 +111,27 @@ fn rbig(id: impl Into<ElementId>, icon: &'static str, text: impl Into<SharedStri
         .when(active, |d| d.bg(ca(CYAN, 0.16)).border_1().border_color(ca(CYAN, 0.55)))
         .when(!active, |d| d.border_1().border_color(transparent_black()).hover(|s| s.bg(c(PANEL_2))))
         .child(ri(icon, 20., color))
-        // Two lines at most ("Dubois County Weather ▾" wrapped onto the group caption).
-        .child(div().w_full().line_clamp(2).child(text.into()))
+        // Two lines at most ("Dubois County Weather" wrapped onto the group caption). A label
+        // ending in " ▾" opens a menu: the Remix down arrow follows it (Remix icons only).
+        .child({
+            let (label, menu) = menu_label(text.into());
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .items_start()
+                .gap(px(1.))
+                .child(div().min_w_0().line_clamp(2).child(label))
+                .when(menu, |d| d.child(div().flex_shrink_0().pt(px(1.)).child(ri("arrow-down-s-line", 11., color))))
+        })
+}
+
+/// A button label ending in " ▾" (opens a menu): the label without it, and whether it had it.
+pub(crate) fn menu_label(text: SharedString) -> (SharedString, bool) {
+    match text.strip_suffix(" ▾").or_else(|| text.strip_suffix('▾')) {
+        Some(rest) => (SharedString::from(rest.trim_end().to_string()), true),
+        None => (text, false),
+    }
 }
 
 /// Small ribbon row with a checkbox.
@@ -195,11 +214,14 @@ fn rsmall(id: impl Into<ElementId>, icon: &'static str, text: impl Into<SharedSt
         .text_color(c(TEXT))
         .hover(|s| s.bg(c(PANEL_2)))
         .child(ri(icon, 14., MUTED))
-        .child(text.into())
+        .child({
+            let (label, menu) = menu_label(text.into());
+            div().flex().items_center().gap(px(1.)).child(label).when(menu, |d| d.child(ri("arrow-down-s-line", 12., MUTED)))
+        })
 }
 
 /// A ribbon group: its controls with the group's name underneath, and a divider.
-fn group(name: &'static str, body: impl IntoElement) -> Div {
+pub(crate) fn group(name: &'static str, body: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_col()
@@ -289,7 +311,7 @@ impl MapStudio {
                         .when(!open, |d| d.hover(|s| s.bg(ca(CYAN, 0.22))))
                         .child(div().w(px(18.)).flex_shrink_0())
                         .child(div().flex_1().child(label))
-                        .child(div().pl(px(16.)).text_color(c(DIM)).child("›"))
+                        .child(div().pl(px(16.)).child(ri("arrow-right-s-line", 13., DIM)))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             if *hovered && this.menu_sub != Some(i) {
                                 this.menu_sub = Some(i);
@@ -505,7 +527,7 @@ impl MapStudio {
                     check("Recent places", self.show_history, |this, cx| { this.show_history = !this.show_history; this.ribbon = RibbonTab::Home; cx.notify(); }),
                     MItem::Sep,
                     act("Refresh radar", "F5", |this, cx| this.app.update(cx, |s, cx| { s.refresh_radar(cx); cx.notify(); })),
-                    act("Clear map", "", |this, cx| this.clear_map(cx)),
+                    act("Reset map", "", |this, cx| this.clear_map(cx)),
                 ]
             }
             "mb-view" => vec![
@@ -544,7 +566,7 @@ impl MapStudio {
                 };
                 let mut out = tools(&[Tool::Pan]);
                 out.push(MItem::Sep);
-                out.push(sub("Draw", tools(&[Tool::Pen, Tool::Arrow, Tool::Circle, Tool::Area, Tool::Text, Tool::Marker, Tool::Ruler])));
+                out.push(sub("Draw", tools(&[Tool::Pen, Tool::Arrow, Tool::Circle, Tool::Box, Tool::Area, Tool::Text, Tool::Marker, Tool::Ruler])));
                 out.push(sub("Weather symbols", tools(&Tool::WEATHER)));
                 out.push(sub("Storm tools", tools(&[Tool::StormTrack, Tool::FreeTrack, Tool::Rings, Tool::Spotlight])));
                 out.push(MItem::Sep);
@@ -764,7 +786,7 @@ impl MapStudio {
                     .text_size(px(16.))
                     .text_color(c(TEXT))
                     .hover(|s| s.bg(c(BORDER)))
-                    .child(if right { "›" } else { "‹" })
+                    .child(ri(if right { "arrow-right-s-line" } else { "arrow-left-s-line" }, 16., TEXT))
                     .tooltip(move |_, cx| cx.new(|_| crate::ui::graphics_studio::TooltipText((if right { "More buttons" } else { "Back to the first buttons" }).into())).into())
                     .on_click(cx.listener(move |_, _, _, cx| {
                         let max = f32::from(h.max_offset().x);
@@ -912,7 +934,7 @@ impl MapStudio {
                 .child(rcheck("rb-legend", "Legend", l.show_legend).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, _| s.update_live(|m| m.show_legend = !m.show_legend)))))).into_any_element(),
             group("Map", div().flex().gap(px(2.))
                 .child(rbig("rb-refresh", "refresh-line", "Refresh radar", false).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| { s.refresh_radar(cx); cx.notify(); }))))
-                .child(rbig("rb-clear", "eraser-line", "Clear map", false).on_click(cx.listener(|this, _, _, cx| this.clear_map(cx))))).into_any_element(),
+                .child(rbig("rb-clear", "restart-line", "Reset map", false).on_click(cx.listener(|this, _, _, cx| this.clear_map(cx))))).into_any_element(),
             group("Export", div().flex().gap(px(2.))
                 .child(rbig("rb-png", "image-line", "Still PNG", false).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| { s.save_map_snapshot(); cx.notify(); }))))
                 .child(rbig("rb-gif", "film-line", "GIF", false).on_click(cx.listener(|this, _, _, cx| this.export_motion(true, cx))))
@@ -1244,6 +1266,7 @@ impl MapStudio {
                 .child(tb("rb-t-pen", Tool::Pen, "mark-pen-line", cx))
                 .child(tb("rb-t-arrow", Tool::Arrow, "arrow-right-up-line", cx))
                 .child(tb("rb-t-circle", Tool::Circle, "checkbox-blank-circle-line", cx))
+                .child(tb("rb-t-box", Tool::Box, "shape-line", cx))
                 .child(tb("rb-t-area", Tool::Area, "shape-2-line", cx))
                 .child(tb("rb-t-text", Tool::Text, "text", cx))
                 .child(tb("rb-t-marker", Tool::Marker, "map-pin-2-line", cx))

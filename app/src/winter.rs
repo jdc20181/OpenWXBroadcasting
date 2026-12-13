@@ -123,6 +123,16 @@ pub struct Zone {
     pub points: Vec<(f64, f64)>,
     /// Still being drawn (shown with its corners, not closed for good yet).
     pub open: bool,
+    /// "" = a free area through the corners; "box", "circle" or "arrow" from two points (box:
+    /// opposite corners, circle: centre and edge, arrow: tail and tip) (CWXB-228).
+    pub shape: String,
+}
+
+impl Zone {
+    /// Points needed before the shape is complete (a free area needs at least 3).
+    pub fn points_needed(&self) -> usize {
+        if self.shape.is_empty() { 3 } else { 2 }
+    }
 }
 
 /// Only the counties within `km` of a point (the home area), instead of whole states.
@@ -811,11 +821,11 @@ mod tests {
         assert!(m.zones_graphic(true, 0, None).is_none());
         let ring = vec![(-87.0, 38.0), (-86.0, 38.0), (-86.5, 39.0)];
         m.zones = vec![
-            Zone { label: "Flakes possible".into(), color: "#9FD8FF".into(), points: ring.clone(), open: false },
-            Zone { label: "Accumulation possible".into(), color: "#3F8FFF".into(), points: ring.clone(), open: false },
-            Zone { label: "Flakes possible".into(), color: "#9FD8FF".into(), points: ring.clone(), open: false },
+            Zone { label: "Flakes possible".into(), color: "#9FD8FF".into(), points: ring.clone(), open: false, shape: String::new() },
+            Zone { label: "Accumulation possible".into(), color: "#3F8FFF".into(), points: ring.clone(), open: false, shape: String::new() },
+            Zone { label: "Flakes possible".into(), color: "#9FD8FF".into(), points: ring.clone(), open: false, shape: String::new() },
             // Still being drawn: left out.
-            Zone { label: "Heavy".into(), color: "#000".into(), points: ring.clone(), open: true },
+            Zone { label: "Heavy".into(), color: "#000".into(), points: ring.clone(), open: true, shape: String::new() },
         ];
         let (key, ov) = m.zones_graphic(true, 1, None).unwrap();
         assert_eq!(key, "set_forecast_zones__tomorrow_state");

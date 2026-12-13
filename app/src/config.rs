@@ -172,6 +172,9 @@ pub struct Brand {
     /// The station's name for a day with a severe weather risk (`{{dayname}}` on the risk-day
     /// cards). Its own term, not another station's ("Alert Day" and the like).
     pub day_name: String,
+    /// Put a small "Made <day time>" stamp on every full-screen graphic, so a graphic shared
+    /// later shows when it was made (CWXB-235). Off by default.
+    pub made_stamp: bool,
 }
 
 /// Default risk-day name (Settings > Branding).
@@ -212,6 +215,7 @@ impl Default for Brand {
             kit_colors: Vec::new(),
             station_block: String::new(),
             day_name: DEFAULT_DAY_NAME.into(),
+            made_stamp: false,
         }
     }
 }
@@ -262,8 +266,27 @@ pub struct Sponsor {
     pub logo_media: Option<String>,
 }
 
+/// One Go Live destination. The stream is encoded once and the same data goes to every enabled
+/// destination. The stream key is a secret: it lives in the system credential store (Windows
+/// Credential Manager; `key` stays empty) and is only kept in `key` where there is none.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StreamDestination {
+    /// Stable id (also the credential store entry name).
+    pub id: String,
+    /// Preset id from `crate::stream_dest::PRESETS` ("youtube", "facebook", ..., "custom").
+    pub platform: String,
+    /// Shown in the destinations list, e.g. "YouTube (main channel)".
+    pub name: String,
+    /// rtmp:// or rtmps:// server address.
+    pub server: String,
+    pub enabled: bool,
+    /// Only used where there is no credential store (never logged or shown).
+    pub key: String,
+}
+
 /// Current settings layout version (see `Settings::migrate`).
-pub const SETTINGS_VERSION: u32 = 3;
+pub const SETTINGS_VERSION: u32 = 4;
 
 /// An extra spot watched for warnings besides home (a second town, a school, an event venue).
 /// Settings > Coverage area: the counties the station covers (like the website's Admin >
@@ -431,6 +454,43 @@ pub struct Settings {
     /// secret: never logged or shown in messages.
     pub stream_url: String,
     pub stream_key: String,
+    /// Go Live destinations (multi-stream). Replaces `stream_url` / `stream_key`, which are
+    /// moved into the first destination by the settings migration.
+    pub stream_destinations: Vec<StreamDestination>,
+    /// Program output size: "720p", "1080p", "1440p", "2160p" (4K) or "custom". Streaming,
+    /// recording and the Program window use it.
+    pub output_size: String,
+    pub output_custom_w: u32,
+    pub output_custom_h: u32,
+    /// Video encoder: "auto" (graphics card when available, else CPU), "hardware" or "software".
+    pub video_encoder: String,
+    /// Every switch to air (a cut) becomes a short dissolve, so viewers never see a hard jump.
+    /// Show scenes that ask for a Cut still cut. On by default.
+    pub soft_cuts: bool,
+    /// Put the Standby slide on Program when the app opens (it stays until you take something).
+    /// Off by default.
+    pub standby_on_start: bool,
+    /// Library graphic used as the Standby slide (empty = the built-in Starting Soon card).
+    pub standby_graphic: String,
+    /// Run Go Live and recordings in a separate on-air process (CWXB-219): the stream survives a
+    /// studio freeze, crash or restart. Off = everything in one process (troubleshooting).
+    pub process_isolation: bool,
+    /// CWXB-219 stage 5: each map renderer runs in its own map process, restarted if it crashes,
+    /// stalls or goes over its memory budget. Needs process isolation; applies at next start.
+    pub map_process: bool,
+    /// Load the model grid and the Futurecast loops (GFS, HRRR, NBM) for the home view in the
+    /// background after the first data refresh, so opening a model is instant.
+    pub model_prefetch: bool,
+    /// Presenter webcam box on Program (CWXB-188). Off by default.
+    pub webcam_on: bool,
+    /// Camera id (empty = the first camera).
+    pub webcam_device: String,
+    /// "top-left", "top-right", "bottom-left" or "bottom-right".
+    pub webcam_corner: String,
+    /// Box width as a share of the frame width (0.15 - 0.4).
+    pub webcam_size: f32,
+    /// "rounded", "square" or "circle".
+    pub webcam_shape: String,
     /// Go Live schedule: local date and time to start ("2026-12-06 19:00"; empty = none) and
     /// how long to stay live in minutes (0 = until stopped by hand).
     pub golive_schedule_at: String,
@@ -460,6 +520,16 @@ pub struct Settings {
     pub crawl_sponsor: bool,
     pub crawl_sponsor_every_minutes: u32,
     pub crawl_sponsor_seconds: u32,
+    /// No alerts: the crawl rotates the regional forecast and current conditions, and its label
+    /// box shows the station logo / `crawl_idle_label`. Always on in 24/7 mode; this turns it on
+    /// outside 24/7 mode too. Off by default.
+    pub crawl_idle_always: bool,
+    /// Label box text with no alerts (empty = the station's short name).
+    pub crawl_idle_label: String,
+    /// Show the station logo in the label box (when one is set) instead of the label.
+    pub crawl_idle_use_logo: bool,
+    /// Minutes each of forecast / conditions stays up before the other takes its turn.
+    pub crawl_idle_minutes: u32,
     /// On-map current conditions box: city (empty = home) and saved favourites "Name|lat|lon".
     pub conditions_city: String,
     pub conditions_lat: f64,
@@ -769,12 +839,37 @@ impl Settings {
             self.callout_compact = true;
             self.settings_version = 3;
         }
+        if self.settings_version < 4 {
+            // Multi-stream: the single Go Live server + key becomes the first stream destination.
+            if self.stream_destinations.is_empty() && !self.stream_key.trim().is_empty() {
+                let mut dest = crate::stream_dest::from_legacy(&self.stream_url, &self.stream_key);
+                if crate::stream_dest::store_key(&dest, &self.stream_key) {
+                    self.stream_key.clear();
+                } else {
+                    dest.key = std::mem::take(&mut self.stream_key);
+                }
+                self.stream_destinations.push(dest);
+            }
+            self.settings_version = 4;
+        }
         // Builds 1-3 pointed at a repository address that doesn't exist (OpenWX-Broadcasting) and
         // at GitHub's "latest" link, which skips the alpha prereleases. Read the repository instead.
         if self.update_feed.contains("/OpenWX-Broadcasting") || self.update_feed.trim().is_empty() {
             self.update_feed = crate::updater::DEFAULT_FEED.into();
         }
         self
+    }
+
+    /// Program output size in pixels (even numbers, as video encoders need).
+    pub fn output_dims(&self) -> (u32, u32) {
+        let (w, h) = match self.output_size.as_str() {
+            "720p" => (1280, 720),
+            "1440p" => (2560, 1440),
+            "2160p" => (3840, 2160),
+            "custom" => (self.output_custom_w.clamp(320, 7680), self.output_custom_h.clamp(180, 4320)),
+            _ => (FRAME_W, FRAME_H),
+        };
+        (w & !1, h & !1)
     }
 }
 
@@ -860,6 +955,22 @@ impl Default for Settings {
             obs_password: String::new(),
             stream_url: crate::golive::FACEBOOK_URL.into(),
             stream_key: String::new(),
+            stream_destinations: Vec::new(),
+            output_size: "1080p".into(),
+            output_custom_w: 1920,
+            output_custom_h: 1080,
+            video_encoder: "auto".into(),
+            soft_cuts: true,
+            standby_on_start: false,
+            standby_graphic: String::new(),
+            process_isolation: true,
+            map_process: true,
+            model_prefetch: true,
+            webcam_on: false,
+            webcam_device: String::new(),
+            webcam_corner: "bottom-right".into(),
+            webcam_size: 0.25,
+            webcam_shape: "rounded".into(),
             golive_schedule_at: String::new(),
             golive_schedule_minutes: 0,
             golive_auto_severe: false,
@@ -875,6 +986,10 @@ impl Default for Settings {
             crawl_sponsor: false,
             crawl_sponsor_every_minutes: 3,
             crawl_sponsor_seconds: 12,
+            crawl_idle_always: false,
+            crawl_idle_label: String::new(),
+            crawl_idle_use_logo: true,
+            crawl_idle_minutes: 2,
             conditions_city: String::new(),
             conditions_lat: 0.0,
             conditions_lon: 0.0,

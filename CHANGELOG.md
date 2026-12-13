@@ -2,6 +2,106 @@
 
 ## Unreleased
 
+## v0.1.6 build 121220261 · December 12, 2026 · alpha
+
+### New
+
+- **Your broadcast keeps going if the studio has a problem:** Program, Go Live and recordings
+  now run separately from the editing studio. If the studio freezes, crashes or is closed, the
+  Program window, the stream and the recording keep playing (clock, crawl and graphics included),
+  and the studio reconnects when it comes back. A recording is always saved, never left broken.
+  This is on by default and can be turned off in Settings > On-air & output.
+- **Radar CC and ZDR:** single-site radar has two new dual-pol products. Correlation Coefficient
+  shows the tornado debris signature (a low-CC spot inside a rotation couplet); Differential
+  Reflectivity helps tell big raindrops from hail. Each has its own legend and updates every two
+  minutes. Find them in the Single site product list or in Data Discovery.
+- **"When will it arrive?" maps:** two new graphics show, county by county, when the forecast
+  model brings snow (or the change to snow) or rain, in three time windows like "7A-12P", with a
+  calendar date and the model named. They update with each new model run.
+- **Draw boxes, circles and arrows:** Winter Studio can now draw boxes, circles and labelled
+  arrows on a map as well as free-form areas, and Map Studio has a new Box tool next to Circle
+  and Arrow.
+- **Severe & Winter in one place:** the Severe Center and Winter Studio now share one tab, with
+  Severe Weather and Winter Weather tabs inside it.
+- **Winter Studio toolbar:** Winter Studio has a toolbar like Map Studio's, with painting,
+  drawing, model and output tools one click away.
+- **See the model while you make a winter map:** Winter Studio's "Show model beside" plays a
+  forecast model (snowfall, ice or simulated radar) next to your map, over the same counties.
+- **Type a county's snow amount:** in Winter Studio, type an amount like 4.5 and click counties
+  to set exactly that instead of picking a legend band.
+- **Calendar date badge:** add a calendar-page badge to any graphic (Graphics Studio > Add >
+  Date badge) so viewers know which day it's for: today, tomorrow, a few days out, a weekday or a
+  date, with an optional "Made Sat 1:01 PM" line. Settings > Branding can also show when every
+  full-screen graphic was made.
+- **Models open instantly:** the app now loads the GFS, HRRR and NBM forecast models for your
+  area in the background after start-up and keeps them up to date, so opening a model no longer
+  means waiting. A new **Reload model data** button in Map Studio's model timeline gets fresh
+  data right away, and Settings > Weather can turn background loading off.
+- **Smoother and steadier:** model downloads, video exports and the maps now run in the
+  background without slowing Program, and the app recovers on its own if one of them stops
+  responding.
+- **Live tab** (Ctrl+8): Go Live and Record with their status, every destination, output size
+  and video quality, stream music, the presenter webcam, 24/7 mode and OBS, all in one place.
+- **Show tab ribbon:** Run, Scene, Outputs, Captions, Schedule and Automation tabs; TAKE, Live
+  map, Standby, Black and 24/7 in Run; only the chosen tab's panel under the preview; one
+  transport row; a scene strip that opens up with scene names when the pointer is over it.
+- **Hold map until Take** (optional, off by default): map edits wait off air until Send map to
+  air, which puts them on Program with a dissolve.
+- **Soft cuts:** cuts to air become a short dissolve (show scenes set to Cut still cut).
+- **Standby slide** (optional): a title card on Program until the next take, from the Show tab
+  or when the app opens.
+- **Go Live to several platforms at once:** add YouTube, Facebook, Twitch, Kick, X, LinkedIn,
+  Trovo, Rumble or any RTMP / RTMPS server (paste the server and key, like in OBS) and switch
+  each on or off. Extra platforms use more upload speed but no extra computer power. Each one
+  shows Live / Reconnecting / Failed, reconnects on its own, and one failing never stops the
+  others. Stream keys are stored securely and never shown again. Your existing Go Live settings
+  become the first destination automatically.
+- **Faster streaming and recording (Windows):** Go Live and recordings use your graphics card
+  (NVIDIA, Intel or AMD) when it can, which leaves more power for the rest of the app.
+- **Output size, up to 4K:** 720p, 1080p, 1440p, 4K or a custom size for the Program window, Go
+  Live and recordings. The Program window opens with its picture at exactly that size (press S
+  to fit it again), so window capture in OBS gets every pixel.
+- **24/7 mode** (Show tab): loops the show unattended; warnings break in and the show carries on
+  after; a show that stops starts again, and a Go Live stream that drops is started again. Never
+  turns on by itself.
+- **The crawl with no alerts:** in 24/7 mode (or always, if turned on) the crawl takes turns
+  showing the regional forecast and current conditions, with the station logo or a custom label
+  in place of "WEATHER ALERTS". Sponsors keep rotating; an alert takes over at once.
+- **Presenter webcam (Windows):** a camera box in a corner of Program, the stream and
+  recordings: camera, corner, size and rounded / square / circle. Off by default.
+- **Rain, snow or mix with a chance:** town plates read "RAIN 40%" from the National Weather
+  Service's hourly chance of precipitation for each town.
+- **Quick actions:** a row of buttons at the top of the map's right-click menu and the Map Studio
+  side panel: clear the warning call-out, clear drawings, clear all storm tracks, refresh radar,
+  and center here (menu) or reset the map (panel). The right-click menu also has Zoom in here,
+  Copy coordinates and Reset map.
+
+### Fixed
+
+- **The app now starts on every Windows PC:** on some computers OpenWX wouldn't open and showed
+  "VCRUNTIME140.dll was not found". Everything the app needs is now included, so there's nothing
+  extra to install.
+
+- **Model loops show the date:** the on-air time box on a model or forecast map now always shows
+  the day and date ("Fri Dec 12 7:00 PM"), and so do comparison-panel headers. Before, loops up to
+  7 days showed only the weekday, so a 2- or 3-day loop repeated the same weekday and time and
+  viewers couldn't tell which point they were seeing.
+- **Window positions are remembered correctly:** the studio and the Program window no longer
+  overwrite each other's saved positions.
+
+- **Call-outs are easy to read on every warning colour:** the small Type / Until box is now a
+  dark box trimmed in the warning's colour, and titles always use readable text.
+- **Website connection:** the optional website connection stays off until you enter your own
+  address.
+- **Linux AppImage is back:** the Linux AppImage download is available again.
+- **Radar loads right away:** radar no longer waits for slower weather feeds, at start-up or on
+  refresh. Before, it could take up to 40 seconds to show.
+- **Old storm tracks clean themselves up:** a storm track leaves the map when its warning ends
+  or after 3 hours without an update, so old tracks no longer come back when the app opens.
+- **Reset map** (was "Clear map") keeps the show going: it clears drawings, storm tracks and extra
+  layers only; the alert crawl and other overlay graphics, the sponsor and conditions boxes and
+  where you dragged the on-air items stay.
+
 ## v0.1.5 build 120820261 · December 8, 2026 · alpha
 
 ### New

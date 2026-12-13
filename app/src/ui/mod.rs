@@ -2,6 +2,8 @@
 
 pub mod about;
 pub mod bug_report;
+pub mod destinations;
+pub mod live_tab;
 pub mod community_board;
 pub mod data_discovery;
 pub mod desk;

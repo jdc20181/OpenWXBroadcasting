@@ -1026,6 +1026,15 @@ pub fn extend(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
             b.set(&format!("timing.band{}", i + 1), &text);
         }
     }
+    // Model arrival maps (CWXB-233): the three windows, the model and the first window's day.
+    for (key, snow) in [("precip", false), ("snow", true)] {
+        let info = crate::gfx::riskmap::arrival_info(snow).unwrap_or_default();
+        for (i, label) in info.labels.iter().enumerate() {
+            b.set(&format!("arrival.{key}.band{}", i + 1), if label.is_empty() { "--" } else { label });
+        }
+        b.set(&format!("arrival.{key}.model"), if info.model.is_empty() { "--" } else { info.model });
+        b.set(&format!("arrival.{key}.date"), &info.date);
+    }
     threat_summaries(b, data, settings);
     travel_bindings(b, data, settings);
     model_agreement(b);

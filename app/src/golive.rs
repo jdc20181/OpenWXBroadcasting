@@ -1,17 +1,16 @@
-//! Go Live: stream the Program output straight to Facebook Live (or any RTMP/RTMPS server, e.g.
-//! YouTube) with a stream key, without OBS.
+//! Go Live: stream the Program output straight to YouTube, Facebook, Twitch, Kick, X, LinkedIn,
+//! any custom RTMP / RTMPS server, or several of them at once, without OBS (CWXB-206 / 207).
 //!
-//! Picture: the Program bus, H.264 (OpenH264, as recordings use), 1080p, about 4.5 Mbps, a
-//! keyframe every 2 seconds. Sound: a silent AAC track only, so no microphone or computer audio
-//! is ever sent (platforms require an audio track). Sent with an RTMP client (rml_rtmp) over
-//! TLS (rustls) for rtmps:// addresses. The stream key is never written to logs or messages.
+//! Program is scaled to the output size (Settings > Output size, up to 4K) and encoded ONCE: on
+//! the graphics card when it has an H.264 encoder, else on the CPU (`video_encode`). The same
+//! packets go to every enabled destination (`stream_out::Hub`), each with its own connection and
+//! automatic reconnect (`stream_dest`). Sound: the stream music, or silence (platforms require an
+//! audio track); no microphone or computer audio is ever sent. Stream keys are never logged.
 
 use std::{
-    io::{ErrorKind, Read, Write},
-    net::{TcpStream, ToSocketAddrs},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError},
+        mpsc::{self, Receiver},
         Arc, Mutex,
     },
     thread::JoinHandle,
@@ -19,83 +18,171 @@ use std::{
 };
 
 use anyhow::{anyhow, Context as _, Result};
-use bytes::Bytes;
-use rml_rtmp::{
-    handshake::{Handshake, HandshakeProcessResult, PeerType},
-    sessions::{ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType, StreamMetadata},
-    time::RtmpTimestamp,
-};
 
 use crate::program::{Compositor, RecordFrame};
+use crate::stream_dest::{DestState, DestStatus, Sender};
+use crate::stream_out::{EncoderOptions, Hub, StreamInfo};
 
-/// Facebook Live's server address (Settings > Output > Stream server URL default).
+/// Facebook Live's server address (the Facebook preset).
 pub const FACEBOOK_URL: &str = "rtmps://live-api-s.facebook.com:443/rtmp/";
-const VIDEO_BPS: u32 = 4_500_000;
 
-/// Where a stream stands (read by the title bar).
+/// Where the whole stream stands (read by the title bar).
 #[derive(Clone, Debug, Default)]
 pub struct LiveStatus {
-    /// Publishing accepted by the server: frames are going out.
+    /// At least one destination is live.
     pub live: bool,
     /// Why it stopped, if it stopped on its own.
     pub error: Option<String>,
+    /// Nothing is going out any more (the encoder stopped, or every destination failed).
     pub ended: bool,
 }
 
 pub struct LiveStream {
     pub started: Instant,
-    pub status: Arc<Mutex<LiveStatus>>,
+    pub info: StreamInfo,
+    /// "Graphics card" or "CPU (OpenH264)".
+    pub encoder: &'static str,
+    hub: Arc<Hub>,
+    senders: Vec<Sender>,
+    encoder_error: Arc<Mutex<Option<String>>>,
+    encoder_done: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl LiveStream {
-    /// Connect and start sending Program to `url` + `key`.
-    pub fn start(compositor: &Compositor, url: &str, key: &str, fps: u32) -> Result<Self> {
-        let key = key.trim().to_string();
-        if key.is_empty() {
-            return Err(anyhow!("add your stream key in Settings > Output first"));
+    /// Start streaming Program to every enabled destination in Settings.
+    pub fn start(compositor: &Compositor, settings: &crate::config::Settings) -> Result<Self> {
+        let fps = crate::program::output_fps_whole(settings.output_fps);
+        let (w, h) = settings.output_dims();
+        let mut dests = Vec::new();
+        let mut missing = Vec::new();
+        for d in settings.stream_destinations.iter().filter(|d| d.enabled) {
+            match crate::stream_dest::load_key(d) {
+                Some(key) if !d.server.trim().is_empty() => dests.push((d.clone(), key)),
+                Some(_) => missing.push(format!("{} has no server address", d.name)),
+                None => missing.push(format!("{} has no stream key", d.name)),
+            }
         }
-        let target = Target::parse(url.trim())?;
+        if dests.is_empty() {
+            return Err(anyhow!(if missing.is_empty() {
+                "add a destination in the Live tab first (YouTube, Facebook, Twitch, …)".to_string()
+            } else {
+                missing.join("; ")
+            }));
+        }
+        for m in &missing {
+            log::warn!("go live: skipped: {m}");
+        }
         let (tx, rx) = mpsc::sync_channel::<RecordFrame>(4);
-        let status = Arc::new(Mutex::new(LiveStatus::default()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (st, sp) = (status.clone(), stop.clone());
-        let fps = fps.clamp(15, 60);
-        let handle = std::thread::Builder::new()
-            .name("go-live".into())
-            .spawn(move || {
-                let result = run(&target, &key, fps, rx, &st, &sp);
-                if let Ok(mut s) = st.lock() {
-                    s.live = false;
-                    s.ended = true;
-                    if let Err(e) = result {
-                        if !sp.load(Ordering::Relaxed) {
-                            // Never show the key, whatever the error text holds.
-                            s.error = Some(e.to_string().replace(&key, "<stream key>"));
-                        }
-                    }
-                }
-            })
-            .context("start the stream")?;
+        let opts = EncoderOptions { width: w, height: h, fps, encoder: settings.video_encoder.clone() };
+        let stream = Self::start_with(rx, opts, &dests)?;
         compositor.set_streamer(Some(tx));
-        Ok(Self { started: Instant::now(), status, stop, handle: Some(handle) })
+        Ok(stream)
     }
 
-    /// Stop streaming (the server ends the live video a short while later).
+    /// The encoder and senders, fed by `rx` (Program frames). Waits until the encoder is ready.
+    pub fn start_with(rx: Receiver<RecordFrame>, opts: EncoderOptions, dests: &[(crate::config::StreamDestination, String)]) -> Result<Self> {
+        let hub = Arc::new(Hub::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let started: Arc<Mutex<Option<Result<&'static str, String>>>> = Arc::new(Mutex::new(None));
+        let encoder_error = Arc::new(Mutex::new(None));
+        let encoder_done = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let (hub, stop, started, err, done) = (hub.clone(), stop.clone(), started.clone(), encoder_error.clone(), encoder_done.clone());
+            std::thread::Builder::new()
+                .name("go-live-encoder".into())
+                .spawn(move || {
+                    if let Err(e) = crate::stream_out::run_encoder(opts, rx, &hub, &stop, &started) {
+                        if !stop.load(Ordering::Relaxed) {
+                            log::warn!("go live encoder stopped: {e}");
+                            if let Ok(mut s) = err.lock() {
+                                *s = Some(e.to_string());
+                            }
+                        }
+                    }
+                    done.store(true, Ordering::Relaxed);
+                })
+                .context("start the stream encoder")?
+        };
+        // The encoder opens in well under a second; a missing graphics card encoder is reported
+        // here rather than as a dead stream.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let encoder = loop {
+            if let Some(r) = started.lock().ok().and_then(|s| s.clone()) {
+                break r.map_err(|e| anyhow!(e))?;
+            }
+            if Instant::now() > deadline || encoder_done.load(Ordering::Relaxed) {
+                stop.store(true, Ordering::Relaxed);
+                return Err(anyhow!("the video encoder didn't start"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut senders = Vec::new();
+        for (d, key) in dests {
+            match Sender::start(d, key.clone(), hub.clone(), stop.clone()) {
+                Ok(s) => senders.push(s),
+                Err(e) => log::warn!("go live: {}: {}", d.name, e.to_string().replace(key.as_str(), "<stream key>")),
+            }
+        }
+        if senders.is_empty() {
+            stop.store(true, Ordering::Relaxed);
+            return Err(anyhow!("none of the destinations has a valid server address (rtmp:// or rtmps://)"));
+        }
+        let info = hub.info();
+        Ok(Self { started: Instant::now(), info, encoder, hub, senders, encoder_error, encoder_done, stop, handle: Some(handle) })
+    }
+
+    /// Stop streaming (the platforms end the live video a short while later).
     pub fn stop(mut self, compositor: &Compositor) {
-        self.stop.store(true, Ordering::Relaxed);
         compositor.set_streamer(None);
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for s in self.senders.drain(..) {
+            s.detach();
+        }
         if let Some(h) = self.handle.take() {
-            // The sender thread notices within a frame; don't hold the UI if the network hangs.
+            // Threads notice within a frame; never hold the UI if the network hangs.
             std::thread::spawn(move || {
                 let _ = h.join();
             });
         }
     }
 
+    /// Each destination's state, for the Live tab.
+    pub fn destinations(&self) -> Vec<DestStatus> {
+        self.senders.iter().map(|s| s.status()).collect()
+    }
+
+    /// True when a YouTube destination is live (the app's LIVE card links to YouTube).
+    pub fn youtube_live(&self) -> bool {
+        self.destinations().iter().any(|d| d.platform == "youtube" && d.state == DestState::Live)
+    }
+
     pub fn status(&self) -> LiveStatus {
-        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+        let dests = self.destinations();
+        let live = dests.iter().any(|d| d.state == DestState::Live);
+        let encoder_error = self.encoder_error.lock().ok().and_then(|e| e.clone());
+        let all_failed = !dests.is_empty() && dests.iter().all(|d| d.state == DestState::Failed);
+        let ended = self.encoder_done.load(Ordering::Relaxed) || all_failed;
+        let error = encoder_error.or_else(|| {
+            all_failed.then(|| dests.iter().filter_map(|d| d.error.as_ref().map(|e| format!("{}: {e}", d.name))).collect::<Vec<_>>().join("; "))
+        });
+        LiveStatus { live, error, ended }
+    }
+
+    /// Destinations connected right now.
+    pub fn live_count(&self) -> usize {
+        self.hub.subscribers()
+    }
+}
+
+impl Drop for LiveStream {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -114,353 +201,14 @@ pub fn parse_schedule(text: &str) -> Option<chrono::DateTime<chrono::Local>> {
         .and_then(|n| n.and_local_timezone(chrono::Local).earliest())
 }
 
-struct Target {
-    tls: bool,
-    host: String,
-    port: u16,
-    app: String,
-    tc_url: String,
-}
-
-impl Target {
-    /// "rtmps://live-api-s.facebook.com:443/rtmp/" → host, port, app "rtmp".
-    fn parse(url: &str) -> Result<Self> {
-        let (tls, rest) = if let Some(r) = url.strip_prefix("rtmps://") {
-            (true, r)
-        } else if let Some(r) = url.strip_prefix("rtmp://") {
-            (false, r)
-        } else {
-            return Err(anyhow!("the stream server URL must start with rtmps:// or rtmp://"));
-        };
-        let (hostport, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let (host, port) = match hostport.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p.parse::<u16>().context("stream server port")?),
-            None => (hostport.to_string(), if tls { 443 } else { 1935 }),
-        };
-        let app = path.trim_matches('/').to_string();
-        if host.is_empty() || app.is_empty() {
-            return Err(anyhow!("the stream server URL looks incomplete (expected e.g. {FACEBOOK_URL})"));
-        }
-        Ok(Self { tls, host, port, app, tc_url: url.trim_end_matches('/').to_string() })
-    }
-}
-
-/// TCP or TLS-over-TCP, both blocking with a short read timeout so the send loop can poll.
-enum Conn {
-    Plain(TcpStream),
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
-}
-
-impl Conn {
-    fn open(t: &Target) -> Result<Self> {
-        let addr = (t.host.as_str(), t.port).to_socket_addrs()?.next().ok_or_else(|| anyhow!("can't find {}", t.host))?;
-        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).with_context(|| format!("can't reach {}", t.host))?;
-        tcp.set_nodelay(true)?;
-        tcp.set_write_timeout(Some(Duration::from_secs(10)))?;
-        if !t.tls {
-            return Ok(Conn::Plain(tcp));
-        }
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
-            let _ = roots.add(cert);
-        }
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let name = rustls::pki_types::ServerName::try_from(t.host.clone())?;
-        let conn = rustls::ClientConnection::new(Arc::new(config), name)?;
-        Ok(Conn::Tls(Box::new(rustls::StreamOwned::new(conn, tcp))))
-    }
-
-    fn tcp(&self) -> &TcpStream {
-        match self {
-            Conn::Plain(s) => s,
-            Conn::Tls(s) => s.get_ref(),
-        }
-    }
-
-    fn send(&mut self, bytes: &[u8]) -> Result<()> {
-        match self {
-            Conn::Plain(s) => s.write_all(bytes)?,
-            Conn::Tls(s) => {
-                s.write_all(bytes)?;
-                s.flush()?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Whatever the server has sent, waiting at most `wait`.
-    fn poll(&mut self, wait: Duration) -> Result<Vec<u8>> {
-        self.tcp().set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
-        let mut buf = [0u8; 16 * 1024];
-        let n = match self {
-            Conn::Plain(s) => s.read(&mut buf),
-            Conn::Tls(s) => s.read(&mut buf),
-        };
-        match n {
-            Ok(0) => Err(anyhow!("the stream server closed the connection")),
-            Ok(n) => Ok(buf[..n].to_vec()),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(Vec::new()),
-            Err(e) => Err(e.into()),
-        }
-    }
-}
-
-fn send_results(conn: &mut Conn, results: Vec<ClientSessionResult>, events: &mut Vec<ClientSessionEvent>) -> Result<()> {
-    for r in results {
-        match r {
-            ClientSessionResult::OutboundResponse(p) => conn.send(&p.bytes)?,
-            ClientSessionResult::RaisedEvent(e) => events.push(e),
-            ClientSessionResult::UnhandleableMessageReceived(_) => {}
-        }
-    }
-    Ok(())
-}
-
-fn run(t: &Target, key: &str, fps: u32, rx: Receiver<RecordFrame>, status: &Mutex<LiveStatus>, stop: &AtomicBool) -> Result<()> {
-    let mut conn = Conn::open(t)?;
-
-    // RTMP handshake.
-    let mut hs = Handshake::new(PeerType::Client);
-    conn.send(&hs.generate_outbound_p0_and_p1().map_err(|e| anyhow!("handshake: {e:?}"))?)?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let leftover = loop {
-        if Instant::now() > deadline || stop.load(Ordering::Relaxed) {
-            return Err(anyhow!("the stream server didn't answer the RTMP handshake"));
-        }
-        let input = conn.poll(Duration::from_millis(200))?;
-        if input.is_empty() {
-            continue;
-        }
-        match hs.process_bytes(&input).map_err(|e| anyhow!("handshake: {e:?}"))? {
-            HandshakeProcessResult::InProgress { response_bytes } => conn.send(&response_bytes)?,
-            HandshakeProcessResult::Completed { response_bytes, remaining_bytes } => {
-                conn.send(&response_bytes)?;
-                break remaining_bytes;
-            }
-        }
-    };
-
-    // Connect to the app, then ask to publish with the key.
-    let mut config = ClientSessionConfig::new();
-    config.tc_url = Some(t.tc_url.clone());
-    let (mut session, initial) = ClientSession::new(config).map_err(|e| anyhow!("RTMP session: {e:?}"))?;
-    let mut events = Vec::new();
-    send_results(&mut conn, initial, &mut events)?;
-    let r = session.request_connection(t.app.clone()).map_err(|e| anyhow!("RTMP connect: {e:?}"))?;
-    send_results(&mut conn, vec![r], &mut events)?;
-    if !leftover.is_empty() {
-        let r = session.handle_input(&leftover).map_err(|e| anyhow!("RTMP: {e:?}"))?;
-        send_results(&mut conn, r, &mut events)?;
-    }
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut publishing = false;
-    while !publishing {
-        if Instant::now() > deadline || stop.load(Ordering::Relaxed) {
-            return Err(anyhow!("the stream server didn't accept the stream (check the stream key and server URL)"));
-        }
-        for e in events.drain(..).collect::<Vec<_>>() {
-            match e {
-                ClientSessionEvent::ConnectionRequestAccepted => {
-                    let r = session.request_publishing(key.to_string(), PublishRequestType::Live).map_err(|e| anyhow!("RTMP publish: {e:?}"))?;
-                    send_results(&mut conn, vec![r], &mut events)?;
-                }
-                ClientSessionEvent::ConnectionRequestRejected { description } => return Err(anyhow!("the stream server refused the connection: {description}")),
-                ClientSessionEvent::PublishRequestAccepted => publishing = true,
-                _ => {}
-            }
-        }
-        if publishing {
-            break;
-        }
-        let input = conn.poll(Duration::from_millis(200))?;
-        if !input.is_empty() {
-            let r = session.handle_input(&input).map_err(|e| anyhow!("RTMP: {e:?}"))?;
-            send_results(&mut conn, r, &mut events)?;
-        }
-    }
-
-    // Stream music: Windows' AAC encoder (stereo) carries the music, or silence while the music
-    // is off, so the On-Air controls can switch it any time. Without the encoder: the silent
-    // mono track as before.
-    let mut music = match crate::stream_music::AacEncoder::new() {
-        Ok(enc) => Some((enc, crate::stream_music::Player::default())),
-        Err(e) => {
-            log::warn!("go live: AAC encoder unavailable, silent audio only ({e})");
-            None
-        }
-    };
-    let mut meta = StreamMetadata::new();
-    meta.video_width = Some(crate::config::FRAME_W);
-    meta.video_height = Some(crate::config::FRAME_H);
-    meta.video_codec_id = Some(7);
-    meta.video_frame_rate = Some(fps as f32);
-    meta.video_bitrate_kbps = Some(VIDEO_BPS / 1000);
-    meta.audio_codec_id = Some(10);
-    meta.audio_bitrate_kbps = Some(if music.is_some() { 128 } else { 32 });
-    meta.audio_sample_rate = Some(48_000);
-    meta.audio_channels = Some(if music.is_some() { 2 } else { 1 });
-    meta.audio_is_stereo = Some(music.is_some());
-    meta.encoder = Some("OpenWX Broadcasting".into());
-    let r = session.publish_metadata(&meta).map_err(|e| anyhow!("RTMP metadata: {e:?}"))?;
-    send_results(&mut conn, vec![r], &mut events)?;
-    if let Ok(mut s) = status.lock() {
-        s.live = true;
-    }
-    log::info!("go live: publishing to {} ({}x{} @ {fps} fps, silent audio)", t.tc_url, crate::config::FRAME_W, crate::config::FRAME_H);
-
-    // Encoder.
-    use openh264::{
-        encoder::{BitRate, Encoder, EncoderConfig, FrameRate},
-        formats::{RgbaSliceU8, YUVBuffer},
-        OpenH264API,
-    };
-    let enc_config = EncoderConfig::new().bitrate(BitRate::from_bps(VIDEO_BPS)).max_frame_rate(FrameRate::from_hz(fps as f32));
-    let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), enc_config).map_err(|e| anyhow!("H.264 encoder: {e}"))?;
-
-    // Silent mono AAC-LC, 48 kHz: AudioSpecificConfig and one silent raw frame (1024 samples).
-    const AAC_CONFIG: [u8; 2] = [0x11, 0x88];
-    const AAC_SILENT: [u8; 6] = [0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C];
-    let audio_frame_ms = 1024.0 * 1000.0 / 48_000.0;
-
-    let started = Instant::now();
-    let frame_time = Duration::from_secs_f64(1.0 / fps as f64);
-    let mut next = Instant::now();
-    let mut latest: Option<RecordFrame> = None;
-    let mut sent_header = false;
-    let mut audio_header = false;
-    let mut audio_ms = 0.0f64;
-    let mut audio_out_ms = 0.0f64;
-    let mut last_key = Instant::now() - Duration::from_secs(10);
-
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        // Newest Program picture (Program only sends changes; a still picture repeats here).
-        let wait = next.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(wait) {
-            Ok(f) => {
-                latest = Some(f);
-                while let Ok(f) = rx.try_recv() {
-                    latest = Some(f);
-                }
-                if Instant::now() < next {
-                    continue;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
-        }
-        next += frame_time;
-        if Instant::now() > next + frame_time * 4 {
-            // Fell behind (slow PC): skip ahead instead of bursting.
-            next = Instant::now() + frame_time;
-        }
-        let Some(frame) = latest.as_ref() else { continue };
-        let ts = started.elapsed().as_millis() as u32;
-
-        // Server traffic (acks, pings): read without waiting.
-        let input = conn.poll(Duration::from_millis(1))?;
-        if !input.is_empty() {
-            let r = session.handle_input(&input).map_err(|e| anyhow!("RTMP: {e:?}"))?;
-            send_results(&mut conn, r, &mut events)?;
-            events.clear();
-        }
-
-        if last_key.elapsed() >= Duration::from_secs(2) {
-            encoder.force_intra_frame();
-            last_key = Instant::now();
-        }
-        let yuv = YUVBuffer::from_rgb8_source(RgbaSliceU8::new(&frame.rgba, (frame.width as usize, frame.height as usize)));
-        let annex_b = encoder.encode(&yuv).map_err(|e| anyhow!("encode frame: {e}"))?.to_vec();
-        let (mut sps, mut pps, mut nalus, mut key_frame) = (None, None, Vec::new(), false);
-        for nal in openh264::nal_units(&annex_b) {
-            let nal = strip_start_code(nal);
-            if nal.is_empty() {
-                continue;
-            }
-            match nal[0] & 0x1F {
-                7 => sps = Some(nal.to_vec()),
-                8 => pps = Some(nal.to_vec()),
-                kind => {
-                    key_frame |= kind == 5;
-                    nalus.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                    nalus.extend_from_slice(nal);
-                }
-            }
-        }
-        if let (Some(sps), Some(pps)) = (&sps, &pps) {
-            if !sent_header && sps.len() >= 4 {
-                // AVCDecoderConfigurationRecord.
-                let mut body = vec![0x17, 0x00, 0, 0, 0, 0x01, sps[1], sps[2], sps[3], 0xFF, 0xE1];
-                body.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-                body.extend_from_slice(sps);
-                body.push(0x01);
-                body.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-                body.extend_from_slice(pps);
-                let r = session.publish_video_data(Bytes::from(body), RtmpTimestamp::new(ts), false).map_err(|e| anyhow!("RTMP video: {e:?}"))?;
-                send_results(&mut conn, vec![r], &mut events)?;
-                sent_header = true;
-            }
-        }
-        if !sent_header || nalus.is_empty() {
-            continue;
-        }
-        let mut body = vec![if key_frame { 0x17 } else { 0x27 }, 0x01, 0, 0, 0];
-        body.extend_from_slice(&nalus);
-        let r = session.publish_video_data(Bytes::from(body), RtmpTimestamp::new(ts), !key_frame).map_err(|e| anyhow!("RTMP video: {e:?}"))?;
-        send_results(&mut conn, vec![r], &mut events)?;
-
-        // Audio up to the video's time: music (or silence) through the encoder, else the silent
-        // mono track.
-        let config = if music.is_some() { crate::stream_music::AAC_STEREO_CONFIG } else { AAC_CONFIG };
-        if !audio_header {
-            let r = session.publish_audio_data(Bytes::from(vec![0xAF, 0x00, config[0], config[1]]), RtmpTimestamp::new(ts), false).map_err(|e| anyhow!("RTMP audio: {e:?}"))?;
-            send_results(&mut conn, vec![r], &mut events)?;
-            audio_header = true;
-            audio_ms = ts as f64;
-            audio_out_ms = audio_ms;
-        }
-        if let Some((enc, player)) = music.as_mut() {
-            while audio_ms <= ts as f64 {
-                let frames = enc.encode(&player.next_block()).map_err(|e| anyhow!("AAC encoder: {e}"))?;
-                for frame in frames {
-                    let mut body = vec![0xAF, 0x01];
-                    body.extend_from_slice(&frame);
-                    let r = session.publish_audio_data(Bytes::from(body), RtmpTimestamp::new(audio_out_ms as u32), true).map_err(|e| anyhow!("RTMP audio: {e:?}"))?;
-                    send_results(&mut conn, vec![r], &mut events)?;
-                    audio_out_ms += audio_frame_ms;
-                }
-                audio_ms += audio_frame_ms;
-            }
-            continue;
-        }
-        while audio_ms <= ts as f64 {
-            let mut body = vec![0xAF, 0x01];
-            body.extend_from_slice(&AAC_SILENT);
-            let r = session.publish_audio_data(Bytes::from(body), RtmpTimestamp::new(audio_ms as u32), true).map_err(|e| anyhow!("RTMP audio: {e:?}"))?;
-            send_results(&mut conn, vec![r], &mut events)?;
-            audio_ms += audio_frame_ms;
-        }
-    }
-}
-
-fn strip_start_code(nal: &[u8]) -> &[u8] {
-    if nal.starts_with(&[0, 0, 0, 1]) {
-        &nal[4..]
-    } else if nal.starts_with(&[0, 0, 1]) {
-        &nal[3..]
-    } else {
-        nal
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::atomic::AtomicU32,
+    };
 
     #[test]
     fn parses_schedule_times() {
@@ -473,31 +221,141 @@ mod tests {
         assert!(parse_schedule("tomorrow").is_none());
     }
 
-    #[test]
-    fn parses_facebook_and_youtube_addresses() {
-        let fb = Target::parse(FACEBOOK_URL).unwrap();
-        assert!(fb.tls);
-        assert_eq!((fb.host.as_str(), fb.port, fb.app.as_str()), ("live-api-s.facebook.com", 443, "rtmp"));
-        assert_eq!(fb.tc_url, "rtmps://live-api-s.facebook.com:443/rtmp");
-        let yt = Target::parse("rtmp://a.rtmp.youtube.com/live2").unwrap();
-        assert!(!yt.tls);
-        assert_eq!((yt.port, yt.app.as_str()), (1935, "live2"));
-        assert!(Target::parse("https://example.com/x").is_err());
+    /// What a test RTMP server received from one publisher.
+    #[derive(Default)]
+    pub(crate) struct Received {
+        pub(crate) key_frames: AtomicU32,
+        pub(crate) video: AtomicU32,
+        pub(crate) audio: AtomicU32,
+        pub(crate) stream_key: Mutex<String>,
+        pub(crate) metadata_height: AtomicU32,
     }
 
-    /// Live check (run with --ignored): TLS, RTMP handshake and connect against Facebook's ingest
-    /// with a fake key. Facebook must refuse the key; nothing goes live.
+    /// A tiny local RTMP server (accepts any key) that counts what it gets.
+    pub(crate) fn test_server() -> (String, Arc<Received>) {
+        use rml_rtmp::{
+            handshake::{Handshake, HandshakeProcessResult, PeerType},
+            sessions::{ServerSession, ServerSessionConfig, ServerSessionEvent, ServerSessionResult},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("rtmp://127.0.0.1:{}/live", listener.local_addr().unwrap().port());
+        let got = Arc::new(Received::default());
+        let g = got.clone();
+        std::thread::spawn(move || {
+            let Ok((mut tcp, _)) = listener.accept() else { return };
+            tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut hs = Handshake::new(PeerType::Server);
+            let mut buf = vec![0u8; 64 * 1024];
+            let leftover = loop {
+                let n = tcp.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                match hs.process_bytes(&buf[..n]).unwrap() {
+                    HandshakeProcessResult::InProgress { response_bytes } => tcp.write_all(&response_bytes).unwrap(),
+                    HandshakeProcessResult::Completed { response_bytes, remaining_bytes } => {
+                        tcp.write_all(&response_bytes).unwrap();
+                        break remaining_bytes;
+                    }
+                }
+            };
+            let (mut session, initial) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+            let handle = |session: &mut ServerSession, tcp: &mut TcpStream, results: Vec<ServerSessionResult>| {
+                let mut pending = results;
+                while let Some(r) = pending.pop() {
+                    match r {
+                        ServerSessionResult::OutboundResponse(p) => {
+                            let _ = tcp.write_all(&p.bytes);
+                        }
+                        ServerSessionResult::RaisedEvent(e) => match e {
+                            ServerSessionEvent::ConnectionRequested { request_id, .. } => pending.extend(session.accept_request(request_id).unwrap()),
+                            ServerSessionEvent::PublishStreamRequested { request_id, stream_key, .. } => {
+                                *g.stream_key.lock().unwrap() = stream_key;
+                                pending.extend(session.accept_request(request_id).unwrap());
+                            }
+                            ServerSessionEvent::StreamMetadataChanged { metadata, .. } => {
+                                g.metadata_height.store(metadata.video_height.unwrap_or(0), Ordering::Relaxed);
+                            }
+                            ServerSessionEvent::VideoDataReceived { data, .. } => {
+                                g.video.fetch_add(1, Ordering::Relaxed);
+                                if data.first() == Some(&0x17) && data.get(1) == Some(&0x01) {
+                                    g.key_frames.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            ServerSessionEvent::AudioDataReceived { .. } => {
+                                g.audio.fetch_add(1, Ordering::Relaxed);
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            };
+            handle(&mut session, &mut tcp, initial);
+            if !leftover.is_empty() {
+                let r = session.handle_input(&leftover).unwrap();
+                handle(&mut session, &mut tcp, r);
+            }
+            loop {
+                let n = tcp.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                match session.handle_input(&buf[..n]) {
+                    Ok(r) => handle(&mut session, &mut tcp, r),
+                    Err(_) => return,
+                }
+            }
+        });
+        (url, got)
+    }
+
+    fn dest(server: &str, name: &str) -> crate::config::StreamDestination {
+        let mut d = crate::stream_dest::new_destination("custom");
+        d.server = server.into();
+        d.name = name.into();
+        d
+    }
+
+    /// Encode once, send to two local servers at the same time; a third destination that can't be
+    /// reached never stops the other two.
     #[test]
-    #[ignore]
-    fn facebook_ingest_handshake_with_fake_key() {
-        let t = Target::parse(FACEBOOK_URL).unwrap();
-        let (_tx, rx) = mpsc::sync_channel::<RecordFrame>(1);
-        let status = Mutex::new(LiveStatus::default());
-        let stop = AtomicBool::new(false);
-        let r = run(&t, "FB-0000000000000000-0-INVALIDTESTKEY", 30, rx, &status, &stop);
-        let msg = format!("{r:?}");
-        println!("result: {msg}");
-        // Reached the RTMP layer (not a DNS/TLS/handshake failure).
-        assert!(!msg.contains("can't reach") && !msg.contains("handshake") && !msg.contains("certificate"), "{msg}");
+    fn one_encode_reaches_every_destination() {
+        let (url_a, got_a) = test_server();
+        let (url_b, got_b) = test_server();
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_url = format!("rtmp://127.0.0.1:{}/live", dead.local_addr().unwrap().port());
+        drop(dead);
+        let (tx, rx) = mpsc::sync_channel::<RecordFrame>(4);
+        let opts = EncoderOptions { width: 320, height: 180, fps: 30, encoder: "software".into() };
+        let dests = vec![(dest(&url_a, "A"), "key-a".to_string()), (dest(&url_b, "B"), "key-b".to_string()), (dest(&dead_url, "Dead"), "key-c".to_string())];
+        let stream = LiveStream::start_with(rx, opts, &dests).expect("start");
+        assert_eq!(stream.encoder, "CPU (OpenH264)");
+        let feeder = std::thread::spawn(move || {
+            for i in 0..120u32 {
+                let shade = (i * 2) as u8;
+                let rgba: Vec<u8> = (0..640 * 360).flat_map(|_| [shade, 40, 200, 255]).collect();
+                if tx.send(RecordFrame { width: 640, height: 360, rgba }).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(33));
+            }
+        });
+        feeder.join().unwrap();
+        let s = stream.status();
+        assert!(s.live, "live on at least one destination: {s:?}");
+        for (name, got, key) in [("A", &got_a, "key-a"), ("B", &got_b, "key-b")] {
+            assert_eq!(*got.stream_key.lock().unwrap(), key, "{name} got its own key");
+            assert!(got.key_frames.load(Ordering::Relaxed) >= 1, "{name} got a key frame");
+            assert!(got.video.load(Ordering::Relaxed) >= 60, "{name} got the picture ({})", got.video.load(Ordering::Relaxed));
+            assert!(got.audio.load(Ordering::Relaxed) >= 60, "{name} got sound");
+            assert_eq!(got.metadata_height.load(Ordering::Relaxed), 180, "{name} was told the output size");
+        }
+        let d = stream.destinations();
+        let dead = d.iter().find(|d| d.name == "Dead").unwrap();
+        assert!(matches!(dead.state, DestState::Reconnecting | DestState::Connecting | DestState::Failed), "{dead:?}");
+        assert_eq!(d.iter().filter(|d| d.state == DestState::Live).count(), 2);
+        assert!(!format!("{d:?}").contains("key-c"), "keys never show up in status");
+        drop(stream);
     }
 }

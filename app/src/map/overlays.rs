@@ -1085,6 +1085,19 @@ pub fn draw_annotations(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport,
                     pm.fill_path(&path, &paint(color), FillRule::Winding, Transform::identity(), None);
                 }
             }
+            AnnotationKind::Box => {
+                if pts.len() < 2 {
+                    continue;
+                }
+                let (x0, y0) = (pts[0].0.min(pts[1].0), pts[0].1.min(pts[1].1));
+                let (w, h) = ((pts[0].0 - pts[1].0).abs().max(4.0), (pts[0].1 - pts[1].1).abs().max(4.0));
+                if let Some(path) = crate::gfx::render::rounded_rect(x0, y0, w, h, 6.0) {
+                    if a.fill {
+                        pm.fill_path(&path, &paint(with_alpha(color, 0.22)), FillRule::Winding, Transform::identity(), None);
+                    }
+                    outline(pm, &path, a.width);
+                }
+            }
             AnnotationKind::Circle => {
                 if pts.len() < 2 {
                     continue;
@@ -1686,10 +1699,8 @@ pub fn draw_onair(
         // A warning call-out titles the map in the warning's own colour, with text that
         // contrasts with it and a white edge stripe.
         let accent = scene.title_accent.map(|[r, g, b]| Color::from_rgba8(r, g, b, 255));
-        let light = accent.is_some_and(|c| c.red() * 0.299 + c.green() * 0.587 + c.blue() * 0.114 > 0.62);
         let text_color = match accent {
-            Some(_) if light => Color::from_rgba8(10, 10, 10, 255),
-            Some(_) => Color::WHITE,
+            Some(a) => crate::map::layers::ink_on(a),
             None => parse_color("$text", brand),
         };
         let st = style(&brand.font_display, Weight::Black, 50.0, text_color);
@@ -1804,7 +1815,9 @@ pub fn draw_onair(
         if let Some(t) = time.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
             let (dx, dy) = off("time");
             let local = t.with_timezone(&chrono::Local);
-            let dated = scene.data.loop_hours > 168 || scene.is_radar_replay();
+            // Forecast/model frames always carry the date: a loop past a day repeats weekdays
+            // and times, so viewers need the day to know which point they're seeing.
+            let dated = scene.data.field.is_some() || scene.data.loop_hours > 24 || scene.is_radar_replay();
             let format = match (dated, settings.clock_24h) {
                 (true, true) => "%b %-d %H:%M",
                 (true, false) => "%b %-d %-I:%M %p",
@@ -2074,6 +2087,29 @@ mod badge_tests {
         pm.save_png(dir.join("empty-outlook-note.png")).unwrap();
     }
 
+    /// Box mark beside a circle and an arrow (CWXB-228; CWX_QA_NEW_DIR set).
+    #[test]
+    fn qa_box_mark() {
+        let Some(dir) = std::env::var_os("CWX_QA_NEW_DIR").map(std::path::PathBuf::from) else { return };
+        let mut pm = Pixmap::new(1920, 1080).unwrap();
+        pm.fill(Color::from_rgba8(20, 30, 44, 255));
+        let brand = crate::config::Settings::default().brand;
+        let mut glyphs = GlyphCache::default();
+        let vp = Viewport::new(crate::config::GeoView { lat: 38.4, lon: -86.9, zoom: 7.0 }, 1920, 1080);
+        let mark = |kind: AnnotationKind, points: Vec<(f64, f64)>, color: &str| Annotation {
+            id: format!("{kind:?}"), kind, points, area_rings: Vec::new(), color: color.into(), width: 6.0, text: String::new(),
+            fill: matches!(kind, AnnotationKind::Box | AnnotationKind::Circle), motion: None, loop_secs: 0.0, reveal: false,
+            show_from: None, show_until: None, measure: false, elevation_ft: None,
+        };
+        let marks = vec![
+            mark(AnnotationKind::Box, vec![(39.0, -88.2), (38.2, -87.2)], "#FFD400"),
+            mark(AnnotationKind::Circle, vec![(38.6, -86.2), (38.6, -85.8)], "#FF4D4F"),
+            mark(AnnotationKind::Arrow, vec![(37.8, -88.0), (38.3, -86.6)], "#FFFFFF"),
+        ];
+        draw_annotations(&mut pm, &mut glyphs, &vp, &marks, &brand, None);
+        pm.save_png(dir.join("box-mark.png")).unwrap();
+    }
+
     /// A square alert ring around (lat, lon); rings are (lon, lat) like GeoJSON.
     fn square(lat: f64, lon: f64, d: f64) -> Vec<(f64, f64)> {
         vec![(lon - d, lat - d), (lon + d, lat - d), (lon + d, lat + d), (lon - d, lat + d), (lon - d, lat - d)]
@@ -2129,6 +2165,24 @@ mod badge_tests {
         pm.save_png(dir.join("watch-priority-cone-callout.png")).unwrap();
     }
 
+    /// Call-out text reads on every NWS warning colour (WCAG 4.5:1).
+    #[test]
+    fn callout_text_always_reads() {
+        use crate::map::layers::{contrast, ink_on, readable_on, CALLOUT_PANEL};
+        let panel = Color::from_rgba8(CALLOUT_PANEL.0, CALLOUT_PANEL.1, CALLOUT_PANEL.2, 255);
+        // NWS colours: tornado red, severe orange, flash flood green, flood lime, special statement
+        // moccasin, a dark maroon and navy.
+        for hex in ["#FF0000", "#FFA500", "#8B0000", "#00FF00", "#00FF7F", "#FFE4B5", "#800000", "#000080", "#FFFF00"] {
+            let c = crate::gfx::parse_hex(hex).unwrap();
+            assert!(contrast(readable_on(c, panel), panel) >= 4.5, "{hex} label on the dark box");
+            assert!(contrast(ink_on(c), c) >= 4.5, "{hex} title ink");
+            assert!(contrast(Color::WHITE, panel) >= 12.0, "values on the box");
+        }
+        // Bright colours stay as they are; only dark ones get lightened.
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        assert_eq!(readable_on(red, panel), red);
+    }
+
     /// The compact call-out: the map title becomes the warning in its colour and a small Type /
     /// Until box points at the polygon, clear of the title and the bottom bars (CWX_QA_NEW_DIR set).
     #[test]
@@ -2143,7 +2197,7 @@ mod badge_tests {
             event: "Tornado Warning".into(),
             polygons: vec![square(37.75, -87.75, 0.18)],
             expires: Some(expires),
-            area_desc: "Union, KY; Henderson, KY; Webster, KY".into(),
+            area_desc: "Fairfax, VA; Arlington, VA; Montgomery, MD".into(),
             ..Default::default()
         };
         for (name, lat, lon) in [("compact-callout-right.png", 38.2, -88.4), ("compact-callout-left.png", 38.0, -87.0)] {

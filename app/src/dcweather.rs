@@ -9,12 +9,21 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 fn site(base: &str) -> String {
-    let b = base.trim().trim_end_matches('/');
-    if b.is_empty() { "https://dcweather.xyz".into() } else { b.to_string() }
+    base.trim().trim_end_matches('/').to_string()
+}
+
+/// The website address for a request. Blank means no website is set up, so nothing is sent.
+fn site_url(base: &str) -> Result<String> {
+    let s = site(base);
+    if s.is_empty() {
+        Err(anyhow!("No website address is set (Settings > General)."))
+    } else {
+        Ok(s)
+    }
 }
 
 fn host(base: &str) -> String {
-    site(base).split("://").nth(1).unwrap_or("dcweather").split('/').next().unwrap_or("dcweather").to_string()
+    site(base).split("://").nth(1).unwrap_or("site").split('/').next().unwrap_or("site").to_string()
 }
 
 fn client() -> reqwest::Client {
@@ -34,7 +43,7 @@ async fn error_text(resp: reqwest::Response) -> String {
 // ---------------------------------------------------------------- token ---
 
 #[cfg(windows)]
-mod vault {
+pub(crate) mod vault {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Security::Credentials::{
         CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
@@ -81,7 +90,7 @@ mod vault {
 }
 
 #[cfg(not(windows))]
-mod vault {
+pub(crate) mod vault {
     pub fn save(_: &str, _: &str) -> bool {
         false
     }
@@ -132,7 +141,7 @@ pub struct Link {
 /// Step 1: ask the site for a code. The user approves it at `approve_url` while signed in.
 pub async fn start_link(base: String, device_name: String) -> Result<Link> {
     let resp = client()
-        .post(format!("{}/api/studio/link/start", site(&base)))
+        .post(format!("{}/api/studio/link/start", site_url(&base)?))
         .json(&serde_json::json!({ "deviceName": device_name }))
         .send()
         .await?;
@@ -152,7 +161,7 @@ pub enum Poll {
 /// Step 2: poll until approved; the token is stored in the Credential Manager.
 pub async fn poll_link(base: String, device_secret: String) -> Result<Poll> {
     let resp = client()
-        .post(format!("{}/api/studio/link/poll", site(&base)))
+        .post(format!("{}/api/studio/link/poll", site_url(&base)?))
         .json(&serde_json::json!({ "deviceSecret": device_secret }))
         .send()
         .await?;
@@ -178,7 +187,7 @@ pub async fn poll_link(base: String, device_secret: String) -> Result<Poll> {
 /// Checks the token and returns "Name (Studio)". Clears the token if the site revoked it.
 pub async fn check(base: String) -> Result<String> {
     let t = token(&base)?;
-    let resp = client().get(format!("{}/api/studio/me", site(&base))).bearer_auth(t).send().await?;
+    let resp = client().get(format!("{}/api/studio/me", site_url(&base)?)).bearer_auth(t).send().await?;
     if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
         let msg = error_text(resp).await;
         sign_out(&base);
@@ -213,7 +222,7 @@ pub struct RemoteSponsor {
 
 /// The site's sponsor list (the portal stays the place to edit it).
 pub async fn sponsors(base: String) -> Result<Vec<RemoteSponsor>> {
-    let resp = client().get(format!("{}/api/studio/sponsors", site(&base))).bearer_auth(token(&base)?).send().await?;
+    let resp = client().get(format!("{}/api/studio/sponsors", site_url(&base)?)).bearer_auth(token(&base)?).send().await?;
     if !resp.status().is_success() {
         return Err(anyhow!(error_text(resp).await));
     }
@@ -273,7 +282,7 @@ pub async fn post_image_alt(base: String, bytes: Vec<u8>, file: String, message:
     if let Some(id) = sponsor_id.filter(|s| !s.is_empty()) {
         form = form.text("sponsorId", id);
     }
-    let resp = client().post(format!("{}/api/studio/post", site(&base))).bearer_auth(token(&base)?).multipart(form).send().await?;
+    let resp = client().post(format!("{}/api/studio/post", site_url(&base)?)).bearer_auth(token(&base)?).multipart(form).send().await?;
     if !resp.status().is_success() {
         return Err(anyhow!(error_text(resp).await));
     }
@@ -287,8 +296,9 @@ mod tests {
 
     #[test]
     fn site_and_vault_key() {
-        assert_eq!(site(" https://dcweather.xyz/ "), "https://dcweather.xyz");
-        assert_eq!(site(""), "https://dcweather.xyz");
+        assert_eq!(site(" https://example.org/ "), "https://example.org");
+        assert_eq!(site(""), "");
+        assert!(site_url("  ").is_err(), "a blank address sends nothing");
         assert_eq!(vault_key("http://localhost:3000"), "OpenWX/DCWeather/localhost:3000");
     }
 

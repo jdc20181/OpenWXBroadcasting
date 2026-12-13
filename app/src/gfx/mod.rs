@@ -11,6 +11,7 @@ pub mod bind_ext;
 pub mod chart;
 pub mod diagrams;
 pub mod check;
+pub mod date_badge;
 pub mod icons;
 pub mod look;
 pub mod meteocons;

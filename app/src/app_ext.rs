@@ -60,6 +60,10 @@ pub struct Ext {
     /// Scenario shown on air for a demonstration (None = the published forecast).
     pub demo_scenario: Option<String>,
     channels_synced: Instant,
+    /// Looked once for a stream still running in the on-air process.
+    pub onair_adopt_checked: bool,
+    /// The Standby-at-start check ran.
+    pub standby_checked: bool,
     failover_at: Instant,
     cams_at: Option<Instant>,
     tour: Option<Tour>,
@@ -163,6 +167,8 @@ impl Ext {
             follow_at: now,
             demo_scenario: None,
             channels_synced: now,
+            onair_adopt_checked: false,
+            standby_checked: false,
             failover_at: now,
             cams_at: None,
             tour: None,
@@ -251,6 +257,30 @@ impl AppState {
         self.warning_end_check(cx);
         self.camera_tick();
         self.rotate_sponsor();
+        self.channel_tick();
+        self.hold_map_tick();
+        if !self.ext.standby_checked {
+            self.ext.standby_checked = true;
+            if self.settings.standby_on_start && self.golive.is_none() {
+                self.take_standby();
+            }
+        }
+        crate::town_pop::fetch_wanted();
+        crate::isolation::client::supervise(&self.compositor);
+        crate::isolation::client::start_mirror(self.compositor.clone());
+        self.onair_window_events();
+        // A studio restart picks up a stream still running in the on-air process.
+        if !self.ext.onair_adopt_checked {
+            self.ext.onair_adopt_checked = true;
+            if self.golive.is_none() && self.settings.process_isolation {
+                if let Some(g) = crate::isolation::client::adopt(&self.compositor) {
+                    self.golive = Some(g);
+                    self.log(1, "Go Live was still running in the on-air process: picked it up again".to_string());
+                    self.toast(crate::app::ToastKind::Success, "Your stream kept going while the studio was closed: it's back under control");
+                }
+            }
+        }
+        crate::camera::ensure(self.settings.webcam_on, &self.settings.webcam_device);
         crate::crawl_sponsor::configure(
             self.settings.crawl_sponsor,
             self.settings.crawl_sponsor_every_minutes,
@@ -879,7 +909,7 @@ impl AppState {
 
     fn check_output(&mut self) {
         let stats = self.compositor.stats();
-        let on_air_somewhere = self.output_window.is_some() || self.recording.is_some();
+        let on_air_somewhere = self.output_open() || self.recording.is_some();
         if stats.black_for >= 3.0 && on_air_somewhere && !self.black {
             if !self.ext.black_warned {
                 self.ext.black_warned = true;
@@ -971,7 +1001,7 @@ impl AppState {
                 .filter_map(|id| self.graphics.iter().find(|g| &g.id == id))
                 .any(|g| g.name.to_lowercase().contains("sponsor") || g.template.as_deref().is_some_and(|name| name.starts_with("sponsor"))),
         };
-        let watched = self.output_window.is_some() || self.recording.is_some();
+        let watched = self.output_open() || self.recording.is_some();
         if on_program && watched {
             if let Some(s) = self.current_sponsor() {
                 *self.ext.impressions.entry(s.name).or_default() += dt;
@@ -1703,6 +1733,38 @@ impl AppState {
             }
         }
         self.frame_all(pts);
+    }
+
+    /// A Program window is open (here or in the on-air process).
+    pub fn output_open(&self) -> bool {
+        self.output_window.is_some() || self.remote_output
+    }
+
+    /// Keys, clicks and closes from the Program window of the on-air process (CWXB-219 stage 2).
+    fn onair_window_events(&mut self) {
+        for ev in crate::isolation::client::take_events() {
+            match ev {
+                crate::isolation::client::OutputEvent::Key(k) => match k.as_str() {
+                    "next" => self.next_scene(),
+                    "prev" => self.prev_scene(),
+                    "black" => {
+                        let b = !self.black;
+                        self.set_black(b);
+                    }
+                    _ => {}
+                },
+                crate::isolation::client::OutputEvent::Click(x, y) => self.output_click(x, y),
+                crate::isolation::client::OutputEvent::Closed => {
+                    self.remote_output = false;
+                    if self.show_running || self.show_pos.is_some() {
+                        self.show_running = false;
+                        self.show_pos = None;
+                        self.toast(crate::app::ToastKind::Info, "Presentation ended");
+                    }
+                }
+            }
+            self.ui_dirty = true;
+        }
     }
 
     fn camera_tick(&mut self) {

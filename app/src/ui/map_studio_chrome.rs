@@ -46,6 +46,7 @@ impl MapStudio {
             .collect();
         let can_add = state.work_tabs.len() < crate::app::MAX_WORK_TABS;
         let show_running = state.show_running;
+        let hold = state.settings.map_preview_take;
 
         let tab = |id: ElementId, selected: bool| {
             div()
@@ -109,9 +110,18 @@ impl MapStudio {
             ))
             .child(div().flex_1())
             .child(row().items_center().gap(px(6.)).pb(px(4.))
+                .child(div().id("hold-map").flex().items_center().gap(px(4.)).h(px(24.)).px(px(8.)).rounded(px(5.)).cursor_pointer()
+                    .border_1().border_color(c(if hold { AMBER } else { BORDER }))
+                    .text_size(px(12.)).text_color(c(if hold { AMBER } else { MUTED }))
+                    .child(ri("pause-line", 13., if hold { AMBER } else { MUTED }))
+                    .child(if hold { "Holding map until Take" } else { "Hold map until Take" })
+                    .tooltip(|_, cx| cx.new(|_| crate::ui::graphics_studio::TooltipText("Optional. When on, your map edits wait off air; Send map to air (or the Take shortcut) puts them on Program with a dissolve. Map Studio works the same either way.".into())).into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.app.update(cx, |s, cx| { s.set_hold_map(!hold); cx.notify(); });
+                    })))
                 .when(show_running, |d| d.child(muted("Show running: the map plays straight to air")))
-                .when(active.is_none() && !show_running && map_on_air, |d| d.child(muted("Edits here go straight to air. Open a tab to prepare a map first.")))
-                .when(active.is_some(), |d| d
+                .when(active.is_none() && !show_running && map_on_air && !hold, |d| d.child(muted("Edits here go straight to air. Open a tab to prepare a map first.")))
+                .when(active.is_some() || (hold && !show_running), |d| d
                     .child(div().text_size(px(12.)).text_color(c(if pending { AMBER } else { GREEN }))
                         .child(if pending { "Not on air yet" } else { "Same as on air" }))
                     .when(pending, |d| d

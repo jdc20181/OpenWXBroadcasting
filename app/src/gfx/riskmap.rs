@@ -17,6 +17,7 @@ use crate::{
 };
 
 /// What the risk maps draw from: the newest outlooks and home.
+#[derive(Clone)]
 struct Snapshot {
     key: (i64, usize),
     home: (f64, f64),
@@ -27,6 +28,86 @@ struct Snapshot {
     cells_at: i64,
     /// Settings > Hatch significant severe areas (SPC "SIG" areas on tornado / wind / hail maps).
     sig_hatch: bool,
+    /// Model arrival maps (CWXB-233): [any precipitation, snow].
+    arrival: [Option<Arc<Arrival>>; 2],
+}
+
+/// When precipitation (or snow) reaches each county by the model, in three time windows.
+#[derive(Debug, Clone, Default)]
+pub struct Arrival {
+    /// Model the times came from ("HRRR", "NBM", "GFS").
+    pub model: &'static str,
+    /// Per county of the home region (same order as the map): window 0-2, or None (little to none).
+    county: Vec<Option<u8>>,
+    /// Window labels ("7A-12P"; "Tue 1A-6A" when a window starts on a later day).
+    pub labels: [String; 3],
+    /// Day of the first window (local, "2026-12-14"), for the date badge; empty when none.
+    pub date: String,
+}
+
+/// Arrival windows: early, middle, late.
+pub const ARRIVAL_COLORS: [&str; 3] = ["#2F6FDE", "#3FBF6F", "#F2C531"];
+/// Counties where the model shows little to none.
+pub const ARRIVAL_NONE: &str = "#DADDE2";
+
+/// "7A" / "12P" (or "07:00" on a 24-hour clock).
+fn hour_label(t: chrono::DateTime<chrono::Local>, h24: bool) -> String {
+    use chrono::Timelike;
+    if h24 {
+        return t.format("%H:%M").to_string();
+    }
+    let h = t.hour();
+    format!("{}{}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "A" } else { "P" })
+}
+
+/// Three equal whole-hour windows from the earliest to the latest arrival: (start, end, window
+/// length in seconds, window per county). None when nothing arrives.
+fn bin_arrivals(times: &[Option<i64>]) -> Option<(i64, i64, i64, Vec<Option<u8>>)> {
+    let lo = times.iter().flatten().min().copied()?;
+    let hi = times.iter().flatten().max().copied()?;
+    let lo = lo - lo.rem_euclid(3600);
+    let hi = hi - hi.rem_euclid(3600) + 3600;
+    let step = (((hi - lo) / 3600 + 2) / 3 * 3600).max(3600);
+    let county = times.iter().map(|t| t.map(|t| ((t - lo) / step).min(2) as u8)).collect();
+    Some((lo, hi, step, county))
+}
+
+/// Bin each county's first arrival into three windows from the first model loop (HRRR, then
+/// NBM, then GFS) that covers home and shows it.
+fn compute_arrival(data: &WxSnapshot, home: (f64, f64), snow: bool, h24: bool) -> Option<Arrival> {
+    use crate::futurecast::Source;
+    use chrono::TimeZone;
+    let region = region(home, None)?;
+    let now = chrono::Utc::now().timestamp();
+    let view = crate::config::GeoView { lat: home.0, lon: home.1, zoom: 7.0 };
+    let mut first_covering: Option<&'static str> = None;
+    for source in [Source::Hrrr, Source::Nbm, Source::Gfs] {
+        let Some(model) = data.model(source).filter(|m| m.region.covers(view)) else { continue };
+        first_covering.get_or_insert(source.label());
+        let times: Vec<Option<i64>> = region.counties.iter().map(|(_, (lon, lat))| model.first_arrival(*lat, *lon, now - 1800, snow, 0.01)).collect();
+        let Some((lo, hi, step, county)) = bin_arrivals(&times) else { continue };
+        let local = |t: i64| chrono::Local.timestamp_opt(t, 0).single();
+        let first_day = local(lo).map(|t| t.date_naive());
+        let labels = std::array::from_fn(|i| {
+            let (a, b) = (lo + step * i as i64, if i == 2 { hi.max(lo + step * 3) } else { lo + step * (i as i64 + 1) });
+            match (local(a), local(b)) {
+                (Some(a), Some(b)) => {
+                    let day = if Some(a.date_naive()) != first_day { format!("{} ", a.format("%a")) } else { String::new() };
+                    format!("{day}{}-{}", hour_label(a, h24), hour_label(b, h24))
+                }
+                _ => String::new(),
+            }
+        });
+        let date = first_day.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
+        return Some(Arrival { model: source.label(), county, labels, date });
+    }
+    // A model covers home but shows nothing: every county "little to none".
+    first_covering.map(|model| Arrival { model, county: vec![None; region.counties.len()], ..Arrival::default() })
+}
+
+/// The arrival map's legend and source for bindings (`arrival.snow.band1`…).
+pub fn arrival_info(snow: bool) -> Option<Arrival> {
+    store().read().ok()?.as_ref()?.arrival[snow as usize].as_deref().cloned()
 }
 
 fn store() -> &'static RwLock<Option<Arc<Snapshot>>> {
@@ -39,7 +120,9 @@ const HAZARDS: [&str; 5] = ["categorical", "tornado", "wind", "hail", "flood"];
 /// Keep the outlooks for risk map layers (called whenever graphics bindings are built; copies
 /// only when the data changed).
 pub fn remember(data: &WxSnapshot, settings: &Settings) {
-    let key = (data.updated_at.map(|t| t.timestamp()).unwrap_or(0) ^ (settings.home.lat * 1e4) as i64, data.spc.len() * 1000 + data.cells.len());
+    // Model runs are part of the key: the arrival maps follow a new run.
+    let runs = data.models.iter().flatten().fold(0i64, |k, m| k.rotate_left(7) ^ m.run ^ m.fetched_at);
+    let key = (data.updated_at.map(|t| t.timestamp()).unwrap_or(0) ^ (settings.home.lat * 1e4) as i64 ^ runs, data.spc.len() * 1000 + data.cells.len());
     if store().read().ok().and_then(|s| s.as_ref().map(|s| (s.key, s.sig_hatch))) == Some((key, settings.spc_sig_hatch)) {
         return;
     }
@@ -58,7 +141,9 @@ pub fn remember(data: &WxSnapshot, settings: &Settings) {
             .filter_map(|c| c.motion.as_ref().filter(|m| m.speed_kmh >= 8.0).map(|m| (c.lat, c.lon, m.heading_deg, m.speed_kmh)))
             .collect();
         let cells_at = data.updated_at.map(|t| t.timestamp()).unwrap_or_else(|| chrono::Utc::now().timestamp());
-        *s = Some(Arc::new(Snapshot { key, home: (settings.home.lat, settings.home.lon), layers, cells, cells_at, sig_hatch: settings.spc_sig_hatch }));
+        let home = (settings.home.lat, settings.home.lon);
+        let arrival = [false, true].map(|snow| compute_arrival(data, home, snow, settings.clock_24h).map(Arc::new));
+        *s = Some(Arc::new(Snapshot { key, home, layers, cells, cells_at, sig_hatch: settings.spc_sig_hatch, arrival }));
     }
 }
 
@@ -326,6 +411,9 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
     let home = snap.as_ref().map(|s| s.home).unwrap_or((38.39, -86.93));
     let wsw = spec.trim().starts_with("wsw");
     let timing = spec.trim().starts_with("timing");
+    // "arrival" (any precipitation) or "arrival:snow" (CWXB-233).
+    let arrival = spec.trim().strip_prefix("arrival").map(|rest| rest.contains("snow"));
+    let arrival_map = arrival.and_then(|snow| snap.as_ref().and_then(|s| s.arrival[snow as usize].clone()));
     let Some(region) = region(home, wsw.then_some("18")) else {
         // Counties not downloaded yet (first run): a neutral placeholder.
         if let Some(rect) = Rect::from_xywh(0.0, 0.0, w, h) {
@@ -373,7 +461,7 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
         Vec::new()
     };
     let mut hatched = false;
-    for (rings, (clon, clat)) in &region.counties {
+    for (county_index, (rings, (clon, clat))) in region.counties.iter().enumerate() {
         let mut pb = PathBuilder::new();
         for ring in rings {
             let mut first = true;
@@ -389,7 +477,14 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
             pb.close();
         }
         let Some(path) = pb.finish() else { continue };
-        let fill = if timing {
+        let fill = if arrival.is_some() {
+            arrival_map
+                .as_ref()
+                .and_then(|a| a.county.get(county_index).copied().flatten())
+                .and_then(|w| ARRIVAL_COLORS.get(w as usize))
+                .and_then(|c| parse_hex(c))
+                .unwrap_or_else(|| if arrival_map.is_some() { parse_hex(ARRIVAL_NONE).unwrap_or(none) } else { none })
+        } else if timing {
             let elapsed = snap.as_ref().map(|s| (chrono::Utc::now().timestamp() - s.cells_at).max(0) as f64 / 3600.0).unwrap_or(0.0);
             snap.as_ref()
                 .and_then(|s| arrival_hours(&s.cells, *clon, *clat))
@@ -518,6 +613,52 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arrival_windows_bin_whole_hours() {
+        let h = 3600;
+        let base = 1_797_000_000 - 1_797_000_000 % 3600; // on the hour
+        let times = [Some(base + 10 * 60), Some(base + 4 * h), Some(base + 8 * h + 59 * 60), None, Some(base + 5 * h)];
+        let (lo, hi, step, bins) = super::bin_arrivals(&times).unwrap();
+        assert_eq!(lo, base);
+        assert_eq!(hi, base + 9 * h);
+        assert_eq!(step, 3 * h);
+        assert_eq!(bins, vec![Some(0), Some(1), Some(2), None, Some(1)]);
+        assert!(super::bin_arrivals(&[None, None]).is_none());
+        // Everything within an hour still gives one-hour windows.
+        let (_, _, step, bins) = super::bin_arrivals(&[Some(base + 60), Some(base + 120)]).unwrap();
+        assert_eq!((step, bins), (h, vec![Some(0), Some(0)]));
+    }
+
+    /// Visual check (run with --ignored; writes CWX_ARRIVAL_PNG): the snow arrival graphic with
+    /// sample arrival windows (west early, east later, far southeast none).
+    #[test]
+    #[ignore]
+    fn render_arrival_sample() {
+        let settings = crate::config::Settings::default();
+        let data = crate::data::WxSnapshot { updated_at: Some(chrono::Local::now()), ..Default::default() };
+        super::remember(&data, &settings);
+        let home = (settings.home.lat, settings.home.lon);
+        let region = super::region(home, None).expect("county outlines (run the app once to cache them)");
+        let county = region
+            .counties
+            .iter()
+            .map(|(_, (lon, lat))| {
+                let d = (lon - home.1) + (home.0 - lat) * 0.6;
+                if d > 1.2 { None } else if d < -0.4 { Some(0) } else if d < 0.5 { Some(1) } else { Some(2) }
+            })
+            .collect();
+        let arrival = super::Arrival { model: "HRRR", county, labels: ["7A-12P".into(), "12P-5P".into(), "5P-11P".into()], date: "2026-12-14".into() };
+        if let Ok(mut s) = super::store().write() {
+            let mut snap = (**s.as_ref().unwrap()).clone();
+            snap.arrival[1] = Some(std::sync::Arc::new(arrival));
+            *s = Some(std::sync::Arc::new(snap));
+        }
+        let doc = crate::gfx::templates::build("arrival_snow").expect("template");
+        let pm = crate::program::render_graphic(&doc, &settings, &data, crate::gfx::render::SETTLED, 1920, 1080, None);
+        let path = std::env::var("CWX_ARRIVAL_PNG").unwrap_or_else(|_| "arrival-sample.png".into());
+        std::fs::write(path, crate::ops::pixmap_png(&pm).unwrap()).unwrap();
+    }
+
     /// Visual check (run with --ignored; writes CWX_RISKMAP_PNG): the four-map overview for
     /// tomorrow with a hatched significant area on every probability layer.
     #[test]

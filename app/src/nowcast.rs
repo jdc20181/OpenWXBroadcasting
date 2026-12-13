@@ -19,7 +19,7 @@ use crate::{
     },
 };
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CellNowcast {
     pub id: String,
     pub lat: f64,
@@ -39,7 +39,7 @@ pub struct CellNowcast {
     pub summary: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Nowcast {
     pub cells: Vec<CellNowcast>,
     /// Initiation boxes: (lat, lon, half-size deg, chance 0-1).

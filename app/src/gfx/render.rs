@@ -351,6 +351,14 @@ impl GraphicsRenderer {
             }
             self.render_layer(pm, doc, layer, ctx, base, sx.min(sy));
         }
+        // Branding > "Made" stamp on every full-screen graphic (not overlays such as lower
+        // thirds), unless the graphic has its own date badge with a made line (CWXB-235).
+        let own_made = doc.layers.iter().any(|l| l.visible && matches!(l.kind, LayerKind::DateBadge { made: true, .. }));
+        if ctx.brand.made_stamp && doc.background.is_some() && !own_made {
+            let opacity = ctx.out_time.map_or(1.0, |t| 1.0 - (t / 0.4).clamp(0.0, 1.0));
+            let text = crate::gfx::date_badge::made_label(chrono::Local::now());
+            crate::gfx::date_badge::draw_made_stamp(pm, &mut self.glyphs, base, doc.width as f32, doc.height as f32, &text, ctx.brand, opacity);
+        }
     }
 
     fn render_layer(
@@ -398,6 +406,11 @@ impl GraphicsRenderer {
             LayerKind::RiskMap { spec } => {
                 let font = resolve_font("$display", ctx.brand);
                 crate::gfx::riskmap::draw(pm, &mut self.glyphs, local, mask, w, h, &ctx.bindings.apply(spec), opacity, &font);
+            }
+            LayerKind::DateBadge { date, made } => {
+                let date = crate::gfx::date_badge::badge_date(&ctx.bindings.apply(date), chrono::Local::now().date_naive());
+                let made = made.then(|| crate::gfx::date_badge::made_label(chrono::Local::now()));
+                crate::gfx::date_badge::draw(pm, &mut self.glyphs, local, mask, w, h, date, made.as_deref(), ctx.brand, opacity);
             }
             LayerKind::RiskMeter { value, style, labels } => {
                 let level = parse_level(&ctx.bindings.apply(value));

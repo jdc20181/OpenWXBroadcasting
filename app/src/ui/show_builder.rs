@@ -93,7 +93,47 @@ pub struct ShowBuilder {
     focus: FocusHandle,
     /// Height of the big centre Program preview, from the window size (CWXB-104).
     preview_h: f32,
+    /// The Show ribbon's tab (what the panel under the preview shows).
+    ribbon: RibbonTab,
+    /// The pointer is over the scene strip (it opens up to show the scene numbers).
+    strip_hover: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Show ribbon tabs, like Map Studio's: Run holds the on-air buttons, the others open their panel
+/// under the preview (one at a time instead of everything stacked).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RibbonTab {
+    Run,
+    Scene,
+    Outputs,
+    Captions,
+    Schedule,
+    Automation,
+}
+
+impl RibbonTab {
+    const ALL: [RibbonTab; 6] = [RibbonTab::Run, RibbonTab::Scene, RibbonTab::Outputs, RibbonTab::Captions, RibbonTab::Schedule, RibbonTab::Automation];
+    fn label(self) -> &'static str {
+        match self {
+            RibbonTab::Run => "Run",
+            RibbonTab::Scene => "Scene",
+            RibbonTab::Outputs => "Outputs",
+            RibbonTab::Captions => "Captions",
+            RibbonTab::Schedule => "Schedule",
+            RibbonTab::Automation => "Automation",
+        }
+    }
+    fn icon(self) -> &'static str {
+        match self {
+            RibbonTab::Run => "play-line",
+            RibbonTab::Scene => "film-line",
+            RibbonTab::Outputs => "slideshow-line",
+            RibbonTab::Captions => "text",
+            RibbonTab::Schedule => "calendar-line",
+            RibbonTab::Automation => "magic-line",
+        }
+    }
 }
 
 impl ShowBuilder {
@@ -161,6 +201,8 @@ impl ShowBuilder {
             cameras: Vec::new(),
             focus: cx.focus_handle(),
             preview_h: 360.0,
+            ribbon: RibbonTab::Run,
+            strip_hover: false,
             _subscriptions: subscriptions,
         }
     }
@@ -440,7 +482,7 @@ impl ShowBuilder {
         let bed_volume = state.show.soundtrack_volume;
         let total = state.show.total_seconds();
         let exporting = state.exporting_show;
-        let presenting = state.show_running && state.output_window.is_some();
+        let presenting = state.show_running && state.output_open();
 
         let items = shows
             .into_iter()
@@ -501,7 +543,7 @@ impl ShowBuilder {
                     })))
                     .child(muted("Show soundtrack · loops under every scene"))
                     .child(row().flex_wrap().gap(px(5.))
-                        .child(chip("bed-catalog", "Weather music ▾", self.bed_picker).on_click(cx.listener(|this, _, _, cx| {
+                        .child(chip("bed-catalog", "Weather music", self.bed_picker).child(crate::ui::icons::ri("arrow-down-s-line", 12., crate::ui::MUTED)).on_click(cx.listener(|this, _, _, cx| {
                             this.bed_picker = !this.bed_picker;
                             this.music_catalog_open = false;
                             cx.notify();
@@ -1112,6 +1154,8 @@ impl ShowBuilder {
         });
         let (seek_down, seek_move) = (seek_at.clone(), seek_at.clone());
 
+        // The strip is a thin bar until the pointer is over it (or while scrubbing).
+        let strip_open = self.strip_hover;
         let markers = starts.iter().enumerate().map(|(i, start)| {
             let left = start / total;
             let width = secs[i] / total;
@@ -1125,17 +1169,24 @@ impl ShowBuilder {
                 .border_l_2()
                 .border_color(c(if on { RED } else { 0x5A6478 }))
                 .when(i % 2 == 1, |d| d.bg(crate::ui::ca(0xFFFFFF, 0.04)))
-                .child(div().pl(px(4.)).pt(px(2.)).text_size(px(10.)).text_color(c(if on { TEXT } else { MUTED })).truncate().child(format!("{}", i + 1)))
+                .when(strip_open, |d| d.child(div().pl(px(4.)).pt(px(2.)).text_size(px(10.)).text_color(c(if on { TEXT } else { MUTED })).truncate().child(match scenes.get(i) {
+                    Some(s) if !s.title.trim().is_empty() => format!("{} {}", i + 1, s.title),
+                    _ => format!("{}", i + 1),
+                })))
         }).collect::<Vec<_>>();
 
         let bar = div()
             .id("show-scrub")
             .relative()
             .w_full()
-            .h(px(40.))
+            .h(px(if strip_open { 40. } else { 12. }))
             .rounded(px(6.))
             .overflow_hidden()
             .bg(c(PANEL_2))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.strip_hover = *hovered;
+                cx.notify();
+            }))
             .border_1()
             .border_color(c(BORDER))
             .cursor_pointer()
@@ -1143,7 +1194,7 @@ impl ShowBuilder {
             .child(div().absolute().left_0().bottom_0().h(px(8.)).w(relative(frac)).bg(c(RED)))
             .children(markers)
             .child(div().absolute().top_0().left(relative(frac)).ml(px(-2.)).w(px(4.)).h_full().bg(c(0xFFFFFF)))
-            .child(div().absolute().bottom(px(2.)).left(relative(frac)).ml(px(-7.)).w(px(14.)).h(px(14.)).rounded(px(7.)).bg(c(0xFFFFFF)).border_2().border_color(c(RED)))
+            .when(strip_open, |d| d.child(div().absolute().bottom(px(2.)).left(relative(frac)).ml(px(-7.)).w(px(14.)).h(px(14.)).rounded(px(7.)).bg(c(0xFFFFFF)).border_2().border_color(c(RED))))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 if !this.app.read(cx).show.scenes.is_empty() {
                     seek_down(this, down_b.get(), e.position.x, cx);
@@ -1200,6 +1251,7 @@ impl ShowBuilder {
             })))
             .child(
                 if running { tbtn("tr-play", "pause-line", "Pause", Some(RED)) } else { tbtn("tr-play", "play-line", if paused { "Resume" } else { "Play" }, Some(GREEN)) }
+                    .tooltip(|_, cx| cx.new(|_| crate::ui::graphics_studio::TooltipText("Play runs the show by itself, scene to scene, each for its length. Pause holds the scene on air.".into())).into())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.app.update(cx, |s, cx| {
                             if s.show_running {
@@ -1242,10 +1294,12 @@ impl ShowBuilder {
     /// The centre: a large Program preview with the take controls and the scene timeline
     /// under it, then the selected scene's settings and the broadcast tools (CWXB-104).
     fn program_panel(&mut self, timeline: AnyElement, cx: &mut Context<Self>) -> impl IntoElement {
-        let outputs = self.outputs_panel(cx);
-        let autocast = self.autocast_panel(cx);
-        let captions = self.captions_panel(cx);
-        let schedule = self.schedule_panel(cx);
+        let tab = self.ribbon;
+        let outputs = (tab == RibbonTab::Outputs).then(|| self.outputs_panel(cx).into_any_element());
+        let autocast = (tab == RibbonTab::Automation).then(|| self.autocast_panel(cx).into_any_element());
+        let captions = (tab == RibbonTab::Captions).then(|| self.captions_panel(cx).into_any_element());
+        let schedule = (tab == RibbonTab::Schedule).then(|| self.schedule_panel(cx).into_any_element());
+        let ribbon = self.ribbon(cx);
         let transport = self.transport(cx);
         let image = self.frames.read(cx).program.clone();
         let state = self.app.read(cx);
@@ -1283,6 +1337,7 @@ impl ShowBuilder {
                 col()
                     .p(px(14.))
                     .gap(px(8.))
+                    .child(ribbon)
                     .child(
                         row()
                             .gap(px(8.))
@@ -1292,118 +1347,10 @@ impl ShowBuilder {
                     )
                     .child(div().w_full().h(px(self.preview_h)).child(frame_canvas(image, self.slot.clone()).size_full()))
                     .child(transport)
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(crate::ui::button_icon("prev", "arrow-left-s-line", "Prev", crate::ui::Btn::Normal).on_click(cx.listener(|this, _, _, cx| {
-                                this.app.update(cx, |s, cx| {
-                                    s.prev_scene();
-                                    cx.notify();
-                                });
-                            })))
-                            .child(button_danger("take", "TAKE").flex_1().on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(i) = this.selected {
-                                    this.app.update(cx, |s, cx| {
-                                        s.go_to_scene(i);
-                                        cx.notify();
-                                    });
-                                }
-                            })))
-                            .child(crate::ui::button_icon("next", "arrow-right-s-line", "Next", crate::ui::Btn::Normal).on_click(cx.listener(|this, _, _, cx| {
-                                this.app.update(cx, |s, cx| {
-                                    s.next_scene();
-                                    cx.notify();
-                                });
-                            }))),
-                    )
-                    .child(
-                        row()
-                            .gap(px(6.))
-                            .child(
-                                if running { crate::ui::button_icon("auto", "stop-line", "Stop auto-run", crate::ui::Btn::Primary) } else { crate::ui::button_icon("auto", "play-line", "Auto-run show", crate::ui::Btn::Normal) }
-                                    .flex_1()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.app.update(cx, |s, cx| {
-                                            s.show_running = !s.show_running;
-                                            if s.show_running && s.show_pos.is_none() {
-                                                s.next_scene();
-                                            }
-                                            cx.notify();
-                                        });
-                                    })),
-                            )
-                            .child(button("live", "Live map").on_click(cx.listener(|this, _, _, cx| {
-                                this.app.update(cx, |s, cx| {
-                                    s.take_live_map(Transition::Fade);
-                                    s.show_pos = None;
-                                    cx.notify();
-                                });
-                            })))
-                            .child(
-                                if black { button_primary("black", "Unblack") } else { button("black", "Black") }.on_click(cx.listener(|this, _, _, cx| {
-                                    this.app.update(cx, |s, cx| {
-                                        let b = !s.black;
-                                        s.set_black(b);
-                                        cx.notify();
-                                    });
-                                })),
-                            ),
-                    )
-                    .when(has_switcher, |d| {
-                        d.child(
-                            row()
-                                .gap(px(6.))
-                                .child(muted("Switcher"))
-                                .when(has_external_switcher, |row| row.child(button_small("sw-cut", "Cut").on_click(cx.listener(|this, _, _, cx| {
-                                    this.app.update(cx, |s, cx| {
-                                        s.switcher_transition(false, cx);
-                                        cx.notify();
-                                    });
-                                }))))
-                                .child(button_small("sw-auto", if has_external_switcher { "Auto" } else { "OBS transition" }).on_click(cx.listener(|this, _, _, cx| {
-                                    this.app.update(cx, |s, cx| {
-                                        s.switcher_transition(true, cx);
-                                        cx.notify();
-                                    });
-                                }))),
-                        )
-                    })
-                    .child({
-                        // Presenter controls for an interactive graphic on air.
-                        let states: Vec<String> = match &on_air {
-                            OnAir::Graphic(name) => state.graphics.iter().find(|g| &g.name == name).map(|g| g.states.clone()).unwrap_or_default(),
-                            _ => Vec::new(),
-                        };
-                        row()
-                            .flex_wrap()
-                            .gap(px(4.))
-                            .children(states.into_iter().enumerate().map(|(i, s)| {
-                                let a = format!("state:{s}");
-                                button_small(("pres-state", i), s).on_click(cx.listener(move |this, _, _, cx| {
-                                    let a = a.clone();
-                                    this.app.update(cx, |s, cx| {
-                                        s.graphic_action(&a, "presenter");
-                                        cx.notify();
-                                    });
-                                }))
-                            }).collect::<Vec<_>>())
-                            .child(button_small("pres-pause", "Pause").on_click(cx.listener(|this, _, _, cx| {
-                                this.app.update(cx, |s, cx| {
-                                    s.graphic_action("pause", "presenter");
-                                    cx.notify();
-                                });
-                            })))
-                            .child(button_small("pres-play", "Resume").on_click(cx.listener(|this, _, _, cx| {
-                                this.app.update(cx, |s, cx| {
-                                    s.graphic_action("play", "presenter");
-                                    cx.notify();
-                                });
-                            })))
-                    })
-                    .child(muted("Keys: Space/→ next • ← previous • Enter take selected • ↑↓ select"))
+                    .child(muted("Keys: Space/→ next • ← previous • Enter take selected • ↑↓ select • hover the strip for scene numbers"))
                     .child(timeline),
             )
-            .child(
+            .when(tab == RibbonTab::Scene, |d| d.child(
                 section("Scene")
                     .when(scene.is_none(), |d| d.child(muted("Select a scene in the rundown.")))
                     .when_some(scene.clone(), |d, scene| {
@@ -1417,7 +1364,7 @@ impl ShowBuilder {
                             .child(row().gap(px(5.)).children(transitions))
                             .child(muted("Scene soundtrack"))
                             .child(row().flex_wrap().gap(px(5.))
-                                .child(chip("scene-catalog", "Weather music ▾", self.music_catalog_open).on_click(cx.listener(|this, _, _, cx| {
+                                .child(chip("scene-catalog", "Weather music", self.music_catalog_open).child(crate::ui::icons::ri("arrow-down-s-line", 12., crate::ui::MUTED)).on_click(cx.listener(|this, _, _, cx| {
                                     this.music_catalog_open = !this.music_catalog_open;
                                     this.bed_picker = false;
                                     cx.notify();
@@ -1501,11 +1448,159 @@ impl ShowBuilder {
                                 })))
                             })
                     }),
-            )
-            .child(autocast)
-            .child(outputs)
-            .child(captions)
-            .child(schedule)
+            ))
+            .children(autocast)
+            .children(outputs)
+            .children(captions)
+            .children(schedule)
+    }
+
+    /// The Show ribbon: tabs like Map Studio's, and the Run group (TAKE, Live map, Black, 24/7,
+    /// switcher and on-air graphic controls) always one click away.
+    fn ribbon(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.app.read(cx);
+        let black = state.black;
+        let has_switcher = state.has_switcher();
+        let has_external_switcher = state.has_external_switcher();
+        let (channel_on, restarts) = state.channel.as_ref().map_or((false, 0), |r| (true, r.restarts));
+        let graphic_states: Vec<String> = match &state.on_air {
+            OnAir::Graphic(name) => state.graphics.iter().find(|g| &g.name == name).map(|g| g.states.clone()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let graphic_on_air = matches!(state.on_air, OnAir::Graphic(_));
+        let selected_title = self.selected.and_then(|i| state.show.scenes.get(i).map(|s| format!("{} {}", i + 1, s.title)));
+        let tab = self.ribbon;
+        let tabs = row().gap(px(2.)).children(RibbonTab::ALL.into_iter().map(|t| {
+            let on = t == tab;
+            div()
+                .id(SharedString::from(format!("show-rb-{}", t.label())))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .px(px(10.))
+                .h(px(28.))
+                .rounded_t(px(6.))
+                .border_b_2()
+                .border_color(c(if on { CYAN } else { BG }))
+                .bg(c(if on { PANEL_2 } else { BG }))
+                .hover(|s| s.bg(c(PANEL_2)))
+                .cursor_pointer()
+                .child(crate::ui::icons::ri(t.icon(), 14., if on { TEXT } else { MUTED }))
+                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(if on { TEXT } else { MUTED })).child(t.label()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.ribbon = t;
+                    cx.notify();
+                }))
+        }));
+        let group = |title: &'static str| col().gap(px(4.)).child(div().text_size(px(10.)).text_color(c(MUTED)).child(title));
+        let run = row()
+            .gap(px(14.))
+            .items_end()
+            .flex_wrap()
+            .child(group("Take").child(
+                row().gap(px(6.)).items_center()
+                    .child(button_danger("take", "TAKE").w(px(120.)).tooltip(|_, cx| cx.new(|_| crate::ui::graphics_studio::TooltipText("Put the scene selected in the rundown on air now (Ctrl+Enter / Enter).".into())).into()).on_click(cx.listener(|this, _, _, cx| {
+                        match this.selected {
+                            Some(i) => this.app.update(cx, |s, cx| {
+                                s.go_to_scene(i);
+                                cx.notify();
+                            }),
+                            None => this.app.update(cx, |s, cx| {
+                                s.toast(ToastKind::Info, "Select a scene in the rundown first, then TAKE puts it on air");
+                                cx.notify();
+                            }),
+                        }
+                    })))
+                    .child(muted(selected_title.unwrap_or_else(|| "Select a scene in the rundown".into()))),
+            ))
+            .child(group("Program").child(
+                row().gap(px(6.))
+                    .child(button("live", "Live map").on_click(cx.listener(|this, _, _, cx| {
+                        this.app.update(cx, |s, cx| {
+                            s.take_live_map(Transition::Fade);
+                            s.show_pos = None;
+                            cx.notify();
+                        });
+                    })))
+                    .child(button("standby", "Standby").tooltip(|_, cx| cx.new(|_| crate::ui::graphics_studio::TooltipText("Your show's title card on Program until the next take (Settings > On-air & output chooses it, and can put it up when the app opens).".into())).into()).on_click(cx.listener(|this, _, _, cx| {
+                        this.app.update(cx, |s, cx| {
+                            s.take_standby();
+                            s.show_pos = None;
+                            cx.notify();
+                        });
+                    })))
+                    .child(if black { button_primary("black", "Unblack") } else { button("black", "Black") }.on_click(cx.listener(|this, _, _, cx| {
+                        this.app.update(cx, |s, cx| {
+                            let b = !s.black;
+                            s.set_black(b);
+                            cx.notify();
+                        });
+                    })))
+                    .child(crate::ui::button_icon("channel247", "broadcast-line", &if channel_on { if restarts > 0 { format!("24/7 on · {restarts} restarts") } else { "24/7 on".to_string() } } else { "24/7 mode".to_string() }, if channel_on { crate::ui::Btn::Primary } else { crate::ui::Btn::Normal })
+                        .tooltip(|_, cx| cx.new(|_| crate::ui::graphics_studio::TooltipText("Loop the show unattended: warnings break in, it restarts itself, and the crawl shows the forecast when there are no alerts. Off until you turn it on.".into())).into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app.update(cx, |s, cx| {
+                                s.toggle_channel();
+                                cx.notify();
+                            });
+                        }))),
+            ))
+            .when(has_switcher, |r| r.child(group("Switcher").child(
+                row().gap(px(6.))
+                    .when(has_external_switcher, |row| row.child(button_small("sw-cut", "Cut").on_click(cx.listener(|this, _, _, cx| {
+                        this.app.update(cx, |s, cx| {
+                            s.switcher_transition(false, cx);
+                            cx.notify();
+                        });
+                    }))))
+                    .child(button_small("sw-auto", if has_external_switcher { "Auto" } else { "OBS transition" }).on_click(cx.listener(|this, _, _, cx| {
+                        this.app.update(cx, |s, cx| {
+                            s.switcher_transition(true, cx);
+                            cx.notify();
+                        });
+                    }))),
+            )))
+            .when(graphic_on_air, |r| r.child(group("Graphic on air").child(
+                row().flex_wrap().gap(px(4.))
+                    .children(graphic_states.into_iter().enumerate().map(|(i, s)| {
+                        let a = format!("state:{s}");
+                        button_small(("pres-state", i), s).on_click(cx.listener(move |this, _, _, cx| {
+                            let a = a.clone();
+                            this.app.update(cx, |s, cx| {
+                                s.graphic_action(&a, "presenter");
+                                cx.notify();
+                            });
+                        }))
+                    }).collect::<Vec<_>>())
+                    .child(button_small("pres-pause", "Freeze graphic").on_click(cx.listener(|this, _, _, cx| {
+                        this.app.update(cx, |s, cx| {
+                            s.graphic_action("pause", "presenter");
+                            cx.notify();
+                        });
+                    })))
+                    .child(button_small("pres-play", "Animate graphic").on_click(cx.listener(|this, _, _, cx| {
+                        this.app.update(cx, |s, cx| {
+                            s.graphic_action("play", "presenter");
+                            cx.notify();
+                        });
+                    }))),
+            )));
+        let body = match tab {
+            RibbonTab::Run => run.into_any_element(),
+            other => muted(match other {
+                RibbonTab::Scene => "The selected scene's title, length, transition, soundtrack and notes are below the preview.",
+                RibbonTab::Outputs => "Output windows, cameras and switcher settings are below the preview.",
+                RibbonTab::Captions => "Live captions are below the preview.",
+                RibbonTab::Schedule => "Scheduled takes are below the preview.",
+                _ => "Automated broadcast (continuous channel with warning interruptions) is below the preview.",
+            }).into_any_element(),
+        };
+        col()
+            .gap(px(0.))
+            .child(tabs)
+            .child(div().p(px(10.)).rounded_b(px(6.)).rounded_tr(px(6.)).bg(c(PANEL_2)).border_1().border_color(c(BORDER)).child(body))
+            .into_any_element()
     }
 
     /// Automated broadcast: a continuous weather channel with interruptions for warnings.

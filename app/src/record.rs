@@ -1,4 +1,5 @@
-//! Records the Program bus to MP4 (H.264 via OpenH264) or animated GIF.
+//! Records the Program bus to MP4 (H.264: graphics card or OpenH264, at the output size) or
+//! animated GIF.
 
 use std::{
     fs::File,
@@ -16,25 +17,51 @@ use crate::{
     program::{Compositor, RecordFrame},
 };
 
+/// Picture size and encoder for an MP4 (Settings > Output size / Video encoder).
+#[derive(Clone, Debug)]
+pub struct VideoOut {
+    pub width: u32,
+    pub height: u32,
+    /// "auto", "hardware" or "software".
+    pub encoder: String,
+}
+
 pub struct Recording {
     pub path: PathBuf,
     pub format: RecordFormat,
     pub started: Instant,
     handle: Option<JoinHandle<Result<PathBuf>>>,
     map_bus: bool,
+    /// Recorded by the on-air process (CWXB-219): it saves the file even if the studio closes.
+    remote: bool,
 }
 
 impl Recording {
     /// Start recording the program bus into `dir`.
-    pub fn start(compositor: &Compositor, format: RecordFormat, fps: u32, dir: PathBuf) -> Result<Self> {
-        Self::start_bus(compositor, format, fps, dir, false)
+    /// Program to MP4 / GIF; MP4s are made at `out`'s size (None = Program's 1920x1080, CPU).
+    pub fn start(compositor: &Compositor, format: RecordFormat, fps: u32, dir: PathBuf, out: Option<VideoOut>) -> Result<Self> {
+        Self::start_bus(compositor, format, fps, dir, false, out)
+    }
+
+    /// Program to MP4 / GIF in the on-air process. Err when that process can't be reached
+    /// (the caller then records in the studio).
+    pub fn start_remote(compositor: &Compositor, format: RecordFormat, fps: u32, dir: PathBuf, out: VideoOut) -> Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+        let ext = if format == RecordFormat::Gif { "gif" } else { "mp4" };
+        let path = dir.join(format!("OpenWX_{stamp}.{ext}"));
+        crate::isolation::client::start_recording(compositor, &path, format, fps, &out)?;
+        if format == RecordFormat::Mp4 {
+            crate::audio::capture_start();
+        }
+        Ok(Self { path, format, started: Instant::now(), handle: None, map_bus: false, remote: true })
     }
 
     pub fn start_map(compositor: &Compositor, format: RecordFormat, dir: PathBuf) -> Result<Self> {
-        Self::start_bus(compositor, format, crate::program::FPS, dir, true)
+        Self::start_bus(compositor, format, crate::program::FPS, dir, true, None)
     }
 
-    fn start_bus(compositor: &Compositor, format: RecordFormat, fps: u32, dir: PathBuf, map_bus: bool) -> Result<Self> {
+    fn start_bus(compositor: &Compositor, format: RecordFormat, fps: u32, dir: PathBuf, map_bus: bool, out: Option<VideoOut>) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
         let ext = match format {
@@ -47,13 +74,14 @@ impl Recording {
         // Bounded: if the encoder falls behind, the compositor drops frames instead of
         // buffering without limit.
         let (tx, rx) = mpsc::sync_channel::<RecordFrame>(45);
+        let video = out;
         let out = path.clone();
         let handle = std::thread::Builder::new()
             .name("recorder".into())
             .spawn(move || match format {
                 RecordFormat::Mp4 => {
                     lower_priority();
-                    encode_mp4(rx, out, fps.clamp(10, 60))
+                    encode_mp4(rx, out, fps.clamp(10, 60), video)
                 }
                 RecordFormat::Gif => encode_gif(rx, out),
             })
@@ -70,6 +98,7 @@ impl Recording {
             started: Instant::now(),
             handle: Some(handle),
             map_bus,
+            remote: false,
         })
     }
 
@@ -77,6 +106,24 @@ impl Recording {
     /// encoder, then mixing in the sound), so the UI never freezes on a long show export.
     /// The result arrives on the returned channel.
     pub fn stop_in_background(mut self, compositor: &Compositor) -> Receiver<Result<PathBuf>> {
+        if self.remote {
+            // The on-air process finishes the file; the studio then adds the sound it played.
+            let clips = if self.format == RecordFormat::Mp4 { crate::audio::capture_take() } else { Vec::new() };
+            let done = crate::isolation::client::stop_recording(compositor);
+            let (tx, rx) = mpsc::channel();
+            let _ = std::thread::Builder::new().name("recording-finish".into()).spawn(move || {
+                let result = done.recv_timeout(std::time::Duration::from_secs(600)).unwrap_or_else(|_| Err(anyhow!("the on-air process didn't report the saved recording")));
+                let result = result.inspect(|path| {
+                    if !clips.is_empty() {
+                        if let Err(e) = crate::audio_mix::add_to_mp4(path, &clips) {
+                            log::warn!("recording {} saved without its sound: {e:#}", path.display());
+                        }
+                    }
+                });
+                let _ = tx.send(result);
+            });
+            return rx;
+        }
         if self.map_bus { compositor.set_map_recorder(None); } else { compositor.set_recorder(None); }
         let clips = if !self.map_bus && self.format == RecordFormat::Mp4 { crate::audio::capture_take() } else { Vec::new() };
         let handle = self.handle.take();
@@ -106,6 +153,9 @@ impl Recording {
 
     /// Stop and finalize the file. Returns its path.
     pub fn stop(mut self, compositor: &Compositor) -> Result<PathBuf> {
+        if self.remote {
+            return self.stop_in_background(compositor).recv().map_err(|_| anyhow!("recording finish failed"))?;
+        }
         if self.map_bus { compositor.set_map_recorder(None); } else { compositor.set_recorder(None); }
         let clips = if !self.map_bus && self.format == RecordFormat::Mp4 { crate::audio::capture_take() } else { Vec::new() };
         let path = match self.handle.take() {
@@ -133,6 +183,7 @@ fn lower_priority() {
     }
 }
 
+#[allow(dead_code)]
 fn strip_start_code(nal: &[u8]) -> &[u8] {
     let mut i = 0;
     while i < nal.len() && nal[i] == 0 {
@@ -177,8 +228,20 @@ pub fn mux_audio(video: &std::path::Path, audio: &std::path::Path, seconds: f32)
     Ok(())
 }
 
-fn encode_mp4(rx: Receiver<RecordFrame>, path: PathBuf, fps: u32) -> Result<PathBuf> {
-    encode_mp4_timed(rx, path, fps, false)
+/// Records the frames from `rx` to `path` until the sender is dropped (the on-air process uses
+/// this; the studio's own recordings go through `Recording`).
+pub fn record_to_file(rx: Receiver<RecordFrame>, format: RecordFormat, fps: u32, path: PathBuf, out: Option<VideoOut>) -> Result<PathBuf> {
+    match format {
+        RecordFormat::Mp4 => {
+            lower_priority();
+            encode_mp4(rx, path, fps.clamp(10, 60), out)
+        }
+        RecordFormat::Gif => encode_gif(rx, path),
+    }
+}
+
+fn encode_mp4(rx: Receiver<RecordFrame>, path: PathBuf, fps: u32, out: Option<VideoOut>) -> Result<PathBuf> {
+    encode_mp4_timed(rx, path, fps, false, out)
 }
 
 /// Render an animated graphic offline, frame by frame, to MP4 (H.264). `render(t)` draws the frame
@@ -189,7 +252,7 @@ pub fn export_animation_mp4(mut render: impl FnMut(f32) -> tiny_skia::Pixmap, se
     let fps = fps.clamp(10, 60);
     let handle = std::thread::Builder::new()
         .name("export-mp4".into())
-        .spawn(move || encode_mp4_timed(rx, out, fps, true))
+        .spawn(move || encode_mp4_timed(rx, out, fps, true, None))
         .context("spawn encoder")?;
     let frames = (seconds.max(0.5) * fps as f32).round() as u32;
     for i in 0..frames {
@@ -235,19 +298,11 @@ pub fn export_animation_webm(render: impl Fn(f32) -> tiny_skia::Pixmap, seconds:
     }
 }
 
-fn encode_mp4_timed(rx: Receiver<RecordFrame>, path: PathBuf, fps: u32, synthetic: bool) -> Result<PathBuf> {
-    use openh264::{
-        encoder::{BitRate, Encoder, EncoderConfig, FrameRate},
-        formats::{RgbaSliceU8, YUVBuffer},
-        OpenH264API,
-    };
+fn encode_mp4_timed(rx: Receiver<RecordFrame>, path: PathBuf, fps: u32, synthetic: bool, out: Option<VideoOut>) -> Result<PathBuf> {
+    use crate::video_encode::{scale_rgba, video_bps, VideoEncoder};
 
-    let config = EncoderConfig::new()
-        .bitrate(BitRate::from_bps(14_000_000))
-        .max_frame_rate(FrameRate::from_hz(fps as f32));
-    let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
-        .map_err(|e| anyhow!("H.264 encoder: {e}"))?;
-
+    // The encoder opens on the first frame, once the picture size is known.
+    let mut encoder: Option<(VideoEncoder, u32, u32)> = None;
     let mut writer: Option<mp4::Mp4Writer<BufWriter<File>>> = None;
     let mut sps: Option<Vec<u8>> = None;
     let mut pps: Option<Vec<u8>> = None;
@@ -267,42 +322,27 @@ fn encode_mp4_timed(rx: Receiver<RecordFrame>, path: PathBuf, fps: u32, syntheti
         }
         last_ms = Some(ms);
 
-        let yuv = YUVBuffer::from_rgb8_source(RgbaSliceU8::new(
-            &frame.rgba,
-            (frame.width as usize, frame.height as usize),
-        ));
-        let bitstream = encoder
-            .encode(&yuv)
-            .map_err(|e| anyhow!("encode frame: {e}"))?;
-        let annex_b = bitstream.to_vec();
-
-        let mut sample = Vec::with_capacity(annex_b.len() + 16);
-        let mut is_sync = false;
-        for nal in openh264::nal_units(&annex_b) {
-            let nal = strip_start_code(nal);
-            if nal.is_empty() {
-                continue;
-            }
-            match nal[0] & 0x1F {
-                7 => {
-                    if sps.is_none() {
-                        sps = Some(nal.to_vec());
-                    }
-                }
-                8 => {
-                    if pps.is_none() {
-                        pps = Some(nal.to_vec());
-                    }
-                }
-                kind => {
-                    if kind == 5 {
-                        is_sync = true;
-                    }
-                    sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                    sample.extend_from_slice(nal);
-                }
-            }
+        if encoder.is_none() {
+            let (w, h, kind) = match &out {
+                Some(o) => (o.width & !1, o.height & !1, o.encoder.as_str()),
+                None => (frame.width, frame.height, "software"),
+            };
+            // About three times the streaming rate: recordings are kept and edited.
+            let bps = (video_bps(w, h, fps) * 3).max(14_000_000);
+            encoder = Some((VideoEncoder::new(kind, w, h, fps, bps)?, w, h));
         }
+        let Some((enc, vw, vh)) = encoder.as_mut() else { continue };
+        let (vw, vh) = (*vw, *vh);
+        let picture = scale_rgba(&frame.rgba, frame.width, frame.height, vw, vh)?;
+        for f in enc.encode(&picture, vw, vh, false)? {
+        if sps.is_none() {
+            sps = f.sps.clone();
+        }
+        if pps.is_none() {
+            pps = f.pps.clone();
+        }
+        let is_sync = f.key;
+        let sample = f.avcc;
         if sample.is_empty() {
             continue;
         }
@@ -327,8 +367,8 @@ fn encode_mp4_timed(rx: Receiver<RecordFrame>, path: PathBuf, fps: u32, syntheti
                 timescale: 1000,
                 language: "und".into(),
                 media_conf: mp4::MediaConfig::AvcConfig(mp4::AvcConfig {
-                    width: frame.width as u16,
-                    height: frame.height as u16,
+                    width: vw as u16,
+                    height: vh as u16,
                     seq_param_set: sps,
                     pic_param_set: pps,
                 }),
@@ -349,6 +389,7 @@ fn encode_mp4_timed(rx: Receiver<RecordFrame>, path: PathBuf, fps: u32, syntheti
             )?;
         }
         pending = Some((ms, is_sync, sample));
+        }
     }
 
     if let Some(mut w) = writer {

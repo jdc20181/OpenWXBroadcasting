@@ -86,7 +86,7 @@ pub fn station_label(name: &str) -> String {
         .join(" ")
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Day16 {
     pub date: NaiveDate,
     pub hi: f32,
@@ -96,14 +96,26 @@ pub struct Day16 {
     pub code: i32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct ModelRun {
     pub name: &'static str,
     /// (date, high °F, precipitation in)
     pub days: Vec<(NaiveDate, f32, f32)>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+impl<'de> serde::Deserialize<'de> for ModelRun {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Wire {
+            name: String,
+            days: Vec<(NaiveDate, f32, f32)>,
+        }
+        let w = Wire::deserialize(d)?;
+        Ok(Self { name: crate::isolation::intern(w.name), days: w.days })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AirportDelay {
     pub code: String,
     pub kind: String,
@@ -111,7 +123,7 @@ pub struct AirportDelay {
     pub detail: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Climate {
     pub normals: Option<DayNormals>,
     /// Rain since the 1st of the month (model analysis, inches).

@@ -44,8 +44,12 @@ pub struct MainView {
     map: Entity<MapStudio>,
     severe: Entity<crate::ui::severe_center::SevereCenter>,
     winter: Entity<crate::ui::winter_studio::WinterStudio>,
+    /// Severe Center and Winter Studio share one header tab with inner tabs (CWXB-229): the one
+    /// the header tab opens (the last used).
+    weather_last: Workspace,
     graphics: Entity<GraphicsStudio>,
     show: Entity<ShowBuilder>,
+    live: Entity<crate::ui::live_tab::LiveView>,
     data: Entity<DataDiscovery>,
     media: Entity<MediaView>,
     settings: Entity<SettingsView>,
@@ -76,6 +80,7 @@ impl MainView {
         let winter = crate::perf::timed("winter view", || cx.new(|cx| crate::ui::winter_studio::WinterStudio::new(app.clone(), window, cx)));
         let graphics = crate::perf::timed("graphics view", || cx.new(|cx| GraphicsStudio::new(app.clone(), window, cx)));
         let show = crate::perf::timed("show view", || cx.new(|cx| ShowBuilder::new(app.clone(), frames.clone(), window, cx)));
+        let live = cx.new(|cx| crate::ui::live_tab::LiveView::new(app.clone(), cx));
         let data = crate::perf::timed("data view", || cx.new(|cx| DataDiscovery::new(app.clone(), window, cx)));
         let media = crate::perf::timed("media view", || cx.new(|cx| MediaView::new(app.clone(), window, cx)));
         let settings = crate::perf::timed("settings view", || cx.new(|cx| SettingsView::new(app.clone(), window, cx)));
@@ -116,11 +121,11 @@ impl MainView {
                 }
                 // "Present" in the Show workspace asks for the output window.
                 let want = app.update(cx, |s, _| std::mem::take(&mut s.want_output));
-                if want && app.read(cx).output_window.is_none() {
+                if want && !app.read(cx).output_open() {
                     this.toggle_output(cx);
                 }
                 let close = app.update(cx, |s, _| std::mem::take(&mut s.want_close_output));
-                if close && app.read(cx).output_window.is_some() {
+                if close && app.read(cx).output_open() {
                     this.toggle_output(cx);
                 }
                 // Report a bug: screenshot the app, then open the form.
@@ -141,8 +146,10 @@ impl MainView {
             map,
             severe,
             winter,
+            weather_last: Workspace::Severe,
             graphics,
             show,
+            live,
             data,
             media,
             settings,
@@ -214,6 +221,32 @@ impl MainView {
     }
 
     fn toggle_output(&mut self, cx: &mut Context<Self>) {
+        // CWXB-219 stage 2: the Program window belongs to the on-air process, so it keeps
+        // playing if the studio stalls. Falls back to a studio window if that process can't start.
+        if self.app.read(cx).remote_output {
+            crate::isolation::client::close_output();
+            self.app.update(cx, |s, cx| {
+                s.remote_output = false;
+                cx.notify();
+            });
+            return;
+        }
+        let (isolate, on_top) = { let s = self.app.read(cx); (s.settings.process_isolation, s.settings.output_always_on_top) };
+        if isolate && self.app.read(cx).output_window.is_none() {
+            match crate::isolation::client::open_output(on_top) {
+                Ok(()) => {
+                    self.app.update(cx, |s, cx| {
+                        s.remote_output = true;
+                        s.toast(ToastKind::Info, "Program output window open - press F there for fullscreen");
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(e) => {
+                    log::warn!("Program window in the on-air process unavailable ({e:#}); opening it in the studio");
+                }
+            }
+        }
         let existing = self.app.read(cx).output_window;
         if let Some(handle) = existing {
             let closed = handle.update(cx, |_, window, _| window.remove_window()).is_ok();
@@ -381,6 +414,7 @@ impl MainView {
             (true, "5") => self.set_workspace(Workspace::Media, cx),
             (true, "6") => self.set_workspace(Workspace::Severe, cx),
             (true, "7") => self.set_workspace(Workspace::Winter, cx),
+            (true, "8") => self.set_workspace(Workspace::Live, cx),
             (true, ",") => self.open_modal(Modal::Settings, window, cx),
             (false, "escape") => self.app.update(cx, |s, cx| {
                 s.modal = Modal::None;
@@ -391,6 +425,9 @@ impl MainView {
     }
 
     fn set_workspace(&mut self, workspace: Workspace, cx: &mut Context<Self>) {
+        if matches!(workspace, Workspace::Severe | Workspace::Winter) {
+            self.weather_last = workspace;
+        }
         self.app.update(cx, |s, cx| {
             s.workspace = workspace;
             cx.notify();
@@ -409,7 +446,7 @@ impl MainView {
         let black = state.black;
         let bars = state.test_pattern_on();
         let radio = state.radio;
-        let output_open = state.output_window.is_some();
+        let output_open = state.output_open();
         let update_badge = update_notice(state).map(|(_, tip, color)| (tip, color));
 
         // The window controls (min/max/close, 3 x 34 px) sit to the right of this content and the
@@ -427,12 +464,17 @@ impl MainView {
         };
         let clock = chrono::Local::now().format(clock_format).to_string();
 
+        // Severe Center and Winter Studio are one header tab with inner tabs (CWXB-229).
+        let weather_last = self.weather_last;
         let tabs = Workspace::ALL
             .iter()
             .enumerate()
+            .filter(|(_, w)| **w != Workspace::Winter)
             .map(|(i, w)| {
-                let w = *w;
-                let active = workspace == w;
+                let weather = *w == Workspace::Severe;
+                let w = if weather { weather_last } else { *w };
+                let active = if weather { matches!(workspace, Workspace::Severe | Workspace::Winter) } else { workspace == w };
+                let (label, short) = if weather { ("Severe & Winter", "Weather") } else { (w.label(), w.short_label()) };
                 div()
                     .id(("ws", i))
                     .h_full()
@@ -446,7 +488,7 @@ impl MainView {
                     .border_color(if active { ca(CYAN, 1.0) } else { ca(CYAN, 0.0) })
                     .text_color(if active { c(0xFFFFFF) } else { c(MUTED) })
                     .hover(|s| s.text_color(c(TEXT)))
-                    .child(if wide { w.label() } else { w.short_label() })
+                    .child(if wide { label } else { short })
                     // Buttons sit inside the title bar's window-drag area; occluding keeps Windows
                     // from treating a click on them as a click on the caption.
                     .occlude()
@@ -994,6 +1036,7 @@ impl Render for MainView {
             Workspace::Winter => "drawing Winter Studio",
             Workspace::Graphics => "drawing Graphics Studio",
             Workspace::Show => "drawing Show Studio",
+            Workspace::Live => "drawing Live",
             Workspace::Data => "drawing Data",
             Workspace::Media => "drawing Media",
         });
@@ -1010,10 +1053,45 @@ impl Render for MainView {
         let fill = || StyleRefinement::default().size_full();
         let body: AnyElement = match workspace {
             Workspace::Map => self.map.clone().into_any_element(),
-            Workspace::Severe => self.severe.clone().into_any_element(),
-            Workspace::Winter => self.winter.clone().cached(fill()).into_any_element(),
+            // One header tab, two inner tabs (CWXB-229): Severe Weather | Winter Weather.
+            Workspace::Severe | Workspace::Winter => {
+                let inner = |id: &'static str, text: &'static str, target: Workspace| {
+                    let on = workspace == target;
+                    div()
+                        .id(id)
+                        .h_full()
+                        .px(px(14.))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(13.))
+                        .border_b_2()
+                        .border_color(if on { ca(CYAN, 1.0) } else { ca(CYAN, 0.0) })
+                        .text_color(if on { c(0xFFFFFF) } else { c(MUTED) })
+                        .hover(|s| s.text_color(c(TEXT)))
+                        .child(text)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_workspace(target, cx)))
+                };
+                let content = if workspace == Workspace::Severe { self.severe.clone().into_any_element() } else { self.winter.clone().cached(fill()).into_any_element() };
+                col()
+                    .size_full()
+                    .child(
+                        row()
+                            .h(px(34.))
+                            .flex_shrink_0()
+                            .px(px(8.))
+                            .bg(c(0x0B0F17))
+                            .border_b_1()
+                            .border_color(c(BORDER))
+                            .child(inner("ws-inner-severe", "Severe Weather", Workspace::Severe))
+                            .child(inner("ws-inner-winter", "Winter Weather", Workspace::Winter)),
+                    )
+                    .child(div().flex_1().w_full().min_h_0().child(content))
+                    .into_any_element()
+            }
             Workspace::Graphics => self.graphics.clone().cached(fill()).into_any_element(),
             Workspace::Show => self.show.clone().into_any_element(),
+            Workspace::Live => self.live.clone().into_any_element(),
             Workspace::Data => self.data.clone().cached(fill()).into_any_element(),
             Workspace::Media => self.media.clone().cached(fill()).into_any_element(),
         };

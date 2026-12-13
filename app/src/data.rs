@@ -570,7 +570,7 @@ pub struct StormCells {
 // SPC outlooks (/api/weather/spc-outlooks)
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpcArea {
     pub label: String,
     pub rank: i32,
@@ -616,7 +616,7 @@ pub fn parse_spc_intensity(value: &serde_json::Value) -> Vec<SpcArea> {
     out
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpcDay {
     pub day: u8,
     pub label: String,
@@ -751,7 +751,7 @@ pub fn parse_spc_day48(day: u8, value: &serde_json::Value) -> SpcDay {
 }
 
 /// One SPC probability layer ("tornado", "hail", "wind" or "severe").
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpcHazard {
     pub key: String,
     pub label: String,
@@ -776,7 +776,7 @@ impl SpcDay {
 // SPC mesoscale discussions (NOAA map services)
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MesoDiscussion {
     /// "MD 1234" or similar.
     pub name: String,
@@ -979,7 +979,7 @@ pub fn parse_mesoscale(value: &serde_json::Value) -> Vec<MesoDiscussion> {
 // ---------------------------------------------------------------------------------------------
 
 /// One airport observation (METAR) for station plots.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Metar {
     pub id: String,
     pub name: String,
@@ -1019,7 +1019,7 @@ pub fn parse_metars(value: &serde_json::Value) -> Vec<Metar> {
     }).collect()
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct WxSnapshot {
     pub radar: Option<RadarIndex>,
     /// Airport observations over the map (Layers > Airport obs).
@@ -1130,7 +1130,7 @@ pub struct DataHealth {
 // Lightning (site feed: /api/public/lightning.json, Blitzortung relay)
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Strike {
     pub lat: f64,
     pub lon: f64,
@@ -1616,7 +1616,7 @@ pub fn motion_from_text(text: &str) -> Option<StormMotion> {
 // NWS Local Storm Reports (Iowa Environmental Mesonet GeoJSON)
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StormReport {
     pub lat: f64,
     pub lon: f64,
@@ -1711,7 +1711,7 @@ pub fn parse_lsr(value: &serde_json::Value) -> Vec<StormReport> {
 // INDOT traffic events (DCWeather API /api/indot/events)
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RoadEvent {
     pub kind: String,
     pub label: String,

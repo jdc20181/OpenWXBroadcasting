@@ -171,6 +171,10 @@ pub struct ProgramState {
     pub graphic_state: String,
     pub hidden_layers: Vec<String>,
     pub paused_at: Option<f32>,
+    /// Map style inputs the studio uses (CWXB-219: the on-air process rebuilds the same map
+    /// renderers from them): "latest" product refresh key and the oldest radar frame.
+    pub refresh_key: i64,
+    pub radar_earliest: Option<i64>,
 }
 
 impl ProgramState {
@@ -200,6 +204,8 @@ impl ProgramState {
             graphic_state: String::new(),
             hidden_layers: Vec::new(),
             paused_at: None,
+            refresh_key: 0,
+            radar_earliest: None,
         }
     }
 }
@@ -231,6 +237,7 @@ pub struct FrameStats {
 }
 
 /// Straight RGBA frame for the recorder.
+#[derive(Clone)]
 pub struct RecordFrame {
     pub width: u32,
     pub height: u32,
@@ -614,6 +621,13 @@ impl Compositor {
                 }
             }
 
+            // Presenter webcam (CWXB-188, off by default), under the ticker, captions and black.
+            if state.settings.webcam_on {
+                if let Some(cam) = crate::camera::latest() {
+                    let border = crate::gfx::parse_color("$primary", &state.settings.brand);
+                    crate::camera::draw(Arc::make_mut(&mut program_pm), &cam, &state.settings.webcam_corner, state.settings.webcam_size, &state.settings.webcam_shape, border);
+                }
+            }
             if let Some(text) = &state.ticker {
                 draw_ticker(Arc::make_mut(&mut program_pm), renderer.glyphs(), text, frame_no, &state.settings.brand);
             }
@@ -882,7 +896,7 @@ impl Compositor {
                     if data_time.is_none() { title.push_str(" · NO FRAME"); }
                 }
                 let data_label = data_time.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|t| {
-                    t.with_timezone(&chrono::Local).format(if settings.clock_24h { "%a %H:%M" } else { "%a %-I %p" }).to_string()
+                    t.with_timezone(&chrono::Local).format(if settings.clock_24h { "%a %b %-d %H:%M" } else { "%a %b %-d %-I %p" }).to_string()
                 });
                 let time = if data_label.is_some() {
                     data_label.as_deref()
@@ -948,6 +962,9 @@ impl Compositor {
         let slots = state.map_overlay_slots.iter().map(|slot| slot.as_ref().map(|(doc, started)| (doc, *started)));
         for (key, overlay) in MapScene::OVERLAY_POSITIONS.into_iter().zip(std::iter::once(primary).chain(slots)) {
             let Some((doc, started)) = overlay else { continue };
+            // No alerts in 24/7 mode: the crawl rotates the forecast and conditions (crawl_idle.rs).
+            let idle = crate::crawl_idle::current().and_then(|i| crate::crawl_idle::apply(doc, &i));
+            let doc = idle.as_ref().unwrap_or(doc);
             // Alert crawl: "SPONSORED BY" in the label box now and then (crawl_sponsor.rs).
             let blended = crate::crawl_sponsor::apply(doc);
             let doc = blended.as_ref().unwrap_or(doc);
@@ -1071,6 +1088,13 @@ fn draw_data_under(
     shared_valid: Option<i64>,
 ) -> Option<i64> {
     let data = &scene.data;
+    // Dual-pol single-site radar (CC / ZDR) is decoded and shaded here, not by map tiles.
+    if scene.radar.enabled && scene.radar.source == crate::map::scene::RadarSource::Site && scene.radar.product.is_dual_pol() {
+        let site = scene.radar.resolved_site(vp.view.lat, vp.view.lon);
+        if let Some(scan) = crate::map::dualpol::latest(&site, scene.radar.product) {
+            overlays_layers::render_dualpol(pm, vp, &scan, scene.radar.product, scene.radar.opacity);
+        }
+    }
     if data.field.is_none() && !data.wind_particles && !data.isobars && !data.wind_barbs {
         return None;
     }
