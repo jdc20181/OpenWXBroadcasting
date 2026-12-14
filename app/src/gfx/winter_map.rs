@@ -571,7 +571,10 @@ fn draw_shape_inner(off: &mut Pixmap, glyphs: &mut GlyphCache, zone: &winter::Zo
         }
     };
     let (Some(&a), Some(&bp)) = (pts.first(), pts.get(1)) else {
-        dot(off, pts[0]);
+        // No point yet: "Box" was just clicked. (This read pts[0] and closed the app, 2026-12-13.)
+        if let Some(&first) = pts.first() {
+            dot(off, first);
+        }
         return None;
     };
     let path = shape_path(&zone.shape, a, bp, unit)?;
@@ -737,6 +740,19 @@ fn draw_blips(off: &mut Pixmap, glyphs: &mut GlyphCache, map: &WinterMap, s: &St
 mod tests {
     use crate::winter::{WinterGrid, WinterKind, WinterMap};
 
+    /// Every shape draws with no point, one point and both (a box with none closed the app).
+    #[test]
+    fn unfinished_shapes_draw() {
+        let mut pm = tiny_skia::Pixmap::new(200, 120).unwrap();
+        let mut glyphs = crate::gfx::text::GlyphCache::default();
+        for shape in ["box", "circle", "arrow"] {
+            for pts in [&[][..], &[(40.0, 40.0)], &[(40.0, 40.0), (120.0, 80.0)]] {
+                let zone = crate::winter::Zone { label: "Test".into(), color: "#9FD8FF".into(), points: Vec::new(), open: true, shape: shape.into() };
+                super::draw_shape(&mut pm, &mut glyphs, &zone, pts, (159, 216, 255), 0.5, "Arial", None);
+            }
+        }
+    }
+
     /// Live check (network, --ignored; writes to CWX_QA_NEW_DIR): fetches an NBM and an HRRR loop
     /// through the app's relay and draws the split-screen model panel over Indiana (CWXB-231).
     #[test]
@@ -751,7 +767,7 @@ mod tests {
         let region = crate::futurecast::Region::for_view(crate::config::GeoView { lat: 38.4, lon: -86.9, zoom: 7.0 }).unwrap();
         for (i, (label, source, product)) in super::MODEL_PANELS.iter().enumerate().filter(|(i, _)| [0usize, 2].contains(i)) {
             let hours = if *source == crate::futurecast::Source::Hrrr { 18 } else { 48 };
-            let model = match crate::net::runtime().block_on(crate::futurecast::fetch(&base, region, hours, *source, None)) {
+            let model = match crate::net::runtime().block_on(crate::futurecast::fetch(&base, region, hours, *source, None, None)) {
                 Ok(m) => m,
                 Err(e) => {
                     println!("{label}: fetch failed: {e:#}");

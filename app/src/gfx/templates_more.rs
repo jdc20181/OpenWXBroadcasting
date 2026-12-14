@@ -268,6 +268,92 @@ pub fn arrival_map(snow: bool) -> GraphicDoc {
     doc
 }
 
+/// Legend swatch layers of a chance map are named "Chance step 1".."Chance step 9" (10%..90%+),
+/// so the Graphics Studio can recolour them when the map switches between snow, ice and rain.
+pub const CHANCE_STEP: &str = "Chance step ";
+
+/// "Chance of X" map (CWXB-234): the home area shaded by NOAA's chance of more than an amount
+/// (snow / ice from WPC, rain from the NBM), a stepped 10-90% legend, town percentages on the
+/// map, the home value, the date badge for the window's first day and the source tag. The amount
+/// and period are the map layer's spec (`chance:snow:2:72`), picked in the inspector.
+pub fn chance_map(spec: &str) -> GraphicDoc {
+    let parsed = crate::gfx::chance_map::parse(spec).unwrap_or_else(|| crate::gfx::chance_map::parse("chance").expect("default spec"));
+    let mut doc = GraphicDoc::new(&parsed.title(), if parsed.kind == crate::gfx::chance_map::Kind::Rain { "Forecast" } else { "Winter" }, Some(Fill::linear("#050B18", "#0E1E38", 160.0)));
+    header(&mut doc, "{{chance.title}}", "{{chance.window}}");
+    doc.layers.push(Layer::risk_map("Chance map", 80.0, 170.0, 1180.0, 790.0, &parsed.to_spec()).with_anim(AnimKind::Fade, 0.2, 0.5));
+    doc.layers.push(panel("Legend panel", 1300.0, 190.0, 540.0, 760.0).with_anim(AnimKind::Fade, 0.3, 0.4));
+    doc.layers.push(caps(text("Legend title", (1320.0, 205.0, 330.0, 56.0), "Chance", DISPLAY, 34.0, Weight::Black, "#FFFFFF", Align::Left), 1.5).with_anim(AnimKind::Rise, 0.35, 0.4));
+    doc.layers.push(wrapped(text("Legend what", (1320.0, 250.0, 340.0, 40.0), "of {{chance.what}}", BODY, 26.0, Weight::SemiBold, "#B9C6DA", Align::Left)).with_anim(AnimKind::Rise, 0.4, 0.4));
+    // Highest step on top, like a thermometer.
+    let colors = parsed.kind.colors();
+    for i in (0..9).rev() {
+        let row = 8 - i;
+        let y = 305.0 + row as f32 * 58.0;
+        let d = 0.45 + row as f32 * 0.04;
+        doc.layers.push(Layer::rect(&format!("{CHANCE_STEP}{}", i + 1), 1330.0, y, 84.0, 50.0, Fill::solid(colors[i]), 8.0).with_anim(AnimKind::Zoom, d, 0.35));
+        let label = if i == 8 { "90%+".to_string() } else { format!("{}%", (i + 1) * 10) };
+        doc.layers.push(text(&format!("Step {} label", i + 1), (1430.0, y + 4.0, 160.0, 46.0), &label, DISPLAY, 34.0, Weight::Black, "#FFFFFF", Align::Left).with_anim(AnimKind::Rise, d, 0.35));
+    }
+    doc.layers.push(Layer::date_badge("Date badge", 1680.0, 305.0, 140.0, 190.0, "{{chance.date}}", false).with_anim(AnimKind::Zoom, 0.6, 0.45));
+    doc.layers.push(Layer::rect("Home rule", 1330.0, 838.0, 480.0, 3.0, Fill::solid("rgba(255,255,255,0.18)"), 0.0).with_anim(AnimKind::Grow, 0.8, 0.4));
+    doc.layers.push(wrapped(caps(text("Home value", (1330.0, 852.0, 480.0, 84.0), "{{location}}: {{chance.home}}", DISPLAY, 40.0, Weight::Black, "$primary", Align::Left), 1.0)).with_anim(AnimKind::Rise, 0.85, 0.4));
+    footer(&mut doc, "{{station}}", "{{chance.source}} • {{chance.issued}}");
+    doc.look = "modern".into();
+    doc
+}
+
+/// NOAA MRMS map (hail swath, rotation tracks or radar rain estimate): the home area shaded from
+/// the latest MRMS grid, a legend of the product's bands, town values, the home value, date badge
+/// and source. `spec` is `mrms:hail`, `mrms:rotation` or `mrms:rain:24`.
+pub fn mrms_map(spec: &str) -> GraphicDoc {
+    let product = crate::gfx::mrms_map::Product::parse(spec).unwrap_or(crate::gfx::mrms_map::Product::Hail);
+    let mut doc = GraphicDoc::new(&product.title(), if matches!(product, crate::gfx::mrms_map::Product::Rain(_) | crate::gfx::mrms_map::Product::Obs(_) | crate::gfx::mrms_map::Product::Qpf7) { "Forecast" } else { "Severe" }, Some(Fill::linear("#050B18", "#0E1E38", 160.0)));
+    header(&mut doc, "{{mrms.title}}", "{{mrms.time}}");
+    doc.layers.push(Layer::risk_map("MRMS map", 80.0, 170.0, 1180.0, 790.0, spec).with_anim(AnimKind::Fade, 0.2, 0.5));
+    doc.layers.push(panel("Legend panel", 1300.0, 190.0, 540.0, 760.0).with_anim(AnimKind::Fade, 0.3, 0.4));
+    let heading = match product {
+        crate::gfx::mrms_map::Product::Hail => "Largest hail",
+        crate::gfx::mrms_map::Product::Rotation => "Rotation",
+        crate::gfx::mrms_map::Product::Rain(_) | crate::gfx::mrms_map::Product::Obs(_) | crate::gfx::mrms_map::Product::Qpf7 => "Rain",
+        crate::gfx::mrms_map::Product::Coverage => "Lowest beam",
+    };
+    doc.layers.push(caps(text("Legend title", (1320.0, 205.0, 330.0, 56.0), heading, DISPLAY, 34.0, Weight::Black, "#FFFFFF", Align::Left), 1.5).with_anim(AnimKind::Rise, 0.35, 0.4));
+    let (_, labels) = product.bands();
+    let colors = product.colors();
+    let n = labels.len();
+    let row_h = (520.0 / n as f32).min(70.0);
+    for i in (0..n).rev() {
+        let row = n - 1 - i;
+        let y = 285.0 + row as f32 * row_h;
+        let d = 0.45 + row as f32 * 0.04;
+        doc.layers.push(Layer::rect(&format!("Band {} swatch", i + 1), 1330.0, y, 70.0, row_h - 10.0, Fill::solid(colors[i]), 8.0).with_anim(AnimKind::Zoom, d, 0.35));
+        doc.layers.push(wrapped(text(&format!("Band {} label", i + 1), (1414.0, y + 2.0, 250.0, row_h - 8.0), labels[i], BODY, (row_h * 0.45).min(28.0), Weight::Bold, "#FFFFFF", Align::Left)).with_anim(AnimKind::Rise, d, 0.35));
+    }
+    doc.layers.push(Layer::date_badge("Date badge", 1680.0, 285.0, 140.0, 190.0, "{{mrms.date}}", false).with_anim(AnimKind::Zoom, 0.6, 0.45));
+    doc.layers.push(Layer::rect("Home rule", 1330.0, 838.0, 480.0, 3.0, Fill::solid("rgba(255,255,255,0.18)"), 0.0).with_anim(AnimKind::Grow, 0.8, 0.4));
+    doc.layers.push(wrapped(caps(text("Home value", (1330.0, 852.0, 480.0, 84.0), "{{location}}: {{mrms.home}}", DISPLAY, 40.0, Weight::Black, "$primary", Align::Left), 1.0)).with_anim(AnimKind::Rise, 0.85, 0.4));
+    footer(&mut doc, "{{station}}", "{{mrms.source}}");
+    doc.look = "modern".into();
+    doc
+}
+
+/// Tropical Rain Outlook: WPC's 7-day rain forecast with the active storm's name, or a clear
+/// "No active storms" when the tropics are quiet (the map still shows the week's rain).
+pub fn tropical_rain() -> GraphicDoc {
+    let mut doc = mrms_map("mrms:wpc:7");
+    doc.name = "Tropical Rain Outlook".into();
+    for l in doc.layers.iter_mut() {
+        if let crate::gfx::model::LayerKind::Text { text, .. } = &mut l.kind {
+            match l.name.as_str() {
+                "Title" => *text = "Tropical Rain Outlook".into(),
+                "Header right" => *text = "{{tropical.name}} • {{mrms.time}}".into(),
+                _ => {}
+            }
+        }
+    }
+    doc
+}
+
 /// Storms Possible with the county risk map: the map beside the level and hazard meters.
 pub fn severe_day_map(day: u8) -> GraphicDoc {
     let p = if day == 1 { "spc.home".to_string() } else { format!("spc.day{day}.home") };

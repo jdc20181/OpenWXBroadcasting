@@ -97,6 +97,7 @@ const REMIX: &[(&str, &[u8])] = &[
     ("road-map-line", include_bytes!("../../assets/icons/remix/road-map-line.svg")),
     ("vidicon-line", include_bytes!("../../assets/icons/remix/vidicon-line.svg")),
     ("arrow-left-right-line", include_bytes!("../../assets/icons/remix/arrow-left-right-line.svg")),
+    ("subtract-line", include_bytes!("../../assets/icons/remix/subtract-line.svg")),
 ];
 
 /// True when a Remix icon with this name is bundled.

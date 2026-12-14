@@ -91,7 +91,9 @@ pub fn render_dualpol(pm: &mut Pixmap, vp: &Viewport, scan: &crate::map::dualpol
     let alpha = (opacity.clamp(0.0, 1.0) * 255.0) as u8;
     let color = match product {
         crate::map::scene::SiteProduct::Correlation => crate::map::dualpol::cc_color,
-        _ => crate::map::dualpol::zdr_color,
+        crate::map::scene::SiteProduct::DiffReflectivity => crate::map::dualpol::zdr_color,
+        crate::map::scene::SiteProduct::Velocity => crate::map::dualpol::velocity_color,
+        _ => crate::map::dualpol::dbz_color,
     };
     render_samples(pm, vp, |lat, lon| scan.value(lat, lon).and_then(color).map(|[r, g, b]| [r, g, b, alpha]));
 }

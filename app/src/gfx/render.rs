@@ -7,6 +7,24 @@ use tiny_skia::{
     PathBuilder, Pattern, Pixmap, PixmapPaint, Point, Rect, Shader, SpreadMode, Stroke, Transform,
 };
 
+/// Layers whose drawing code failed, and when (graphic id / layer id).
+static LAYER_FAULTS: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+const LAYER_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn layer_faulted(key: &str) -> bool {
+    LAYER_FAULTS.lock().is_ok_and(|l| l.iter().any(|(k, at)| k == key && at.elapsed() < LAYER_RETRY))
+}
+
+fn note_layer_fault(key: String, graphic: &str, layer: &str) {
+    let Ok(mut faults) = LAYER_FAULTS.lock() else { return };
+    let known = faults.iter().any(|(k, _)| *k == key);
+    faults.retain(|(k, _)| *k != key);
+    faults.push((key, std::time::Instant::now()));
+    if !known {
+        crate::devlog::push(crate::devlog::Level::Error, "graphics", format!("\"{layer}\" in \"{graphic}\" couldn't be drawn and was left out; the log file has the details"));
+    }
+}
+
 use crate::{
     config::Brand,
     data::legend_stops,
@@ -179,6 +197,10 @@ pub fn fill_paint(fill: &Fill, brand: &Brand, rect: (f32, f32, f32, f32), opacit
     paint.anti_alias = true;
     match fill {
         Fill::Solid { color } => paint.set_color(with_alpha(parse_color(color, brand), opacity)),
+        Fill::Theme => {
+            let active = crate::gfx::theme::active();
+            return fill_paint(&active.theme.background_fill(), brand, rect, opacity);
+        }
         Fill::Linear { from, to, angle } => {
             let (x, y, w, h) = rect;
             let (sin, cos) = angle.to_radians().sin_cos();
@@ -286,6 +308,22 @@ impl GraphicsRenderer {
         loaded
     }
 
+    /// The picture behind a graphic with the theme background, when the theme uses one: the
+    /// current sky (`{{sky_image}}`) or a season picture from the media library. None falls
+    /// back to the theme's gradient.
+    fn theme_picture(&mut self, theme: &crate::gfx::theme::Theme, ctx: &RenderCtx) -> Option<Arc<Pixmap>> {
+        use crate::gfx::theme::BackgroundKind;
+        let name = match theme.background.kind {
+            BackgroundKind::Gradient => return None,
+            BackgroundKind::Sky => ctx.bindings.apply("{{sky_image}}").trim().to_string(),
+            BackgroundKind::SeasonImage => crate::gfx::theme::season_image(theme, ctx.media_dir, chrono::Local::now().date_naive())?,
+        };
+        if name.is_empty() || name.contains("{{") || name.contains("..") {
+            return None;
+        }
+        self.media_pixmap(ctx.media_dir, &name)
+    }
+
     fn brand_wordmark(&mut self) -> Option<Arc<Pixmap>> {
         if let Some(logo) = self.media.get("{{brand}}") {
             return logo.clone();
@@ -311,6 +349,14 @@ impl GraphicsRenderer {
 
     /// Render `doc` at its animation time into `pm` (scaled to the pixmap size).
     pub fn render(&mut self, pm: &mut Pixmap, doc: &GraphicDoc, ctx: &RenderCtx) {
+        // Theme (CWXB-236): the active theme's colours (and fonts when switched on), and once a
+        // theme is picked, its frame look and background. Graphics keep their own content.
+        let active = crate::gfx::theme::active();
+        let themed_brand = active.theme.brand(ctx.brand, active.fonts);
+        let themed_ctx = RenderCtx { bindings: ctx.bindings, brand: &themed_brand, time: ctx.time, out_time: ctx.out_time, media_dir: ctx.media_dir };
+        let ctx = &themed_ctx;
+        let restyled = crate::gfx::theme::restyle(doc, &active, &themed_brand);
+        let doc = restyled.as_ref().unwrap_or(doc);
         // Automatic reflow: stacked containers close up around empty or hidden children.
         let reflowed;
         let doc = if doc.layers.iter().any(|l| !l.stack.is_empty()) {
@@ -327,7 +373,21 @@ impl GraphicsRenderer {
         let base = Transform::from_scale(sx, sy);
 
         if let Some(background) = &doc.background {
-            if let Some(rect) = Rect::from_xywh(0.0, 0.0, doc.width as f32, doc.height as f32) {
+            let picture = if *background == Fill::Theme { self.theme_picture(&active.theme, ctx) } else { None };
+            if let (Some(img), Some(rect)) = (picture, Rect::from_xywh(0.0, 0.0, doc.width as f32, doc.height as f32)) {
+                // Sky or season picture, cover-fitted and dimmed so text stays readable.
+                let opacity = ctx.out_time.map_or(1.0, |t| 1.0 - (t / 0.4).clamp(0.0, 1.0));
+                let (w, h, iw, ih) = (doc.width as f32, doc.height as f32, img.width() as f32, img.height() as f32);
+                let s = (w / iw).max(h / ih);
+                let ts = Transform::from_translate((w - iw * s) / 2.0, (h - ih * s) / 2.0).pre_scale(s, s);
+                let mut paint = Paint::default();
+                paint.shader = Pattern::new((*img).as_ref(), SpreadMode::Pad, FilterQuality::Bicubic, opacity, ts);
+                pm.fill_rect(rect, &paint, base, None);
+                let dim = active.theme.background.dim.clamp(0.0, 1.0) * opacity;
+                if dim > 0.0 {
+                    pm.fill_rect(rect, &solid_paint(Color::from_rgba(0.0, 0.0, 0.0, dim).unwrap_or(Color::BLACK)), base, None);
+                }
+            } else if let Some(rect) = Rect::from_xywh(0.0, 0.0, doc.width as f32, doc.height as f32) {
                 let mut opacity = 1.0;
                 if let Some(out_t) = ctx.out_time {
                     opacity = 1.0 - (out_t / 0.4).clamp(0.0, 1.0);
@@ -349,7 +409,16 @@ impl GraphicsRenderer {
                     continue;
                 }
             }
-            self.render_layer(pm, doc, layer, ctx, base, sx.min(sy));
+            // A fault in one layer leaves that layer out; the rest of the graphic still draws and
+            // the app stays open. It is tried again after a few seconds.
+            let key = format!("{}/{}", doc.id, layer.id);
+            if layer_faulted(&key) {
+                continue;
+            }
+            let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render_layer(pm, doc, layer, ctx, base, sx.min(sy))));
+            if drawn.is_err() {
+                note_layer_fault(key, &doc.name, &layer.name);
+            }
         }
         // Branding > "Made" stamp on every full-screen graphic (not overlays such as lower
         // thirds), unless the graphic has its own date badge with a made line (CWXB-235).
@@ -421,7 +490,18 @@ impl GraphicsRenderer {
                 draw_risk_meter(pm, &mut self.glyphs, local, mask, w, h, level * grow, level, style, *labels, opacity, &font);
             }
             LayerKind::Rect { fill, stroke, radius, skew, sheen } => {
-                let path = if skew.abs() > 0.001 { plate_path(w, h, *skew) } else { rounded_rect(0.0, 0.0, w, h, *radius) };
+                // Content panels follow the picked theme's panel style (CWXB-236).
+                let active = crate::gfx::theme::active();
+                let themed = if active.explicit || matches!(fill, Fill::Solid { color } if color == crate::gfx::theme::PANEL_TOKEN) {
+                    active.theme.panel_override(fill, &doc.look, ctx.brand)
+                } else {
+                    None
+                };
+                let (fill, stroke, radius) = match &themed {
+                    Some((f, s, r)) => (f, s.as_ref().or(stroke.as_ref()), r.unwrap_or(*radius)),
+                    None => (fill, stroke.as_ref(), *radius),
+                };
+                let path = if skew.abs() > 0.001 { plate_path(w, h, *skew) } else { rounded_rect(0.0, 0.0, w, h, radius) };
                 if let Some(path) = path {
                     let paint = fill_paint(fill, ctx.brand, (0.0, 0.0, w, h), opacity);
                     pm.fill_path(&path, &paint, FillRule::Winding, local, mask);

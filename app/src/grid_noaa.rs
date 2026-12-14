@@ -488,6 +488,36 @@ fn decode(bytes: &[u8], points: &[(f64, f64)]) -> Result<HashMap<F, Vec<f32>>> {
     Ok(out)
 }
 
+/// The first record of a GRIB2 file sampled at `points` (lat, lon), with the run's reference time
+/// (Unix seconds). Used by the "chance of" graphics (WPC winter probabilities, NBM rain
+/// probabilities) on Lambert or lat/lon grids.
+pub fn sample_first_record(bytes: &[u8], points: &[(f64, f64)]) -> Result<(Vec<f32>, i64)> {
+    let message = grib::from_reader(std::io::Cursor::new(bytes))?;
+    let (_, field) = message.iter().next().context("GRIB file has no records")?;
+    let t = field.identification().ref_time_unchecked();
+    let run = chrono::NaiveDate::from_ymd_opt(t.year as i32, t.month as u32, t.day as u32)
+        .and_then(|d| d.and_hms_opt(t.hour as u32, t.minute as u32, t.second as u32))
+        .context("GRIB reference time is invalid")?
+        .and_utc()
+        .timestamp();
+    let (index, cells_len, sampler) = if let Ok(grib::GridDefinitionTemplateValues::Template30(spec)) = grib::GridDefinitionTemplateValues::try_from(field.grid_def()) {
+        let spec = LambertSpec::new(&spec)?;
+        let index = field.ij()?.map(|(i, j)| j * spec.ni + i).collect::<Vec<_>>();
+        ensure!(index.iter().all(|k| *k < spec.ni * spec.nj), "NOAA grid indices are out of range");
+        (index, spec.ni * spec.nj, Sampler::lambert(&spec, points))
+    } else {
+        let coordinates: Vec<(f64, f64)> = field.latlons()?.map(|(lat, lon)| (lat as f64, (lon as f64 + 180.0).rem_euclid(360.0) - 180.0)).collect();
+        ensure!(!coordinates.is_empty() && coordinates.len() <= 4_000_000, "grid is empty or too large");
+        (((0..coordinates.len()).collect()), coordinates.len(), Sampler::nearest(&coordinates, points))
+    };
+    let decoder = grib::Grib2SubmessageDecoder::from(field)?;
+    let mut cells = vec![f32::NAN; cells_len];
+    for (k, value) in index.iter().zip(decoder.dispatch()?) {
+        cells[*k] = value;
+    }
+    Ok((sampler.sample(&cells), run))
+}
+
 /// Relative humidity (%) from temperature and dew point (K), Magnus formula.
 fn relative_humidity(t: f32, td: f32) -> f32 {
     let e = |c: f32| (17.625 * c / (c + 243.04)).exp();
@@ -717,8 +747,28 @@ const RRFS_FIELDS: &[&str] = &[
 /// ECMWF open-data surface parameters the grid uses.
 const ECMWF_FIELDS: &[&str] = &["2t", "2d", "10u", "10v", "10fg", "msl", "tcc", "tp", "ptype", "mucape"];
 
-/// One hour's file for a model: the map's fields over the view (cropped where the source can).
-async fn fetch_file(feed: Feed, run: i64, lead: i64, (north, south, west, east): (f64, f64, f64, f64), timeout: std::time::Duration) -> Result<bytes::Bytes> {
+/// One hour's file for a model, from disk when this run's file was downloaded before (CWXB-109).
+async fn fetch_file(feed: Feed, run: i64, lead: i64, bounds: (f64, f64, f64, f64), timeout: std::time::Duration) -> Result<bytes::Bytes> {
+    let (north, south, west, east) = bounds;
+    let snap = |v: f64, up: bool| if up { (v / 5.0).ceil() as i32 * 5 } else { (v / 5.0).floor() as i32 * 5 };
+    let (kind, area) = match feed {
+        // The relay snaps a region outward to whole 5°, so nearby views share their files.
+        Feed::Relay(source) => (format!("grid-{source}"), (snap(south, false), snap(west, false), snap(north, true), snap(east, true))),
+        Feed::Gem => ("grid-gem".to_string(), (south.floor() as i32, west.floor() as i32, north.ceil() as i32, east.ceil() as i32)),
+        // Whole files: the same for every view.
+        Feed::Rrfs => ("grid-rrfs".to_string(), (0, 0, 0, 0)),
+        Feed::Ecmwf => ("grid-ecmwf".to_string(), (0, 0, 0, 0)),
+    };
+    if let Some(bytes) = crate::model_cache::get(&kind, area, run, lead) {
+        return Ok(bytes.into());
+    }
+    let bytes = download_file(feed, run, lead, bounds, timeout).await?;
+    crate::model_cache::put(&kind, area, run, lead, &bytes);
+    Ok(bytes)
+}
+
+/// The same from the model's maker: the map's fields over the view (cropped where the source can).
+async fn download_file(feed: Feed, run: i64, lead: i64, (north, south, west, east): (f64, f64, f64, f64), timeout: std::time::Duration) -> Result<bytes::Bytes> {
     let (date, hh) = run_parts(run);
     match feed {
         Feed::Relay(source) => {

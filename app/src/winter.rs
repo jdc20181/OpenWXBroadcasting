@@ -133,6 +133,11 @@ impl Zone {
     pub fn points_needed(&self) -> usize {
         if self.shape.is_empty() { 3 } else { 2 }
     }
+
+    /// Finished, with enough points to draw.
+    fn complete(&self) -> bool {
+        !self.open && self.points.len() >= self.points_needed()
+    }
 }
 
 /// Only the counties within `km` of a point (the home area), instead of whole states.
@@ -626,8 +631,19 @@ fn store() -> &'static RwLock<Arc<Vec<WinterMap>>> {
     static S: OnceLock<RwLock<Arc<Vec<WinterMap>>>> = OnceLock::new();
     S.get_or_init(|| {
         let maps = std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str::<Vec<WinterMap>>(&s).ok()).unwrap_or_default();
+        let maps = without_unfinished(&maps);
         RwLock::new(Arc::new(maps))
     })
+}
+
+/// The maps without shapes still being drawn: a half-drawn one is never written to the file, and
+/// one left there by an older version is dropped on load.
+fn without_unfinished(maps: &[WinterMap]) -> Vec<WinterMap> {
+    let mut maps = maps.to_vec();
+    for m in &mut maps {
+        m.zones.retain(Zone::complete);
+    }
+    maps
 }
 
 fn path() -> std::path::PathBuf {
@@ -675,7 +691,7 @@ fn write(maps: &[WinterMap]) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(json) = serde_json::to_string(maps) {
+    if let Ok(json) = serde_json::to_string(&without_unfinished(maps)) {
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, &p);
@@ -844,6 +860,17 @@ mod tests {
         assert_eq!(p["reviewed"], false);
         assert_eq!(p["scope"]["bbox"][0], -88.0);
         assert!(crate::gfx::templates::build(&key).is_some());
+    }
+
+    #[test]
+    fn unfinished_shapes_are_not_kept() {
+        let mut m = WinterMap::new(WinterKind::Snow, "18");
+        let zone = |points: Vec<(f64, f64)>, open, shape: &str| Zone { label: String::new(), color: "#fff".into(), points, open, shape: shape.into() };
+        let two = vec![(-87.0, 38.0), (-86.0, 39.0)];
+        m.zones = vec![zone(vec![], true, "box"), zone(two.clone(), false, "box"), zone(two.clone(), false, ""), zone(two, true, "arrow")];
+        let kept = without_unfinished(&[m]);
+        assert_eq!(kept[0].zones.len(), 1);
+        assert_eq!(kept[0].zones[0].shape, "box");
     }
 
     #[test]

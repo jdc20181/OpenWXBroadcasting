@@ -253,7 +253,9 @@ pub struct SiteReplay {
     pub scans: Vec<i64>,
 }
 
-pub async fn site_replay(base: &str, site: String) -> Result<SiteReplay> {
+/// Archived storm-relative velocity scans for a site, newest last, at most 50 frames. `hours`
+/// keeps only the last N hours (CWXB-181: a short live-style SRV loop); None keeps all.
+pub async fn site_replay(base: &str, site: String, hours: Option<u32>) -> Result<SiteReplay> {
     let data = crate::net::get_json(&format!("{}/api/weatherbroadcaster/archive-scans?site={site}", base.trim_end_matches('/'))).await?;
     let mut scans = data["scans"].as_array().into_iter().flatten()
         .filter_map(|scan| {
@@ -263,6 +265,9 @@ pub async fn site_replay(base: &str, site: String) -> Result<SiteReplay> {
         }).collect::<Vec<_>>();
     scans.sort_unstable();
     scans.dedup();
+    if let (Some(h), Some(&newest)) = (hours, scans.last()) {
+        scans.retain(|t| *t >= newest - i64::from(h) * 3600);
+    }
     anyhow::ensure!(!scans.is_empty(), "No archived storm-relative velocity scans for K{site}");
     let stride = scans.len().div_ceil(49);
     let last = scans.last().copied().unwrap();

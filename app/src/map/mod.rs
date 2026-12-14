@@ -1,10 +1,12 @@
 pub mod boundaries;
 pub mod dualpol;
+pub mod echo_tops;
 pub mod engine;
 pub mod extras;
 pub mod geo;
 pub mod layers;
 pub mod locator;
+pub mod loop_fade;
 pub mod overlays;
 pub mod scene;
 pub mod site_radar;

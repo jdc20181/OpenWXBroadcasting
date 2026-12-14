@@ -596,6 +596,7 @@ impl GraphicsStudio {
             LayerKind::Rect { fill, .. } | LayerKind::Ellipse { fill, .. } => match fill {
                 Fill::Solid { color: c } => *c = color,
                 Fill::Linear { from, .. } => *from = color,
+                Fill::Theme => *fill = Fill::solid(&color),
             },
             _ => {}
         });
@@ -1635,12 +1636,12 @@ impl GraphicsStudio {
                     .child(
                         row()
                             .gap(px(6.))
-                            .child(button_small("new-full", "+ Full screen").on_click(cx.listener(|this, _, window, cx| {
+                            .child(button_small("new-full", "New full screen").on_click(cx.listener(|this, _, window, cx| {
                                 let doc = templates::blank(false);
                                 this.open(doc, window, cx);
                                 this.dirty = true;
                             })))
-                            .child(button_small("new-ovl", "+ Overlay").on_click(cx.listener(|this, _, window, cx| {
+                            .child(button_small("new-ovl", "New overlay").on_click(cx.listener(|this, _, window, cx| {
                                 let doc = templates::blank(true);
                                 this.open(doc, window, cx);
                                 this.dirty = true;
@@ -2001,7 +2002,7 @@ impl GraphicsStudio {
             .child(button_small("undo", "Undo").on_click(cx.listener(|this, _, window, cx| this.undo(window, cx))))
             .child(button_small("redo", "Redo").on_click(cx.listener(|this, _, window, cx| this.redo(window, cx))))
             .child(
-                button_small("play-anim", if playing { "■ Stop" } else { "▶ Play animation" }).on_click(cx.listener(|this, _, _, cx| {
+                button_small("play-anim", if playing { "Stop animation" } else { "Play animation" }).on_click(cx.listener(|this, _, _, cx| {
                     this.playing = if this.playing.is_some() { None } else { Some(Instant::now()) };
                     this.request_render(cx);
                     cx.notify();
@@ -2423,6 +2424,26 @@ impl GraphicsStudio {
             }))
         }).collect::<Vec<_>>();
 
+        // Quick theme switch (CWXB-236): restyles every graphic; the preview follows at once.
+        let theme_now = self.app.read(cx).settings.graphics_theme.clone();
+        let theme_chips = std::iter::once((String::new(), "Look only".to_string()))
+            .chain(crate::gfx::theme::all().into_iter().map(|t| (t.id, t.name)))
+            .enumerate()
+            .map(|(i, (id, name))| {
+                chip(("home-theme", i), name, theme_now == id).on_click(cx.listener(move |this, _, _, cx| {
+                    let id = id.clone();
+                    this.app.update(cx, |s, cx| {
+                        let mut next = s.settings.clone();
+                        next.graphics_theme = id;
+                        s.apply_settings(next);
+                        cx.notify();
+                    });
+                    this.request_render(cx);
+                    cx.notify();
+                }))
+            })
+            .collect::<Vec<_>>();
+
         let (profiles, active_brand) = {
             let s = &self.app.read(cx).settings;
             (s.brand_profiles_or_defaults(), s.current_brand_profile().name)
@@ -2589,6 +2610,9 @@ impl GraphicsStudio {
                     .child(muted("New graphics use the"))
                     .children(look_chips)
                     .child(muted("look. Each graphic can switch with Look in the editor."))
+                    .child(div().w(px(16.)))
+                    .child(muted("Theme"))
+                    .children(theme_chips)
                     .child(div().w(px(16.)))
                     .child(muted("Branding"))
                     .children(brand_chips)
@@ -3132,6 +3156,53 @@ impl GraphicsStudio {
                     .child(muted("Font"))
                     .child(row().flex_wrap().gap(px(4.)).children(fonts));
             }
+            LayerKind::RiskMap { spec } if crate::gfx::mrms_map::Product::parse(spec).is_some() => {
+                kind_section = kind_section.child(muted("NOAA MRMS map (hail swath, rotation tracks or radar rain estimate) around home. Its legend matches this product; pick another from Templates."));
+            }
+            LayerKind::RiskMap { spec } if crate::gfx::chance_map::parse(spec).is_some() => {
+                // "Chance of X" map (CWXB-234): what, how much, over how long. Changing what also
+                // recolours the legend steps.
+                use crate::gfx::chance_map::{parse, ChanceSpec, Kind};
+                let now = parse(spec).expect("chance spec");
+                let set = move |this: &mut Self, cx: &mut Context<Self>, next: ChanceSpec| {
+                    let colors = next.kind.colors();
+                    this.edit_layer(cx, true, |l| {
+                        if let LayerKind::RiskMap { spec } = &mut l.kind {
+                            *spec = next.to_spec();
+                        }
+                    });
+                    for layer in this.doc.layers.iter_mut() {
+                        if let Some(step) = layer.name.strip_prefix(crate::gfx::templates::more::CHANCE_STEP).and_then(|n| n.trim().parse::<usize>().ok()) {
+                            if let (Some(c), LayerKind::Rect { fill, .. }) = (colors.get(step.saturating_sub(1)), &mut layer.kind) {
+                                *fill = crate::gfx::model::Fill::solid(c);
+                            }
+                        }
+                    }
+                    this.changed(cx);
+                };
+                let kinds = Kind::ALL.into_iter().enumerate().map(|(i, k)| {
+                    let mut next = now.clone();
+                    next.kind = k;
+                    // Keep the amount if the new kind has it, else its usual one.
+                    if !k.thresholds().contains(&next.threshold.as_str()) {
+                        next.threshold = match k { Kind::Snow => "2", Kind::Ice => ".25", Kind::Rain => "1" }.into();
+                    }
+                    chip(("chance-kind", i), k.label(), now.kind == k).on_click(cx.listener(move |this, _, _, cx| set(this, cx, next.clone())))
+                });
+                let amounts = now.kind.thresholds().iter().enumerate().map(|(i, t)| {
+                    let next = ChanceSpec { threshold: t.to_string(), ..now.clone() };
+                    chip(("chance-amount", i), format!("{}+", next.amount()), now.threshold == *t).on_click(cx.listener(move |this, _, _, cx| set(this, cx, next.clone())))
+                });
+                let periods = [24u32, 48, 72].into_iter().map(|h| {
+                    let next = ChanceSpec { hours: h, ..now.clone() };
+                    chip(("chance-hours", h as usize), format!("{h} hours"), now.hours == h).on_click(cx.listener(move |this, _, _, cx| set(this, cx, next.clone())))
+                });
+                kind_section = kind_section
+                    .child(muted("Chance of more than an amount around home (snow and ice: NOAA WPC; rain: NOAA Blend of Models)."))
+                    .child(row().flex_wrap().gap(px(4.)).children(kinds.collect::<Vec<_>>()))
+                    .child(row().flex_wrap().gap(px(4.)).children(amounts.collect::<Vec<_>>()))
+                    .child(row().flex_wrap().gap(px(4.)).children(periods.collect::<Vec<_>>()));
+            }
             LayerKind::RiskMap { spec } => {
                 // Pickers write the same "hazard:day" spec that Content takes.
                 let (hazard_now, day_now) = {
@@ -3236,6 +3307,7 @@ impl GraphicsStudio {
                                 *fill = match fill.clone() {
                                     Fill::Solid { color } => Fill::linear(&color, "$panel", 0.0),
                                     Fill::Linear { from, .. } => Fill::solid(&from),
+                                    Fill::Theme => Fill::solid("$panel"),
                                 };
                             }
                         });

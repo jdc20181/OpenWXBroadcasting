@@ -236,6 +236,8 @@ pub struct AppState {
     scene_started: Instant,
     /// Show clock frozen this many seconds into the scene (Show tab transport pause).
     pub scene_paused: Option<f32>,
+    /// Radar loop / forecast loop state when the show was paused, put back on resume.
+    paused_anim: Option<(bool, bool)>,
     scene_forecast_wait_until: Option<Instant>,
     pending_clip: Option<PendingClip>,
     clip_duration: Option<f32>,
@@ -288,6 +290,8 @@ pub struct AppState {
     model_loading: bool,
     pub site_replay_loading: bool,
     model_retry: [Instant; 3],
+    /// The saved loop from disk was already tried this session (CWXB-109).
+    model_saved_tried: [bool; 3],
     pub model_error: [Option<String>; 3],
     /// Model prefetch: the first data refresh is done, so models can load in the background.
     prefetch_ready: bool,
@@ -536,6 +540,7 @@ impl AppState {
             last_workspace: Workspace::Map,
             scene_started: Instant::now(),
             scene_paused: None,
+            paused_anim: None,
             scene_forecast_wait_until: None,
             pending_clip: None,
             clip_duration: None,
@@ -572,6 +577,7 @@ impl AppState {
             model_loading: false,
             site_replay_loading: false,
             model_retry: [Instant::now(); 3],
+            model_saved_tried: [false; 3],
             prefetch_ready: false,
             prefetch_forced_at: 0,
             model_error: [None, None, None],
@@ -1246,6 +1252,10 @@ impl AppState {
     /// Download and apply one Futurecast loop (`quiet`: the background prefetch, no error shown).
     fn start_model_fetch(&mut self, cx: &mut Context<Self>, source: crate::futurecast::Source, region: crate::futurecast::Region, hours: u32, pin: Option<crate::futurecast::RunPin>, quiet: bool) {
         let i = source.index();
+        // First time this session: show the loop saved on disk right away. It counts as out of
+        // date, so the next tick fetches the current run in the background.
+        let first = pin.is_none() && self.data.model(source).is_none() && !std::mem::replace(&mut self.model_saved_tried[i], true);
+        let saved = first.then(|| crate::futurecast::saved_run(source, region)).flatten();
         self.model_loading = true;
         if !quiet { self.model_error[i] = None; }
         let base = self.settings.api_base.clone();
@@ -1253,7 +1263,7 @@ impl AppState {
         cx.spawn(async move |this, cx| {
             let request_base = base.clone();
             let result = net::spawn(async move {
-                crate::isolation::data_worker::model(isolate, request_base, region, hours, source, pin).await
+                crate::isolation::data_worker::model(isolate, request_base, region, hours, source, pin, saved).await
             }).await;
             let _ = this.update(cx, |state, cx| {
                 state.model_loading = false;
@@ -1262,7 +1272,8 @@ impl AppState {
                     return;
                 }
                 match result {
-                    Ok(Ok(model)) => {
+                    Ok(Ok(mut model)) => {
+                        if saved.is_some() { model.fetched_at = 0; }
                         Arc::make_mut(&mut state.data).models[i] = Some(Arc::new(model));
                         if state.scene_forecast_wait_until.is_some() && crate::program::forecast_ready(&state.live, &state.data) {
                             state.scene_forecast_wait_until = None;
@@ -1270,6 +1281,8 @@ impl AppState {
                         }
                         state.compositor.update(|p| p.data = state.data.clone());
                     }
+                    // Nothing usable on disk: go straight on to the download.
+                    _ if saved.is_some() => {}
                     error => {
                         let message = match error {
                             Ok(Err(e)) => e.to_string(),
@@ -1610,6 +1623,12 @@ impl AppState {
     }
 
     pub fn start_site_radar_replay(&mut self, cx: &mut Context<Self>) {
+        self.start_site_radar_loop(None, cx);
+    }
+
+    /// Storm-relative velocity loop for the site (CWXB-181): the last `hours` of scans, or every
+    /// archived scan (about 3 hours) with None.
+    pub fn start_site_radar_loop(&mut self, hours: Option<u32>, cx: &mut Context<Self>) {
         if self.site_replay_loading { return; }
         self.site_replay_loading = true;
         let view = self.live.view;
@@ -1617,14 +1636,14 @@ impl AppState {
         let site = self.live.radar.resolved_site(view.lat, view.lon);
         let base = self.settings.api_base.clone();
         cx.spawn(async move |this, cx| {
-            let result = net::spawn(async move { crate::history::site_replay(&base, site).await }).await;
+            let result = net::spawn(async move { crate::history::site_replay(&base, site, hours).await }).await;
             let _ = this.update(cx, |state, cx| {
                 state.site_replay_loading = false;
                 match result {
                     Ok(Ok(replay)) if state.workspace == Workspace::Map && state.live.view == previous.view
                         && state.live.radar == previous.radar && state.live.data.field == previous.data.field
                         && state.live.radar_replay == previous.radar_replay && state.live.site_replay == previous.site_replay => {
-                        state.start_radar_replay(3);
+                        state.start_radar_replay(hours.unwrap_or(3));
                         state.update_live(|map| {
                             map.radar_replay = None;
                             map.radar.source = crate::map::scene::RadarSource::Site;
@@ -1986,6 +2005,7 @@ impl AppState {
         self.show_pos = Some(index);
         self.scene_started = Instant::now();
         self.scene_paused = None;
+        self.paused_anim = None;
     }
 
     pub fn next_scene(&mut self) {
@@ -2106,15 +2126,26 @@ impl AppState {
     }
 
     /// Pause the running show where it is (the scene stays on air).
+    /// Pausing also freezes the radar and forecast loops on air, so a paused show
+    /// doesn't keep animating under the LIVE banner.
     pub fn pause_show(&mut self) {
         self.scene_paused = Some(self.scene_elapsed());
         self.show_running = false;
+        if self.paused_anim.is_none() {
+            self.paused_anim = Some((self.playing, self.data_playing));
+        }
+        self.playing = false;
+        self.data_playing = false;
     }
 
     /// Resume a paused show from the same point, or start it from the first scene.
     pub fn resume_show(&mut self) {
         if let Some(p) = self.scene_paused.take() {
             self.set_scene_offset(p);
+        }
+        if let Some((playing, data_playing)) = self.paused_anim.take() {
+            self.playing = playing;
+            self.data_playing = data_playing;
         }
         self.show_running = true;
         if self.show_pos.is_none() {
@@ -2845,6 +2876,7 @@ impl AppState {
     pub fn apply_settings(&mut self, mut settings: Settings) {
         settings.api_base = crate::backend::effective_base(&settings);
         crate::gfx::look::set_default(&settings.graphics_look);
+        crate::gfx::theme::set_active(&settings.graphics_theme, settings.theme_fonts, &settings.graphics_look);
         if settings.presentation_muted != self.settings.presentation_muted
             || settings.graphic_volume != self.settings.graphic_volume
         {
@@ -3809,6 +3841,7 @@ HAZARD...Tornado. SOURCE...Radar indicated rotation. IMPACT...Practice only.".in
     pub fn clear_drawings(&mut self) {
         let n = self.live.annotations.len() + usize::from(self.live.range_rings.is_some());
         if n == 0 {
+            self.toast(ToastKind::Info, "Nothing drawn on this map");
             return;
         }
         self.update_live(|l| {

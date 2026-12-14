@@ -66,6 +66,7 @@ pub const SERIES: &[(&str, &str)] = &[
     ("river.stage", "River hydrograph (worst gauge near home)"),
     ("river.flood", "Flood stage line for the hydrograph"),
     ("cell.dbz", "Strongest storm cell: max reflectivity history"),
+    ("cell.tops", "Strongest storm cell: storm top each radar scan, thousands of feet"),
     ("ten.hi", "10-day highs"),
     ("ten.lo", "10-day lows"),
     ("ten.pop", "10-day rain chances"),

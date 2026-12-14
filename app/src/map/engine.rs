@@ -191,6 +191,8 @@ pub(crate) fn run(
 
     runtime.block_on(async move {
         // Kept so Reload can rebuild the renderer with the style currently shown.
+        let mut fade = crate::map::loop_fade::LoopFade::default();
+        let style = fade.take_flag(style);
         let mut style_json = style.clone();
         let style: Style = match serde_json::from_value(style) {
             Ok(style) => style,
@@ -234,15 +236,25 @@ pub(crate) fn run(
         loop {
             // Apply everything queued since the last frame; only the newest camera matters.
             let mut changed = false;
+            let mut new_style = serde_json::Value::Null;
             loop {
                 match rx.try_recv() {
                     Ok(MapCommand::Camera(view)) => {
+                        if view != current_view {
+                            fade.cancel();
+                        }
                         current_view = view;
                         changed = true;
                     }
-                    Ok(MapCommand::Style(value)) => match serde_json::from_value::<Style>(value.clone()) {
+                    Ok(MapCommand::Style(value)) => match serde_json::from_value::<Style>({
+                        let value = fade.take_flag(value);
+                        new_style = value.clone();
+                        value
+                    }) {
                         Ok(style) => {
-                            style_json = value;
+                            let shown = frame_slot.lock().ok().and_then(|s| s.clone()).filter(|f| f.view == current_view);
+                            fade.style_changed(&style_json, &new_style, shown.map(|f| f.rgba));
+                            style_json = std::mem::take(&mut new_style);
                             map.set_style(style);
                             changed = true;
                         }
@@ -301,6 +313,8 @@ pub(crate) fn run(
                 for px in pixels.chunks_exact_mut(4) {
                     px[3] = 255;
                 }
+                // Smooth loops: part of the way from the last radar frame to this one.
+                fade.apply(&mut pixels);
                 if let Ok(mut slot) = frame_slot.lock() {
                     // An identical picture keeps its frame (and serial) so the compositor can
                     // skip redrawing a map that has not changed.
@@ -341,7 +355,9 @@ pub(crate) fn run(
             // Full rate while the camera/style is changing or tiles are streaming in after a
             // change; a slower steady rate otherwise (tiles can still arrive later).
             let busy = last_activity.elapsed() < Duration::from_secs(4);
-            tokio::time::sleep(if busy {
+            tokio::time::sleep(if fade.running() {
+                Duration::from_millis(15)
+            } else if busy {
                 Duration::from_millis(30)
             } else {
                 Duration::from_millis(120)

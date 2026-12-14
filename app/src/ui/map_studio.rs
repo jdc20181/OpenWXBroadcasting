@@ -44,6 +44,7 @@ pub enum Tool {
     Pan,
     Pen,
     Arrow,
+    Line,
     Circle,
     Box,
     Area,
@@ -63,10 +64,11 @@ pub enum Tool {
 }
 
 impl Tool {
-    const DRAW: [Tool; 12] = [
+    const DRAW: [Tool; 13] = [
         Tool::Pan,
         Tool::Pen,
         Tool::Arrow,
+        Tool::Line,
         Tool::Circle,
         Tool::Box,
         Tool::Area,
@@ -92,6 +94,7 @@ impl Tool {
             Tool::Arrow => "Arrow",
             Tool::Circle => "Circle",
             Tool::Box => "Box",
+            Tool::Line => "Line",
             Tool::Area => "Area",
             Tool::RaisedArea => "Raise area",
             Tool::RaisedBoundary => "Raise boundary",
@@ -116,6 +119,7 @@ impl Tool {
             Tool::Arrow => "A",
             Tool::Circle => "C",
             Tool::Box => "B",
+            Tool::Line => "I",
             Tool::Area => "G",
             Tool::RaisedArea | Tool::RaisedBoundary => "",
             Tool::Text => "T",
@@ -139,6 +143,7 @@ impl Tool {
             Tool::Arrow => "Drag from the tail to the point of the arrow.",
             Tool::Circle => "Drag from the centre outward.",
             Tool::Box => "Drag from one corner to the opposite corner.",
+            Tool::Line => "Drag from one end to the other for a straight line.",
             Tool::Area => "Drag around an area to shade it.",
             Tool::RaisedArea => "Trace around the area. Release at the starting dot, or confirm the closing edge. Esc cancels.",
             Tool::RaisedBoundary => "Click inside a county or state to raise its outline.",
@@ -991,13 +996,14 @@ impl MapStudio {
                     });
                 }
             }
-            Tool::Pen | Tool::Area | Tool::Arrow | Tool::Circle | Tool::Box | Tool::Spotlight | Tool::Ruler | Tool::Front => {
+            Tool::Pen | Tool::Area | Tool::Arrow | Tool::Line | Tool::Circle | Tool::Box | Tool::Spotlight | Tool::Ruler | Tool::Front => {
                 let kind = match self.tool {
                     Tool::Pen => AnnotationKind::Pen,
                     Tool::Area => AnnotationKind::Polygon,
                     Tool::Arrow => AnnotationKind::Arrow,
                     Tool::Spotlight => AnnotationKind::Spotlight,
                     Tool::Box => AnnotationKind::Box,
+                    Tool::Line => AnnotationKind::Line,
                     Tool::Ruler => AnnotationKind::Ruler,
                     Tool::Front => self.front_kind,
                     _ => AnnotationKind::Circle,
@@ -1438,7 +1444,7 @@ impl MapStudio {
                 cx.notify();
             });
         })).into_any_element());
-        items.push(action("mm-reset", "restart-line", "Reset map…").on_click(cx.listener(|this, _, _, cx| {
+        items.push(action("mm-reset", "restart-line", "Clear map").on_click(cx.listener(|this, _, _, cx| {
             this.map_menu = None;
             this.clear_map(cx);
         })).into_any_element());
@@ -1498,6 +1504,14 @@ impl MapStudio {
                 let cell = near.or_else(|| {
                     s.live.cell_paths.then(|| drawn().find(|c| crate::map::overlays::cell_wedge_hit(c, lat, lon)).cloned()).flatten()
                 });
+                // The storm's echo-top history (CWXB-178): the card shows it once it has loaded.
+                if let Some((clat, clon)) = cell.as_ref().map(|c| (c.lat, c.lon)) {
+                    cx.spawn(async move |this, cx| {
+                        let _ = crate::net::spawn(crate::map::echo_tops::load(clat, clon)).await;
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    })
+                    .detach();
+                }
                 if let Some(card) = self.inspect.as_mut() {
                     card.cell = cell;
                 }
@@ -1776,7 +1790,10 @@ impl MapStudio {
                                 s.settings.loop_frame_ms = (1350.0 - v).round() as u64;
                                 cx.notify();
                             });
-                        })),
+                        }))
+                        .child(toggle("smooth-loop", "Smooth loop (blend between radar frames)", live.radar.smooth_loop).on_click(cx.listener(|this, _, _, cx| {
+                            this.app.update(cx, |s, _| s.update_live(|l| l.radar.smooth_loop = !l.radar.smooth_loop));
+                        }))),
                 )
             })
             .when(site_mode, |d| {
@@ -4572,8 +4589,21 @@ impl MapStudio {
                     cx.notify();
                 });
             }))),
-            None => r.child(tile("qa-reset", "restart-line", "Reset", "Reset map: clears drawings, tracks and extra layers; radar, warnings and on-air items stay", true).on_click(cx.listener(|this, _, _, cx| this.clear_map(cx)))),
+            None => r.child(tile("qa-reset", "restart-line", "Clear map", "Clears drawings, tracks and extra layers; radar, warnings and on-air items stay", true).on_click(cx.listener(|this, _, _, cx| this.clear_map(cx)))),
         }
+    }
+
+    /// Everything drawn: marks, text, raised areas, range rings and a mark still being drawn.
+    fn clear_all_drawings(&mut self, cx: &mut Context<Self>) {
+        self.cancel_raise(cx);
+        self.tool = Tool::Pan;
+        self.drag = None;
+        self.inspect = None;
+        self.app.update(cx, |s, cx| {
+            s.clear_drawings();
+            cx.notify();
+        });
+        cx.notify();
     }
 
     fn clear_map(&mut self, cx: &mut Context<Self>) {
@@ -4621,8 +4651,13 @@ impl MapStudio {
             clean.onair_offsets = live.onair_offsets.clone();
             clean.warning_towns = live.warning_towns;
             clean.town_labels = live.town_labels;
+            // A model or satellite view switched the radar off; a reset brings it back, so the
+            // map never ends up empty.
+            clean.radar.enabled = true;
+            clean.data.field = None;
+            clean.layout = crate::map::scene::PanelLayout::Single;
             s.update_live(|map| *map = clean);
-            s.toast(ToastKind::Info, "Map reset: drawings, storm tracks and extra layers cleared. Radar, warnings and on-air items kept.");
+            s.toast(ToastKind::Info, "Map cleared: drawings, storm tracks and extra layers cleared. Radar, warnings and on-air items kept.");
             cx.notify();
         });
         cx.notify();
@@ -4910,7 +4945,7 @@ impl MapStudio {
             })
             .collect::<Vec<_>>();
         let width = self.width;
-        let marks = matches!(self.tool, Tool::Pen | Tool::Arrow | Tool::Circle | Tool::Box | Tool::Area | Tool::Text | Tool::Marker);
+        let marks = matches!(self.tool, Tool::Pen | Tool::Arrow | Tool::Line | Tool::Circle | Tool::Box | Tool::Area | Tool::Text | Tool::Marker);
         let wants_text = matches!(self.tool, Tool::Text | Tool::Marker);
         let can_animate = self.app.read(cx).live.annotations.last().is_some_and(|mark| mark.kind != AnnotationKind::RaisedArea);
         let group = |name: &'static str, items: Vec<Stateful<Div>>| {
@@ -5391,7 +5426,7 @@ impl Render for MapStudio {
         let tab_strip = self.tab_strip(cx);
         // The active tool's options (label text, colour, width, front type) sit right under the
         // ribbon whenever the tool has any.
-        let tool_options = (matches!(self.tool, Tool::Pen | Tool::Arrow | Tool::Circle | Tool::Box | Tool::Area | Tool::Text | Tool::Marker | Tool::Front)
+        let tool_options = (matches!(self.tool, Tool::Pen | Tool::Arrow | Tool::Line | Tool::Circle | Tool::Box | Tool::Area | Tool::Text | Tool::Marker | Tool::Front)
             && self.open_menu != Some(MapMenu::Draw))
             .then(|| self.toolbar(true, cx).into_any_element());
         let menu_bar = self.menu_bar(cx);

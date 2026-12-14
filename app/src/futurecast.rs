@@ -20,6 +20,10 @@ impl Source {
 
     pub fn index(self) -> usize { self as usize }
 
+    fn cache_kind(self) -> &'static str {
+        match self { Self::Gfs => "loop-gfs", Self::Hrrr => "loop-hrrr", Self::Nbm => "loop-nbm" }
+    }
+
     pub fn label(self) -> &'static str {
         match self { Self::Gfs => "GFS", Self::Hrrr => "HRRR", Self::Nbm => "NBM" }
     }
@@ -195,6 +199,10 @@ impl Region {
             && self.north - self.south <= 20.0 && self.east - self.west <= 30.0),
             "Zoom to a region within the continental U.S. model domain");
         Ok(())
+    }
+
+    fn cache_box(self) -> crate::model_cache::Box4 {
+        (self.south as i32, self.west as i32, self.north as i32, self.east as i32)
     }
 
     pub fn covers(self, view: GeoView) -> bool {
@@ -506,6 +514,14 @@ fn decode(bytes: &[u8], time: i64) -> Result<ModelFrame> {
     })
 }
 
+/// `first`, then every whole multiple of `step` up to `last`, then `last`. Whole multiples stay
+/// the same hours as time passes, so a refresh finds most of its files already saved.
+fn aligned(first: i64, last: i64, step: i64) -> impl Iterator<Item = i64> {
+    std::iter::once(first)
+        .chain(((first.div_euclid(step) + 1) * step..last).step_by(step as usize))
+        .chain(std::iter::once(last))
+}
+
 fn forecast_leads(first: i64, hours: u32) -> Vec<i64> {
     let step = match hours {
         0..=12 => 1,
@@ -517,18 +533,27 @@ fn forecast_leads(first: i64, hours: u32) -> Vec<i64> {
     let last = (first + hours as i64).min(MAX_LEAD as i64);
     let last = if last > 120 { last / 3 * 3 } else { last };
     // NOAA publishes every third hour after hour 120. Keep the last published frame.
-    let mut leads: Vec<_> = (first..last).step_by(step).chain(std::iter::once(last))
+    let mut leads: Vec<_> = aligned(first, last, step as i64)
         .map(|lead| if lead > 120 { (lead + 2) / 3 * 3 } else { lead })
         .collect();
     leads.dedup();
     leads
 }
 
-pub async fn fetch(base: &str, region: Region, hours: u32, source: Source, pin: Option<RunPin>) -> Result<ModelLoop> {
+/// The newest run on disk for a region, if it is recent enough to show while a newer one loads.
+pub fn saved_run(source: Source, region: Region) -> Option<i64> {
+    let run = crate::model_cache::newest_run(source.cache_kind(), region.cache_box())?;
+    (0..=36 * 3600).contains(&(chrono::Utc::now().timestamp() - run)).then_some(run)
+}
+
+/// Loads a loop. `saved`: build it only from this run's files on disk, with no network.
+pub async fn fetch(base: &str, region: Region, hours: u32, source: Source, pin: Option<RunPin>, saved: Option<i64>) -> Result<ModelLoop> {
     region.validate(source)?;
     let base = format!("{}/api/weatherbroadcaster", base.trim_end_matches('/'));
     let now = chrono::Utc::now().timestamp();
-    let (run, start) = if let Some(pin) = pin {
+    let (run, start) = if let Some(run) = saved {
+        (run, now)
+    } else if let Some(pin) = pin {
         ensure!((0..=72 * 3600).contains(&(now - pin.run)), "Pinned NOAA run has expired");
         (pin.run, pin.start)
     } else {
@@ -540,9 +565,7 @@ pub async fn fetch(base: &str, region: Region, hours: u32, source: Source, pin: 
     let first = ((start - run).div_euclid(3600)).max(1);
     let leads = match source {
         Source::Gfs => forecast_leads(first, hours),
-        Source::Hrrr => (first..=(first + i64::from(hours)).min(source.max_lead()))
-            .step_by(if hours > 24 { 2 } else { 1 })
-            .chain(std::iter::once((first + i64::from(hours)).min(source.max_lead()))).collect(),
+        Source::Hrrr => aligned(first, (first + i64::from(hours)).min(source.max_lead()), if hours > 24 { 2 } else { 1 }).collect(),
         Source::Nbm => (((first + 5) / 6 * 6)..=(first + i64::from(hours)).min(source.max_lead()))
             .step_by(6).collect(),
     };
@@ -555,9 +578,18 @@ pub async fn fetch(base: &str, region: Region, hours: u32, source: Source, pin: 
                 source.label().to_ascii_lowercase(), region.south, region.west, region.north, region.east
             );
             async move {
-                let response = net::get_logged(&url, std::time::Duration::from_secs(35)).await?;
-                let bytes = response.bytes().await?;
-                ensure!(bytes.len() <= 8 * 1024 * 1024, "GFS response too large");
+                let (kind, area) = (source.cache_kind(), region.cache_box());
+                let bytes = match crate::model_cache::get(kind, area, run, lead) {
+                    Some(bytes) => bytes::Bytes::from(bytes),
+                    None if saved.is_some() => anyhow::bail!("not saved"),
+                    None => {
+                        let response = net::get_logged(&url, std::time::Duration::from_secs(35)).await?;
+                        let bytes = response.bytes().await?;
+                        ensure!(bytes.len() <= 8 * 1024 * 1024, "GFS response too large");
+                        crate::model_cache::put(kind, area, run, lead, &bytes);
+                        bytes
+                    }
+                };
                 tokio::task::spawn_blocking(move || {
                     let time = run + lead * 3600;
                     if source == Source::Gfs { return decode(&bytes, time); }
@@ -635,6 +667,46 @@ mod tests {
         let sample = frame.temperature(39.875, -89.875).unwrap();
         assert!((sample - 50.0).abs() < 0.001);
         assert!(frame.temperature(39.0, -90.0).is_none());
+    }
+
+    /// An hour later, a 48-hour loop of the same run asks for the same hours except its ends.
+    #[test]
+    fn refreshed_loops_reuse_their_hours() {
+        for step in [2, 3] {
+            let a: Vec<i64> = aligned(7, 48, step).collect();
+            let b: Vec<i64> = aligned(8, 48, step).collect();
+            assert_eq!((a[0], b[0], a.last(), b.last()), (7, 8, Some(&48), Some(&48)));
+            assert!(b.iter().skip(1).all(|lead| a.contains(lead)), "{a:?} {b:?}");
+            assert!(a.windows(2).all(|w| w[0] < w[1] && w[1] - w[0] <= step));
+        }
+        assert_eq!(aligned(9, 12, 1).collect::<Vec<_>>(), [9, 10, 11, 12]);
+    }
+
+    /// Downloads a loop, then builds it again from disk alone (network, first part).
+    #[test]
+    #[ignore]
+    fn saved_loop_live() {
+        let base = crate::config::Settings::default().api_base;
+        let view = GeoView { lat: 38.3, lon: -86.9, zoom: 7.0 };
+        for source in Source::ALL {
+            let region = Region::for_view(view).unwrap();
+            let time = |saved| {
+                let start = std::time::Instant::now();
+                let model = net::runtime().block_on(fetch(&base, region, 48, source, None, saved));
+                (model, start.elapsed().as_secs_f32())
+            };
+            let (first, t1) = time(None);
+            let first = match first {
+                Ok(m) => m,
+                Err(e) => { eprintln!("{}: not available: {e:#}", source.label()); continue; }
+            };
+            let (again, t2) = time(None);
+            let (saved, t3) = time(Some(saved_run(source, region).expect("saved run")));
+            let (again, saved) = (again.unwrap(), saved.unwrap());
+            eprintln!("{}: {} frames, {} skipped, download {t1:.1} s, refresh {t2:.1} s, from disk {t3:.1} s", source.label(), first.frames.len(), first.skipped);
+            assert_eq!((first.run, first.frames.len()), (saved.run, saved.frames.len()));
+            assert!(again.frames.iter().zip(&saved.frames).all(|(a, b)| a.time == b.time && a.rate == b.rate));
+        }
     }
 
     #[test]

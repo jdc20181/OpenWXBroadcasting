@@ -5,6 +5,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod engine3d;
 mod app_channel;
 mod brandkit;
 mod golive;
@@ -61,6 +62,7 @@ mod jobs;
 mod library;
 mod map;
 mod maptheme;
+mod model_cache;
 mod net;
 mod nowcast;
 mod obs;

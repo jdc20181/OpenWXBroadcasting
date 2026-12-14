@@ -89,6 +89,25 @@ pub const THEMES: [(&str, &str, [&str; 11]); 6] = [
     ("lilac", "Lilac", ["#f5f3ff", "#f0edff", "#ebe8fa", "#6e58fe", "#5542e0", "rgba(255, 255, 255, 0.95)", "rgba(110, 105, 140, 0.12)", "#1e1c2d", "#141223", "#6e698c", "#d97706"]),
 ];
 
+/// The forecast card's colours: the chosen social theme, except that the default ("Night blue")
+/// follows a picked graphics theme (CWXB-236: one theme for everything, social cards included).
+fn social_theme(key: &str) -> Value {
+    let active = crate::gfx::theme::active();
+    if key != "default" || !active.explicit {
+        return theme_json(key);
+    }
+    let t = &active.theme;
+    let base = theme_json("default");
+    let pick = |name: &str, field: &str| t.token(name).map(str::to_string).unwrap_or_else(|| base[field].as_str().unwrap_or_default().to_string());
+    json!({
+        "start": t.background.from, "mid": t.background.from, "end": t.background.to,
+        "accent": pick("primary", "accent"), "accent_strong": pick("primary", "accent_strong"),
+        "panel": pick("panel", "panel"), "border": pick("panel_edge", "border"),
+        "ink": pick("text", "ink"), "heading": pick("text", "heading"), "muted": pick("muted", "muted"),
+        "sun": base["sun"],
+    })
+}
+
 fn theme_json(key: &str) -> Value {
     let (_, _, t) = THEMES.iter().find(|t| t.0 == key).unwrap_or(&THEMES[0]);
     json!({ "start": t[0], "mid": t[1], "end": t[2], "accent": t[3], "accent_strong": t[4], "panel": t[5], "border": t[6], "ink": t[7], "heading": t[8], "muted": t[9], "sun": t[10] })
@@ -1497,7 +1516,7 @@ pub fn forecast_job(data: &ForecastData, station: &Station, prefs: &Prefs, spons
         "scale": 2,
         "design": prefs.forecast_design,
         "ratio": prefs.forecast_ratio,
-        "theme": theme_json(&prefs.forecast_theme),
+        "theme": social_theme(&prefs.forecast_theme),
         "eyebrow": drawable(&data.eyebrow),
         "location": drawable(&location.to_uppercase()),
         "headline": drawable(&data.headline),

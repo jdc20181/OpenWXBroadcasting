@@ -108,14 +108,28 @@ pub fn decode(file: &[u8]) -> Result<RadialScan> {
     let site_lat = be32(msg, half(11))? as i32 as f64 / 1000.0;
     let site_lon = be32(msg, half(13))? as i32 as f64 / 1000.0;
     let code = be16(msg, half(16))?;
-    if code != 159 && code != 161 {
-        bail!("product {code} is not ZDR (159) or CC (161)");
+    if !matches!(code, 94 | 99 | 135 | 159 | 161) {
+        bail!("product {code} is not reflectivity (94), velocity (99), echo tops (135), ZDR (159) or CC (161)");
     }
-    let vol_date = be16(msg, half(20))? as i64; // days since 1970-01-01, day 1 = Jan 1
-    let vol_secs = be32(msg, half(21))? as i64;
+    let vol_date = be16(msg, half(21))? as i64; // days since 1970-01-01, day 1 = Jan 1
+    let vol_secs = be32(msg, half(22))? as i64;
     let time = (vol_date - 1) * 86_400 + vol_secs;
-    let scale = bef32(msg, half(31))?;
-    let offset = bef32(msg, half(33))?;
+    // Dual-pol products carry a float scale / offset; digital reflectivity and velocity carry a
+    // minimum value and increment (tenths), so value = min + (level - 2) * increment.
+    let (scale, offset) = if code == 94 || code == 99 {
+        let min = bei16(msg, half(31))? as f32 / 10.0;
+        let inc = bei16(msg, half(32))? as f32 / 10.0;
+        if inc.abs() < 1e-6 {
+            bail!("bad increment");
+        }
+        (1.0 / inc, 2.0 - min / inc)
+    } else if code == 135 {
+        // Enhanced Echo Tops: a data mask, a whole-number scale and an offset. Bit 0x80 of each
+        // level is the "topped" flag, so read these scans with map/echo_tops.rs, not value().
+        (be16(msg, half(32))? as f32, be16(msg, half(33))? as f32)
+    } else {
+        (bef32(msg, half(31))?, bef32(msg, half(33))?)
+    };
     if !(scale.is_finite() && scale.abs() > 1e-6 && offset.is_finite()) {
         bail!("bad scale/offset");
     }
@@ -129,12 +143,14 @@ pub fn decode(file: &[u8]) -> Result<RadialScan> {
     } else {
         rest.to_vec()
     };
-    let (first_km, gate_km, radials) = parse_symbology(&body)?;
+    // Echo tops come in 1 km gates, the other products in 0.25 km gates.
+    let gate_km = if code == 135 { 1.0 } else { GATE_KM };
+    let (first_km, radials) = parse_symbology(&body, gate_km)?;
     Ok(RadialScan { site_lat, site_lon, time, first_km, gate_km, radials, scale, offset })
 }
 
 /// Symbology block -> first layer's digital radial data array (packet 16).
-fn parse_symbology(b: &[u8]) -> Result<(f64, f64, Vec<(f32, f32, Vec<u8>)>)> {
+fn parse_symbology(b: &[u8], gate_km: f64) -> Result<(f64, Vec<(f32, f32, Vec<u8>)>)> {
     if bei16(b, 0)? != -1 || be16(b, 2)? != 1 {
         bail!("no symbology block");
     }
@@ -148,7 +164,6 @@ fn parse_symbology(b: &[u8]) -> Result<(f64, f64, Vec<(f32, f32, Vec<u8>)>)> {
     let count = be16(b, p + 12)? as usize;
     // The packet's "range scale factor" (999 in real N0C/N0X files) is a display scale, not the
     // gate size: the dual-pol products are 0.25 km gates out to 300 km (1200 bins).
-    let gate_km = GATE_KM;
     let mut at = p + 14;
     let mut radials = Vec::with_capacity(count);
     for _ in 0..count {
@@ -160,16 +175,51 @@ fn parse_symbology(b: &[u8]) -> Result<(f64, f64, Vec<(f32, f32, Vec<u8>)>)> {
         at += 6 + len + (len & 1);
     }
     radials.sort_by(|a, b| a.0.total_cmp(&b.0));
-    Ok((first_bin * gate_km, gate_km, radials))
+    Ok((first_bin * gate_km, radials))
 }
 
-/// NWS directory for a dual-pol product (lowest tilt).
-fn nws_dir(product: SiteProduct) -> Option<&'static str> {
-    match product {
-        SiteProduct::Correlation => Some("DS.161c0"),
-        SiteProduct::DiffReflectivity => Some("DS.159x0"),
-        _ => None,
+/// NWS directory for a Level III product at tilt 0-3 (CWXB-180): CC (161), ZDR (159), digital
+/// reflectivity (94) and velocity (99).
+pub fn nws_dir(product: SiteProduct, tilt: u8) -> Option<String> {
+    let t = tilt.min(3);
+    Some(match product {
+        SiteProduct::Correlation => format!("DS.161c{t}"),
+        SiteProduct::DiffReflectivity => format!("DS.159x{t}"),
+        SiteProduct::SuperRes | SiteProduct::Reflectivity => format!("DS.p94r{t}"),
+        SiteProduct::Velocity => format!("DS.p99v{t}"),
+        _ => return None,
+    })
+}
+
+/// The elevation picker's labels (NWS Level III tilt numbers; the angles depend on the radar's
+/// scan strategy, typically 0.5°, 0.9-1.5°, 1.3-2.4° and 1.8-3.4°).
+pub const TILTS: [&str; 4] = ["Lowest tilt (0.5°)", "2nd tilt", "3rd tilt", "4th tilt"];
+
+/// NWS reflectivity colours by 5 dBZ, from 5 dBZ.
+pub fn dbz_color(dbz: f32) -> Option<[u8; 3]> {
+    const STOPS: [(f32, [u8; 3]); 14] = [
+        (5.0, [4, 233, 231]), (10.0, [1, 159, 244]), (15.0, [3, 0, 244]), (20.0, [2, 253, 2]), (25.0, [1, 197, 1]),
+        (30.0, [0, 142, 0]), (35.0, [253, 248, 2]), (40.0, [229, 188, 0]), (45.0, [253, 149, 0]), (50.0, [253, 0, 0]),
+        (55.0, [212, 0, 0]), (60.0, [188, 0, 0]), (65.0, [248, 0, 253]), (70.0, [152, 84, 198]),
+    ];
+    STOPS.iter().rev().find(|(v, _)| dbz >= *v).map(|(_, c)| *c)
+}
+
+/// Velocity colours (m/s; negative = toward the radar, green; positive = away, red).
+pub fn velocity_color(ms: f32) -> Option<[u8; 3]> {
+    let kt = ms * 1.943_844;
+    if !kt.is_finite() {
+        return None;
     }
+    let k = (kt.abs() / 64.0).clamp(0.0, 1.0);
+    if kt.abs() < 3.0 {
+        return Some([120, 120, 120]);
+    }
+    Some(if kt < 0.0 {
+        [(10.0 + 20.0 * (1.0 - k)) as u8, (110.0 + 145.0 * k) as u8, (40.0 * (1.0 - k)) as u8]
+    } else {
+        [(130.0 + 125.0 * k) as u8, (30.0 * (1.0 - k)) as u8, (30.0 * (1.0 - k)) as u8]
+    })
 }
 
 #[derive(Default)]
@@ -187,16 +237,17 @@ fn cache() -> &'static Mutex<HashMap<(String, SiteProduct), Slot>> {
 /// The latest scan for a site ("VWX") and dual-pol product, starting a background fetch when
 /// it is missing or old. Never blocks: the map draws what it has and the next frame picks up
 /// the new scan.
-pub fn latest(site: &str, product: SiteProduct) -> Option<Arc<RadialScan>> {
-    let dir = nws_dir(product)?;
-    let key = (site.to_uppercase(), product);
+pub fn latest(site: &str, product: SiteProduct, tilt: u8) -> Option<Arc<RadialScan>> {
+    let dir = nws_dir(product, tilt)?;
+    let key = (format!("{}#{}", site.to_uppercase(), tilt.min(3)), product);
+    let site_id = site.to_lowercase();
     let mut map = cache().lock().ok()?;
     let slot = map.entry(key.clone()).or_default();
     let wait = if slot.scan.is_some() { REFRESH } else { RETRY };
     let due = slot.fetched.is_none_or(|t| t.elapsed() >= wait);
     if due && !slot.in_flight {
         slot.in_flight = true;
-        let url = format!("https://tgftp.nws.noaa.gov/SL.us008001/DF.of/DC.radar/{dir}/SI.k{}/sn.last", key.0.to_lowercase());
+        let url = format!("https://tgftp.nws.noaa.gov/SL.us008001/DF.of/DC.radar/{dir}/SI.k{site_id}/sn.last");
         crate::net::runtime().spawn(async move {
             let result = crate::net::get_bytes(&url).await.and_then(|bytes| decode(&bytes));
             if let Err(e) = &result {
@@ -310,8 +361,9 @@ mod tests {
         put32(&mut pd, 11, 38_260);
         put32(&mut pd, 13, (-87_725i32) as u32);
         put16(&mut pd, 16, 161);
-        put16(&mut pd, 20, 20_434);
-        put32(&mut pd, 21, 3600);
+        put16(&mut pd, 20, 7); // volume scan number
+        put16(&mut pd, 21, 20_434);
+        put32(&mut pd, 22, 3600);
         put32(&mut pd, 31, 300.0f32.to_bits());
         put32(&mut pd, 33, (-60.5f32).to_bits());
         put16(&mut pd, 51, 1);
@@ -350,9 +402,51 @@ mod tests {
             let scan = decode(&bytes).expect("decode");
             assert!((scan.site_lat - 41.604).abs() < 0.01, "lat {}", scan.site_lat);
             assert!(scan.radials.len() >= 360, "radials {}", scan.radials.len());
+            let age = chrono::Utc::now().timestamp() - scan.time;
+            assert!((-120..3 * 3600).contains(&age), "scan is {age} s old");
             let max_km = scan.first_km + scan.gate_km * scan.radials[0].2.len() as f64;
             assert!((100.0..=500.0).contains(&max_km), "range {max_km} km (gate {} km)", scan.gate_km);
             eprintln!("{dir}: {} radials, gate {} km, range {max_km:.0} km, scale {} offset {}", scan.radials.len(), scan.gate_km, scan.scale, scan.offset);
+        }
+    }
+
+    /// Render a live CC and ZDR scan to PNGs for a visual check:
+    /// `DUALPOL_SITE=lot DUALPOL_OUT=<dir> cargo test -- --ignored dualpol_render`.
+    #[test]
+    fn tilt_directories() {
+        assert_eq!(nws_dir(SiteProduct::Correlation, 2).as_deref(), Some("DS.161c2"));
+        assert_eq!(nws_dir(SiteProduct::Reflectivity, 1).as_deref(), Some("DS.p94r1"));
+        assert_eq!(nws_dir(SiteProduct::Velocity, 9).as_deref(), Some("DS.p99v3"));
+        assert_eq!(nws_dir(SiteProduct::EchoTops, 1), None);
+        assert!(SiteProduct::Velocity.level3_at(1) && !SiteProduct::Velocity.level3_at(0));
+        assert_eq!(dbz_color(3.0), None);
+        assert_eq!(dbz_color(52.0), Some([253, 0, 0]));
+        assert!(velocity_color(-20.0).unwrap()[1] > 150 && velocity_color(20.0).unwrap()[0] > 150);
+    }
+
+    #[test]
+    #[ignore]
+    fn dualpol_render() {
+        let site = std::env::var("DUALPOL_SITE").unwrap_or_else(|_| "lot".into());
+        let out = std::env::var("DUALPOL_OUT").unwrap_or_else(|_| std::env::temp_dir().display().to_string());
+        let tilt: u8 = std::env::var("DUALPOL_TILT").ok().and_then(|t| t.parse().ok()).unwrap_or(0);
+        for product in [SiteProduct::Correlation, SiteProduct::DiffReflectivity, SiteProduct::Reflectivity, SiteProduct::Velocity] {
+            if tilt == 0 && !product.is_dual_pol() {
+                continue;
+            }
+            let dir = nws_dir(product, tilt).unwrap();
+            let url = format!("https://tgftp.nws.noaa.gov/SL.us008001/DF.of/DC.radar/{dir}/SI.k{site}/sn.last");
+            let bytes = crate::net::runtime().block_on(crate::net::get_bytes(&url)).expect("fetch");
+            let scan = decode(&bytes).expect("decode");
+            let filled: usize = scan.radials.iter().map(|r| r.2.iter().filter(|&&l| l >= 2).count()).sum();
+            let view = crate::config::GeoView { lat: scan.site_lat, lon: scan.site_lon, zoom: 6.5 };
+            let vp = crate::map::geo::Viewport::new(view, 960, 540);
+            let mut pm = tiny_skia::Pixmap::new(960, 540).unwrap();
+            pm.fill(tiny_skia::Color::from_rgba8(11, 15, 24, 255));
+            crate::map::layers::render_dualpol(&mut pm, &vp, &scan, product, 0.9);
+            let path = format!("{out}/level3-{site}-tilt{tilt}-{}.png", product.short());
+            pm.save_png(&path).unwrap();
+            eprintln!("{path}: {filled} gates with data");
         }
     }
 }

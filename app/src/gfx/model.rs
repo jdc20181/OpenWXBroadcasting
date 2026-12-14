@@ -10,6 +10,8 @@ use crate::gfx::text::{Align, Weight};
 pub enum Fill {
     Solid { color: String },
     Linear { from: String, to: String, angle: f32 },
+    /// The active theme's background (CWXB-236): its gradient, sky or season picture.
+    Theme,
 }
 
 impl Fill {
@@ -31,6 +33,7 @@ impl Fill {
         match self {
             Fill::Solid { color } => color,
             Fill::Linear { from, .. } => from,
+            Fill::Theme => "$theme.bg_from|$secondary",
         }
     }
 }

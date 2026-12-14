@@ -718,6 +718,12 @@ pub struct Settings {
     pub outage_state: String,
     /// Look new graphics are built in: "modern" (default) or "classic".
     pub graphics_look: String,
+    /// Graphics theme (CWXB-236): a theme id ("classic", "modern", "light", "high_contrast",
+    /// "winter", "severe" or a file in the media library's themes folder). Empty follows the Look
+    /// and leaves graphics exactly as built.
+    pub graphics_theme: String,
+    /// The theme's fonts win over the station's fonts (off: station fonts win).
+    pub theme_fonts: bool,
     /// Graphics Studio: starred template keys, and recently opened templates (newest first).
     pub graphics_favorites: Vec<String>,
     pub graphics_recent_templates: Vec<String>,
@@ -1060,6 +1066,8 @@ impl Default for Settings {
             outage_sources: Vec::new(),
             outage_state: "18".into(),
             graphics_look: "modern".into(),
+            graphics_theme: String::new(),
+            theme_fonts: false,
             graphics_favorites: Vec::new(),
             graphics_recent_templates: Vec::new(),
             brand_profiles: Vec::new(),

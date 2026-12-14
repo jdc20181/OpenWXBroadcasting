@@ -23,3 +23,6 @@ starting point; it is checked **before the first commit**.
 
 - Before committing, check `git status` for ignored-type files or anything over the size limit.
 - Release artefacts (installers, `.ico` builds) go to GitHub Releases, not the tree.
+- Before deleting old installers from GitHub Releases, save their download counts first: run
+  `tools/release-downloads.ps1` in the CrowdedWX repo (it writes `docs/metrics/downloads.csv`).
+  Deleting a release file also deletes its download count.

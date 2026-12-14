@@ -264,7 +264,7 @@ pub fn build_style(
                 }
             }
             // Dual-pol (CC / ZDR) is decoded and drawn by the app (map::dualpol): no tiles.
-            RadarSource::Site if scene.radar.product.is_dual_pol() => {}
+            RadarSource::Site if scene.radar.product.level3_at(scene.radar.site_tilt) => {}
             RadarSource::Site => {
                 let site = scene.radar.resolved_site(scene.view.lat, scene.view.lon);
                 let tiles = format!(
@@ -312,7 +312,7 @@ pub fn build_style(
         }
     }
 
-    json!({
+    let mut style = json!({
         "version": 8,
         "name": "OpenWX Broadcast",
         "center": [scene.view.lat, scene.view.lon],
@@ -320,7 +320,11 @@ pub fn build_style(
         "pitch": 0.0,
         "sources": Value::Object(b.sources),
         "layers": b.layers,
-    })
+    });
+    if scene.radar.smooth_loop {
+        style[crate::map::loop_fade::KEY] = Value::Bool(true);
+    }
+    style
 }
 
 /// Site id actually shown ("AUTO" resolves to the radar nearest the map centre).

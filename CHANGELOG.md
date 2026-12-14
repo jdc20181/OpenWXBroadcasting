@@ -1,6 +1,74 @@
 # Changelog
 
-## Unreleased
+## v0.1.7 build 121320261 · December 13, 2026 · alpha
+
+### New
+
+- **Storm top trend:** click a storm on the map to see how tall it is and whether it's growing or
+  shrinking over the last hour. A new Storm Top Trend graphic shows the strongest nearby storm.
+- **Forecast models load much faster:** model data you've already downloaded is kept, so models
+  show right away when you open the app, and refreshing only downloads what's new.
+- **Smooth radar loops:** turn on "Smooth loop" in Map Studio's loop settings and radar loops glide
+  from one picture to the next instead of jumping. It's off until you turn it on.
+- **Radar Coverage Gaps map:** a new graphic shows how high the radar can see over each town, so
+  viewers understand why low parts of storms can be missed far from a radar.
+
+- **Storm-relative velocity loop:** play the last hour of storm-relative velocity as a loop
+  from the Radar tab, to spot rotation as storms move.
+
+- **Higher radar tilts:** look higher up into storms. Pick the 2nd, 3rd or 4th radar tilt for
+  single-site reflectivity, velocity, CC and ZDR in Map Studio's Radar tab.
+
+- **Tilted 3D map view:** tilt and turn the map in Map Studio (Home tab, "3D view") for a
+  look across the land toward the horizon. The camera glides smoothly between views, and the
+  title, legend and clock stay easy to read on top.
+
+- **Rain maps:** new graphics show how much rain fell this month, in the past 7 days and in the
+  last storm (3 days), from the National Weather Service's rain gauge and radar analysis, with
+  amounts for your towns.
+- **Rain forecast and Tropical Rain Outlook:** a 7-day rain forecast map from NOAA, plus a tropical
+  version that names the active storm, or says there are no active storms.
+
+- **Themes:** pick a look for all your graphics at once in Settings > Branding (or the Theme
+  buttons in Graphics Studio). Six to start: Classic, Modern, Light, High contrast, Winter and
+  Severe. Colours, panels and backgrounds change together; weather colours like radar, alerts
+  and legends never do. Text that would be hard to read switches to black or white. Themes are
+  small files, so you can share one with another station.
+- Step numbers on safety cards are easier to read.
+
+- **"Chance of" maps:** new Chance of Snow, Ice and Rain graphics shade your area by the chance of
+  getting more than an amount you pick (for example 2" of snow) over the next 1, 2 or 3 days, with
+  each town's percentage, a legend and the date. Data comes straight from NOAA.
+- **Hail, rotation and radar rain maps:** new graphics show the largest hail detected in the past
+  day, where storms had rotation, and how much rain radar estimates fell over the past 1 or 3
+  days, with town values.
+- **Show tab toolbar:** the Show tab now has a toolbar with tabs across the top, like Map Studio
+  (Show, Run, Scene, Music, Export, Outputs, Captions, Schedule, Automation), instead of the long
+  list down the left. The preview gets the extra room.
+- **Winter Studio toolbar:** Winter Studio gets the same kind of toolbar, so the big left sidebar
+  is gone.
+- **Easier-to-read buttons:** main actions are green, and buttons that remove something, end
+  something or put it on air are red.
+- **More shapes:** Map Studio can now draw straight lines, and the Home tab has the line, circle
+  and box tools one click away.
+
+### Fixed
+
+- **Winter Studio no longer closes the app** when you pick the Box, Circle or Arrow tool, and it
+  opens normally again if that happened to you.
+- **A problem in one graphic can't close the app any more.** The part that failed is left out and
+  everything else keeps drawing.
+- **Easier clearing:** Winter Studio has "Clear map", "Clear drawings" and "Remove last shape", with
+  "Put back" if you change your mind. Map Studio has "Clear drawings" on the Home tab.
+- **Fewer error messages** when weather data is slow for a moment. The app tries again by itself and
+  tells you only if the problem lasts.
+- **Turning a model off:** a red "Model off" button now sits first on Map Studio's Forecast tab. It
+  stops the model and brings the live radar back. "Reset map" also brings the radar back.
+- The radar's "Clear air" button is now called "Hide weak echoes", which is what it does.
+- Clearer button names in Graphics Studio ("New full screen", "New overlay", "Play animation").
+- Pausing a show now also pauses the map animation on air.
+- County lines and town names were missing from the stream, even though they showed in the app.
+  They're back.
 
 ## v0.1.6 build 121220261 · December 12, 2026 · alpha
 

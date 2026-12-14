@@ -13,11 +13,11 @@ use super::model::{AnimKind, Fill, GraphicDoc, LayerKind, StrokeStyle};
 
 pub const LOOKS: [(&str, &str); 2] = [("modern", "Modern"), ("classic", "Classic")];
 
-const CLASSIC_BG: (&str, &str, f32) = ("#0C1626", "#173A5C", 115.0);
-const MODERN_BG: (&str, &str, f32) = ("#050E1C", "#12305A", 155.0);
-const CLASSIC_PANEL: &str = "rgba(255,255,255,0.07)";
-const MODERN_PANEL_FROM: &str = "rgba(10,22,42,0.88)";
-const MODERN_PANEL_TO: &str = "rgba(22,42,72,0.80)";
+pub(crate) const CLASSIC_BG: (&str, &str, f32) = ("#0C1626", "#173A5C", 115.0);
+pub(crate) const MODERN_BG: (&str, &str, f32) = ("#050E1C", "#12305A", 155.0);
+pub(crate) const CLASSIC_PANEL: &str = "rgba(255,255,255,0.07)";
+pub(crate) const MODERN_PANEL_FROM: &str = "rgba(10,22,42,0.88)";
+pub(crate) const MODERN_PANEL_TO: &str = "rgba(22,42,72,0.80)";
 
 fn default_look() -> &'static RwLock<String> {
     static L: std::sync::OnceLock<RwLock<String>> = std::sync::OnceLock::new();
@@ -71,7 +71,7 @@ fn set_text(kind: &mut LayerKind, size_v: f32, color_v: &str, upper: bool, spaci
         *uppercase = upper;
         *letter_spacing = spacing;
         *auto_fit = true;
-        *shadow = color_v != "#0B1A30" && color_v != "$primary" && color_v != "$muted";
+        *shadow = !color_v.contains("#0B1A30") && color_v != "$primary" && color_v != "$muted";
     }
 }
 
@@ -127,7 +127,7 @@ pub fn apply(doc: &mut GraphicDoc, look: &str) {
                 if let LayerKind::Rect { fill, radius, skew, sheen, .. } = &mut l.kind {
                     if modern {
                         (l.x, l.y, l.w, l.h) = (44.0, 32.0, full_width.min(1920.0) - 88.0, 100.0);
-                        *fill = Fill::linear("#FFFFFF", "#E3E9F2", 90.0);
+                        *fill = Fill::linear("$theme.header_from|#FFFFFF", "$theme.header_to|#E3E9F2", 90.0);
                         *radius = 0.0;
                         *skew = 0.16;
                         *sheen = false;
@@ -150,7 +150,7 @@ pub fn apply(doc: &mut GraphicDoc, look: &str) {
                     if modern {
                         // Deep navy so the white subtitle stays readable when shrunk for social
                         // media (a bright station colour under white text washed it out).
-                        *fill = Fill::linear("#0A1B36", "#163A70", 0.0);
+                        *fill = Fill::linear("$theme.accent_bar_from|#0A1B36", "$theme.accent_bar_to|#163A70", 0.0);
                         (l.x, l.y, l.w, l.h) = (60.0, 132.0, 1040.0, 42.0);
                         *skew = 0.16;
                         *sheen = false;
@@ -164,7 +164,7 @@ pub fn apply(doc: &mut GraphicDoc, look: &str) {
             "Title" => {
                 if modern {
                     (l.x, l.y, l.w, l.h) = (96.0, 36.0, 1360.0, 92.0);
-                    set_text(&mut l.kind, 72.0, "#0B1A30", true, 1.0);
+                    set_text(&mut l.kind, 72.0, "$theme.header_ink|#0B1A30", true, 1.0);
                     l.anim_in.kind = AnimKind::Rise;
                 } else {
                     (l.x, l.y, l.w, l.h) = (80.0, 28.0, 1100.0, 90.0);
@@ -175,7 +175,7 @@ pub fn apply(doc: &mut GraphicDoc, look: &str) {
             "Header right" => {
                 if modern {
                     (l.x, l.y, l.w, l.h) = (104.0, 134.0, 960.0, 38.0);
-                    set_text(&mut l.kind, 27.0, "#FFFFFF", true, 2.0);
+                    set_text(&mut l.kind, 27.0, "$theme.accent_bar_ink|#FFFFFF", true, 2.0);
                     set_align(&mut l.kind, Align::Left);
                 } else {
                     (l.x, l.y, l.w, l.h) = (1100.0, 34.0, 740.0, 80.0);
@@ -187,7 +187,7 @@ pub fn apply(doc: &mut GraphicDoc, look: &str) {
                 if let LayerKind::Rect { fill, .. } = &mut l.kind {
                     if modern {
                         (l.x, l.y, l.w, l.h) = (0.0, 1004.0, full_width, 76.0);
-                        *fill = Fill::linear("#040B17", "#0B1D38", 0.0);
+                        *fill = Fill::linear("$theme.footer_from|#040B17", "$theme.footer_to|#0B1D38", 0.0);
                     } else {
                         (l.x, l.y, l.w, l.h) = (0.0, 980.0, full_width, 100.0);
                         *fill = Fill::solid("$panel");

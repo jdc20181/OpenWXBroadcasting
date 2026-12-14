@@ -27,7 +27,8 @@ pub const MEMORY_BUDGET_MB: u32 = 6 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Job {
     Grid { view: GeoView, extended: bool, air: bool, model: GridModel, long: bool },
-    Model { base: String, region: Region, hours: u32, source: Source, pin: Option<RunPin> },
+    /// `saved`: only from this run's files on disk (CWXB-109).
+    Model { base: String, region: Region, hours: u32, source: Source, pin: Option<RunPin>, saved: Option<i64> },
 }
 
 impl Job {
@@ -48,7 +49,7 @@ enum Payload {
 async fn do_job(job: Job) -> Result<Payload> {
     Ok(match job {
         Job::Grid { view, extended, air, model, long } => Payload::Grid(crate::grid::fetch(view, extended, air, model, long).await?),
-        Job::Model { base, region, hours, source, pin } => Payload::Model(crate::futurecast::fetch(&base, region, hours, source, pin).await?),
+        Job::Model { base, region, hours, source, pin, saved } => Payload::Model(crate::futurecast::fetch(&base, region, hours, source, pin, saved).await?),
     })
 }
 
@@ -206,8 +207,8 @@ pub async fn grid(isolate: bool, view: GeoView, extended: bool, air: bool, model
 }
 
 /// A Futurecast model loop (stage 3: in the data process when isolation is on).
-pub async fn model(isolate: bool, base: String, region: Region, hours: u32, source: Source, pin: Option<RunPin>) -> Result<ModelLoop> {
-    match run(Job::Model { base, region, hours, source, pin }, isolate).await? {
+pub async fn model(isolate: bool, base: String, region: Region, hours: u32, source: Source, pin: Option<RunPin>, saved: Option<i64>) -> Result<ModelLoop> {
+    match run(Job::Model { base, region, hours, source, pin, saved }, isolate).await? {
         Payload::Model(m) => Ok(m),
         Payload::Grid(_) => Err(anyhow!("wrong result from the data process")),
     }

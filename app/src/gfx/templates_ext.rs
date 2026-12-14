@@ -12,6 +12,7 @@ pub const TEMPLATES_EXT: &[TemplateInfo] = &[
     TemplateInfo { key: "severe_timing", name: "Severe Timing", category: "Severe", description: "When storms are most likely, with the outlook and hourly rain chart." },
     TemplateInfo { key: "lightning_safety", name: "Lightning Safety", category: "Severe", description: "Lightning nearby, the 30-minute all-clear countdown and the strike trend." },
     TemplateInfo { key: "cell_briefing", name: "Storm Cell Briefing", category: "Severe", description: "The strongest storms: position, motion and intensity, with reflectivity history." },
+    TemplateInfo { key: "storm_top_trend", name: "Storm Top Trend", category: "Severe", description: "How tall the strongest storm is and whether it is growing or shrinking, from NWS echo tops over about the last hour." },
     TemplateInfo { key: "ef_scale", name: "EF Scale", category: "Severe", description: "Enhanced Fujita tornado rating scale with wind speeds and damage." },
     TemplateInfo { key: "watch_warning", name: "Watch vs Warning", category: "Severe", description: "What a watch and a warning mean, and what to do." },
     TemplateInfo { key: "damage_survey", name: "Tornado Damage Survey", category: "Severe", description: "NWS survey result: rating, path length and width, peak wind." },
@@ -256,6 +257,19 @@ pub const TEMPLATES_EXT: &[TemplateInfo] = &[
     TemplateInfo { key: "storm_timing", name: "Storm Timing Map", category: "Severe", description: "County map shaded by when storms arrive (next hour, 1-2 hours, 2-3 hours) from the storms' current movement." },
     TemplateInfo { key: "arrival_snow", name: "When Will the Snow Arrive", category: "Winter", description: "County map shaded by when the model brings snow (or the change to snow), in three time windows, with the date." },
     TemplateInfo { key: "arrival_precip", name: "When Will the Rain Arrive", category: "Forecast", description: "County map shaded by when the model brings precipitation, in three time windows, with the date." },
+    TemplateInfo { key: "chance_snow", name: "Chance of Snow (amount)", category: "Winter", description: "Map shaded by NOAA WPC's chance of 2\"+ of snow over 72 hours (pick the amount and 24/48/72 h), stepped legend, town percentages, date badge." },
+    TemplateInfo { key: "chance_ice", name: "Chance of Ice (amount)", category: "Winter", description: "Map shaded by NOAA WPC's chance of 0.25\"+ of ice over 72 hours (pick the amount and period), stepped legend, town percentages, date badge." },
+    TemplateInfo { key: "mrms_hail", name: "Hail Swath (past 24 h)", category: "Severe", description: "Map of the largest radar-estimated hail in the past 24 hours (NOAA MRMS), sized penny to baseball, with town values." },
+    TemplateInfo { key: "mrms_rotation", name: "Rotation Tracks (past 24 h)", category: "Severe", description: "Map of the strongest low-level rotation storms had in the past 24 hours (NOAA MRMS rotation tracks)." },
+    TemplateInfo { key: "mrms_rain24", name: "Radar Rain Estimate (24 h)", category: "Forecast", description: "Gauge-corrected radar rain estimate for the past 24 hours (NOAA MRMS), with town totals." },
+    TemplateInfo { key: "mrms_rain72", name: "Radar Rain Estimate (72 h)", category: "Forecast", description: "Gauge-corrected radar rain estimate for the past 72 hours (NOAA MRMS), a storm-total view, with town totals." },
+    TemplateInfo { key: "rain_month_to_date", name: "Rain So Far This Month", category: "Forecast", description: "Observed rain since the 1st of the month from the NWS precipitation analysis (rain gauges + radar), with town totals and the home total." },
+    TemplateInfo { key: "rain_last7days", name: "Rain in the Past 7 Days", category: "Forecast", description: "Observed rain over the last 7 days from the NWS precipitation analysis (rain gauges + radar), with town totals." },
+    TemplateInfo { key: "radar_coverage", name: "Radar Coverage Gaps", category: "Severe", description: "How high the lowest radar beam is over each place (NWS NEXRAD sites, standard 0.5° beam): where storms' lower parts can be missed." },
+    TemplateInfo { key: "rain_forecast_7day", name: "Rain Forecast (next 7 days)", category: "Forecast", description: "NOAA Weather Prediction Center 7-day rain forecast around home, with town amounts and the home amount." },
+    TemplateInfo { key: "tropical_rain_map", name: "Tropical Rain Outlook", category: "Tropical", description: "WPC 7-day rain forecast with the active tropical storm's name, or \"No active storms\" when the tropics are quiet." },
+    TemplateInfo { key: "rain_storm_total", name: "Storm Total Rain (3 days)", category: "Forecast", description: "Observed rain over the last 3 days from the NWS daily precipitation analysis (rain gauges + radar): a storm-total map with town totals." },
+    TemplateInfo { key: "chance_rain", name: "Chance of Rain (amount)", category: "Forecast", description: "Map shaded by the NOAA Blend's chance of 1\"+ of rain over 72 hours (pick the amount and period), stepped legend, town percentages, date badge." },
     TemplateInfo { key: "severe_day_map", name: "Severe Storms Possible (map)", category: "Severe", description: "County risk map beside the tornado, wind, hail and flooding meters and the timing." },
     TemplateInfo { key: "severe_day_map_tomorrow", name: "Severe Storms Possible Tomorrow (map)", category: "Severe", description: "Tomorrow's county risk map with the hazard meters." },
     TemplateInfo { key: "alert_day", name: "Weather Aware Day", category: "Severe", description: "Bold red card for a day with a severe weather risk: the day and three plain lines from the SPC outlook." },
@@ -331,6 +345,7 @@ pub fn build(key: &str) -> Option<GraphicDoc> {
         "severe_timing" => severe_timing(),
         "lightning_safety" => lightning_safety(),
         "cell_briefing" => cell_briefing(),
+        "storm_top_trend" => storm_top_trend(),
         "ef_scale" => ef_scale(),
         "watch_warning" => watch_warning(),
         "damage_survey" => damage_survey(),
@@ -638,6 +653,19 @@ pub fn build(key: &str) -> Option<GraphicDoc> {
         "storm_timing" => super::more::storm_timing(),
         "arrival_snow" => super::more::arrival_map(true),
         "arrival_precip" => super::more::arrival_map(false),
+        "chance_snow" => super::more::chance_map("chance:snow:2:72"),
+        "chance_ice" => super::more::chance_map("chance:ice:.25:72"),
+        "chance_rain" => super::more::chance_map("chance:rain:1:72"),
+        "mrms_hail" => super::more::mrms_map("mrms:hail"),
+        "mrms_rotation" => super::more::mrms_map("mrms:rotation"),
+        "mrms_rain24" => super::more::mrms_map("mrms:rain:24"),
+        "mrms_rain72" => super::more::mrms_map("mrms:rain:72"),
+        "rain_month_to_date" => super::more::mrms_map("mrms:obs:mtd"),
+        "rain_last7days" => super::more::mrms_map("mrms:obs:7"),
+        "rain_storm_total" => super::more::mrms_map("mrms:obs:3"),
+        "rain_forecast_7day" => super::more::mrms_map("mrms:wpc:7"),
+        "radar_coverage" => super::more::mrms_map("mrms:coverage"),
+        "tropical_rain_map" => super::more::tropical_rain(),
         "severe_day_map" => super::more::severe_day_map(1),
         "severe_day_map_tomorrow" => super::more::severe_day_map(2),
         "alert_day" => super::more::alert_day(1),
@@ -832,6 +860,21 @@ fn cell_briefing() -> GraphicDoc {
     doc.layers.push(panel("History panel", 80.0, 640.0, 1760.0, 320.0).with_anim(AnimKind::Fade, 0.5, 0.5));
     doc.layers.push(chart("dBZ history", (120.0, 655.0, 1680.0, 290.0), "cell.dbz", "", ChartKind::Area, " dBZ").with_anim(AnimKind::Wipe, 0.7, 1.0));
     footer(&mut doc, "{{station}}", "Strongest storm's peak reflectivity, last 2 hours");
+    doc
+}
+
+fn storm_top_trend() -> GraphicDoc {
+    let mut doc = GraphicDoc::new("Storm Top Trend", "Severe", bg_gradient());
+    header(&mut doc, "Storm Top Trend", "{{radar.time}}");
+    big_stat(&mut doc, "Top now", 80.0, 180.0, 860.0, "Storm top now", "{{cell.top}}", 0.2);
+    big_stat(&mut doc, "Trend", 980.0, 180.0, 860.0, "Trend", "{{cell.top_trend}}", 0.3);
+    doc.layers.push(panel("Chart panel", 80.0, 500.0, 1760.0, 460.0).with_anim(AnimKind::Fade, 0.4, 0.5));
+    doc.layers.push(
+        text("Chart title", (120.0, 512.0, 1680.0, 50.0), "Storm top each radar scan, thousands of feet", BODY, 32.0, Weight::SemiBold, "$muted", Align::Left)
+            .with_anim(AnimKind::Fade, 0.5, 0.4),
+    );
+    doc.layers.push(chart("Storm tops", (120.0, 565.0, 1680.0, 380.0), "cell.tops", "", ChartKind::Bar, "").with_anim(AnimKind::Wipe, 0.6, 1.0));
+    footer(&mut doc, "NWS radar {{cell.top_site}}", "Taller storms are often stronger. Strongest storm nearby.");
     doc
 }
 
@@ -1756,7 +1799,7 @@ fn explainer(title: &str, subtitle: &str, steps: &[(&str, &str)]) -> GraphicDoc 
         let d = 0.4 + i as f32 * 2.2;
         doc.layers.push(panel(&format!("Step {} panel", i + 1), x, 200.0, w, 700.0).with_anim(AnimKind::SlideUp, d, 0.5));
         doc.layers.push(Layer::rect(&format!("Step {} badge", i + 1), x + 30.0, 230.0, 90.0, 90.0, Fill::solid("$primary"), 45.0).with_anim(AnimKind::Pop, d + 0.15, 0.4));
-        doc.layers.push(text(&format!("Step {} number", i + 1), (x + 30.0, 230.0, 90.0, 90.0), &(i + 1).to_string(), DISPLAY, 56.0, Weight::Black, "#FFFFFF", Align::Center).with_anim(AnimKind::Pop, d + 0.2, 0.4));
+        doc.layers.push(text(&format!("Step {} number", i + 1), (x + 30.0, 230.0, 90.0, 90.0), &(i + 1).to_string(), DISPLAY, 56.0, Weight::Black, "$onprimary", Align::Center).with_anim(AnimKind::Pop, d + 0.2, 0.4));
         doc.layers.push(wrapped(text(&format!("Step {} title", i + 1), (x + 30.0, 350.0, w - 60.0, 110.0), name, DISPLAY, 50.0, Weight::Bold, "$text", Align::Left)).with_anim(AnimKind::Fade, d + 0.3, 0.4));
         doc.layers.push(wrapped(text(&format!("Step {} body", i + 1), (x + 30.0, 470.0, w - 60.0, 400.0), body, BODY, 36.0, Weight::SemiBold, "$text", Align::Left)).with_anim(AnimKind::Fade, d + 0.5, 0.5));
         doc.layers.push(Layer::rect(&format!("Step {} progress", i + 1), x, 930.0, w, 12.0, Fill::solid("$secondary"), 6.0).with_anim(AnimKind::Wipe, d + 0.2, 1.8));
@@ -1881,7 +1924,7 @@ fn diagram_explainer(title: &str, diagram: &str, steps: &[&str]) -> GraphicDoc {
         let d = 0.6 + i as f32 * 0.85;
         doc.layers.push(panel(&format!("Step {} panel", i + 1), 1220.0, y, 620.0, 220.0).with_anim(AnimKind::Fade, d, 0.4));
         doc.layers.push(Layer::rect(&format!("Step {} badge", i + 1), 1245.0, y + 25.0, 70.0, 70.0, Fill::solid("$primary"), 35.0).with_anim(AnimKind::Fade, d, 0.4));
-        doc.layers.push(text(&format!("Step {} number", i + 1), (1245.0, y + 25.0, 70.0, 70.0), &(i + 1).to_string(), DISPLAY, 44.0, Weight::Black, "#FFFFFF", Align::Center).with_anim(AnimKind::Fade, d, 0.4));
+        doc.layers.push(text(&format!("Step {} number", i + 1), (1245.0, y + 25.0, 70.0, 70.0), &(i + 1).to_string(), DISPLAY, 44.0, Weight::Black, "$onprimary", Align::Center).with_anim(AnimKind::Fade, d, 0.4));
         doc.layers.push(wrapped(text(&format!("Step {}", i + 1), (1335.0, y + 20.0, 480.0, 180.0), step, BODY, 38.0, Weight::SemiBold, "$text", Align::Left)).with_anim(AnimKind::Fade, d, 0.4));
     }
     footer(&mut doc, "{{station}}", "{{tagline}}");

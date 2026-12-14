@@ -1085,6 +1085,17 @@ pub fn draw_annotations(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport,
                     pm.fill_path(&path, &paint(color), FillRule::Winding, Transform::identity(), None);
                 }
             }
+            AnnotationKind::Line => {
+                if pts.len() < 2 {
+                    continue;
+                }
+                let mut pb = PathBuilder::new();
+                pb.move_to(pts[0].0, pts[0].1);
+                pb.line_to(pts[pts.len() - 1].0, pts[pts.len() - 1].1);
+                if let Some(path) = pb.finish() {
+                    outline(pm, &path, a.width);
+                }
+            }
             AnnotationKind::Box => {
                 if pts.len() < 2 {
                     continue;
@@ -2105,6 +2116,7 @@ mod badge_tests {
             mark(AnnotationKind::Box, vec![(39.0, -88.2), (38.2, -87.2)], "#FFD400"),
             mark(AnnotationKind::Circle, vec![(38.6, -86.2), (38.6, -85.8)], "#FF4D4F"),
             mark(AnnotationKind::Arrow, vec![(37.8, -88.0), (38.3, -86.6)], "#FFFFFF"),
+            mark(AnnotationKind::Line, vec![(37.6, -86.4), (38.0, -85.4)], "#4DD2FF"),
         ];
         draw_annotations(&mut pm, &mut glyphs, &vp, &marks, &brand, None);
         pm.save_png(dir.join("box-mark.png")).unwrap();

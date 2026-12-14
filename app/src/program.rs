@@ -89,6 +89,8 @@ impl MapBusKey {
     fn base_moves(state: &ProgramState) -> bool {
         let scene = &state.live_map;
         scene.data.wind_particles || scene.lightning_anim || scene.annotations.iter().any(|a| a.motion.is_some())
+            // A tilted map is warped as a whole: no flat overlays over a cached tilted base.
+            || !scene.tilt.is_flat() || crate::engine3d::tilt::moving()
     }
 
     /// The key for the still map under the moving pieces.
@@ -106,7 +108,8 @@ impl MapBusKey {
             || state.map_overlay_slots.iter().any(Option::is_some)
             || state.map_overlay_out.is_some()
             || state.caption.is_some()
-            || state.ticker.is_some();
+            || state.ticker.is_some()
+            || crate::engine3d::tilt::moving();
         Self {
             scene: scene.clone(),
             data: Arc::as_ptr(&state.data) as usize,
@@ -820,6 +823,13 @@ impl Compositor {
             overlays::draw_scene_layers(pm, glyphs, &vp, scene, &state.data, &settings.brand, state.radar_time);
             draw_data_over(pm, glyphs, &vp, scene, state, stage != BusStage::Base);
             overlays::draw_raised_area(pm, &vp, scene, state.radar_time);
+            // Tilted 3D map (CWXB-163): the finished map (base, radar, warnings, drawings) is
+            // draped on a plane; the on-air title, legend and clock below stay flat on top.
+            let tilt = crate::engine3d::tilt::animated(scene.tilt);
+            if !tilt.is_flat() {
+                let tilted = crate::engine3d::tilt::warp(pm, tilt, [11, 15, 24], ([18, 34, 64], [112, 140, 178]));
+                pm.data_mut().copy_from_slice(tilted.data());
+            }
             // A warning call-out titles the map with the warning ("TORNADO WARNING").
             let headlined = callout_headline(scene, state);
             let scene = headlined.as_ref().unwrap_or(scene);
@@ -1089,9 +1099,9 @@ fn draw_data_under(
 ) -> Option<i64> {
     let data = &scene.data;
     // Dual-pol single-site radar (CC / ZDR) is decoded and shaded here, not by map tiles.
-    if scene.radar.enabled && scene.radar.source == crate::map::scene::RadarSource::Site && scene.radar.product.is_dual_pol() {
+    if scene.radar.enabled && scene.radar.source == crate::map::scene::RadarSource::Site && scene.radar.product.level3_at(scene.radar.site_tilt) {
         let site = scene.radar.resolved_site(vp.view.lat, vp.view.lon);
-        if let Some(scan) = crate::map::dualpol::latest(&site, scene.radar.product) {
+        if let Some(scan) = crate::map::dualpol::latest(&site, scene.radar.product, scene.radar.site_tilt) {
             overlays_layers::render_dualpol(pm, vp, &scan, scene.radar.product, scene.radar.opacity);
         }
     }
@@ -1445,6 +1455,16 @@ fn render_graphic_impl(
     for (key, value) in &doc.data_overrides {
         let v = bindings.apply(value);
         bindings.set(key.trim().trim_start_matches("{{").trim_end_matches("}}"), &v);
+    }
+    // A "chance of X" map (CWXB-234): its title, window, date and home value follow the layer's
+    // own amount and period.
+    if let Some(spec) = doc.layers.iter().find_map(|l| match &l.kind {
+        crate::gfx::model::LayerKind::RiskMap { spec } if spec.trim().starts_with("chance") || spec.trim().starts_with("mrms:") => Some(spec.clone()),
+        _ => None,
+    }) {
+        for (key, value) in crate::gfx::chance_map::bindings(&spec, settings).into_iter().chain(crate::gfx::mrms_map::bindings(&spec, settings)) {
+            bindings.set(&key, &value);
+        }
     }
     let mut pm = Pixmap::new(width.max(1), height.max(1)).expect("pixmap");
     if let Some(bg) = background {

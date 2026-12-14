@@ -126,6 +126,39 @@ pub(crate) fn rbig(id: impl Into<ElementId>, icon: &'static str, text: impl Into
         })
 }
 
+/// A ribbon button in a colour that says what kind of action it is (owner, v1 review: "No
+/// contrasting colors on buttons everything looks the same"): green for the main action of a
+/// group (Save, Present), red for actions that remove or end something or go to air (Delete,
+/// Model off, Take to air). Settings that are on keep the cyan of `rbig`.
+pub(crate) fn rbig_tone(id: impl Into<ElementId>, icon: &'static str, text: impl Into<SharedString>, tone: u32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_start()
+        .gap(px(3.))
+        .min_w(px(64.))
+        .max_w(px(88.))
+        .px(px(3.))
+        .h(px(58.))
+        .pt(px(5.))
+        .flex_shrink_0()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .text_size(px(11.))
+        .line_height(px(13.))
+        .text_center()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(c(tone))
+        .bg(ca(tone, 0.14))
+        .border_1()
+        .border_color(ca(tone, 0.5))
+        .hover(move |s| s.bg(ca(tone, 0.26)))
+        .child(ri(icon, 20., tone))
+        .child(div().w_full().flex().justify_center().child(div().min_w_0().line_clamp(2).child(text.into())))
+}
+
 /// A button label ending in " ▾" (opens a menu): the label without it, and whether it had it.
 pub(crate) fn menu_label(text: SharedString) -> (SharedString, bool) {
     match text.strip_suffix(" ▾").or_else(|| text.strip_suffix('▾')) {
@@ -135,7 +168,7 @@ pub(crate) fn menu_label(text: SharedString) -> (SharedString, bool) {
 }
 
 /// Small ribbon row with a checkbox.
-fn rcheck(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+pub(crate) fn rcheck(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -199,7 +232,7 @@ fn alert_switches(prefix: &'static str, l: &MapScene, cx: &mut Context<MapStudio
     row.child(col)
 }
 
-fn rsmall(id: impl Into<ElementId>, icon: &'static str, text: impl Into<SharedString>) -> Stateful<Div> {
+pub(crate) fn rsmall(id: impl Into<ElementId>, icon: &'static str, text: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -235,7 +268,7 @@ pub(crate) fn group(name: &'static str, body: impl IntoElement) -> Div {
 }
 
 /// A column of small rows (three fit a ribbon).
-fn stack() -> Div {
+pub(crate) fn stack() -> Div {
     div().flex().flex_col().gap(px(1.)).pt(px(2.))
 }
 
@@ -527,7 +560,7 @@ impl MapStudio {
                     check("Recent places", self.show_history, |this, cx| { this.show_history = !this.show_history; this.ribbon = RibbonTab::Home; cx.notify(); }),
                     MItem::Sep,
                     act("Refresh radar", "F5", |this, cx| this.app.update(cx, |s, cx| { s.refresh_radar(cx); cx.notify(); })),
-                    act("Reset map", "", |this, cx| this.clear_map(cx)),
+                    act("Clear map", "", |this, cx| this.clear_map(cx)),
                 ]
             }
             "mb-view" => vec![
@@ -566,7 +599,7 @@ impl MapStudio {
                 };
                 let mut out = tools(&[Tool::Pan]);
                 out.push(MItem::Sep);
-                out.push(sub("Draw", tools(&[Tool::Pen, Tool::Arrow, Tool::Circle, Tool::Box, Tool::Area, Tool::Text, Tool::Marker, Tool::Ruler])));
+                out.push(sub("Draw", tools(&[Tool::Pen, Tool::Arrow, Tool::Line, Tool::Circle, Tool::Box, Tool::Area, Tool::Text, Tool::Marker, Tool::Ruler])));
                 out.push(sub("Weather symbols", tools(&Tool::WEATHER)));
                 out.push(sub("Storm tools", tools(&[Tool::StormTrack, Tool::FreeTrack, Tool::Rings, Tool::Spotlight])));
                 out.push(MItem::Sep);
@@ -579,7 +612,7 @@ impl MapStudio {
                 }));
                 out.push(MItem::Sep);
                 out.push(act("Undo last mark", "Backspace", |this, cx| this.app.update(cx, |s, _| s.update_live(|m| { m.annotations.pop(); }))));
-                out.push(act("Remove all drawings", "", |this, cx| this.app.update(cx, |s, _| s.update_live(|m| m.annotations.retain(|a| a.kind == AnnotationKind::RaisedArea)))));
+                out.push(act("Clear drawings", "", |this, cx| this.clear_all_drawings(cx)));
                 out.push(MItem::Sep);
                 out.push(check("Arrange on-air items", tool == Tool::Arrange, |this, cx| this.set_tool(Tool::Arrange, cx)));
                 out
@@ -916,6 +949,9 @@ impl MapStudio {
             .child(tb("rb-h-pan", Tool::Pan, "drag-move-2-line", cx))
             .child(tb("rb-h-pen", Tool::Pen, "mark-pen-line", cx))
             .child(tb("rb-h-arrow", Tool::Arrow, "arrow-right-up-line", cx))
+            .child(tb("rb-h-line", Tool::Line, "subtract-line", cx))
+            .child(tb("rb-h-circle", Tool::Circle, "checkbox-blank-circle-line", cx))
+            .child(tb("rb-h-box", Tool::Box, "shape-line", cx))
             .child(tb("rb-h-text", Tool::Text, "text", cx))
             .child(tb("rb-h-raise", Tool::RaisedArea, "pencil-line", cx))
             .child(tb("rb-h-track", Tool::StormTrack, "route-line", cx))
@@ -924,9 +960,30 @@ impl MapStudio {
             group("Map", modes).into_any_element(),
             group("Tools", tools).into_any_element(),
             group("Place", place).into_any_element(),
+            // Tilted 3D map (CWXB-163): preset camera moves and pitch / turn steps. The camera
+            // flies between views on air (1.6 s).
+            group("3D view", {
+                let tilt = l.tilt;
+                let set = move |t: crate::engine3d::tilt::Tilt| move |this: &mut MapStudio, _: &ClickEvent, _: &mut Window, cx: &mut Context<MapStudio>| {
+                    this.app.update(cx, |s, cx| { s.update_live(|m| m.tilt = t.clamped()); cx.notify(); });
+                };
+                let icons = ["map-2-line", "compass-3-line", "eye-line", "road-map-line"];
+                let mut row = div().flex().gap(px(2.));
+                for (i, (name, preset)) in crate::engine3d::tilt::Tilt::presets().into_iter().enumerate() {
+                    let on = (tilt.pitch_deg - preset.pitch_deg).abs() < 0.5 && (tilt.bearing_deg - preset.bearing_deg).abs() < 0.5;
+                    row = row.child(rbig(("rb-tilt", i), icons[i], name, on).on_click(cx.listener(set(preset))));
+                }
+                let step = |dp: f32, db: f32| crate::engine3d::tilt::Tilt { pitch_deg: tilt.pitch_deg + dp, bearing_deg: tilt.bearing_deg + db };
+                row.child(stack()
+                    .child(rsmall("rb-tilt-up", "arrow-up-line", format!("Tilt more ({:.0}°)", tilt.pitch_deg)).on_click(cx.listener(set(step(5.0, 0.0)))))
+                    .child(rsmall("rb-tilt-down", "arrow-down-line", "Tilt less").on_click(cx.listener(set(step(-5.0, 0.0))))))
+                .child(stack()
+                    .child(rsmall("rb-turn-left", "arrow-left-line", "Turn left").on_click(cx.listener(set(step(0.0, -15.0)))))
+                    .child(rsmall("rb-turn-right", "arrow-right-line", "Turn right").on_click(cx.listener(set(step(0.0, 15.0))))))
+            }).into_any_element(),
             group("Map tabs", div().flex().gap(px(2.))
                 .child(rbig("rb-newtab", "add-line", "New tab", false).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| { s.open_work_tab(); cx.notify(); }))))
-                .child(rbig("rb-send", "send-plane-line", if work_tab { "Send to air" } else { "Send map to air" }, pending).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| { s.send_tab_to_air(); cx.notify(); }))))
+                .child((if pending { rbig_tone("rb-send", "send-plane-line", if work_tab { "Send to air" } else { "Send map to air" }, RED) } else { rbig("rb-send", "send-plane-line", if work_tab { "Send to air" } else { "Send map to air" }, false) }).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| { s.send_tab_to_air(); cx.notify(); }))))
                 .child(rbig("rb-reset", "arrow-go-back-line", "Reset tab", false).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| { s.revert_map_preview(); cx.notify(); }))))).into_any_element(),
             group("Show", stack()
                 .child(rcheck("rb-sidepanel", "Side panel", self.layers_open).on_click(cx.listener(|this, _, _, cx| { this.layers_open = !this.layers_open; cx.notify(); })))
@@ -934,7 +991,8 @@ impl MapStudio {
                 .child(rcheck("rb-legend", "Legend", l.show_legend).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, _| s.update_live(|m| m.show_legend = !m.show_legend)))))).into_any_element(),
             group("Map", div().flex().gap(px(2.))
                 .child(rbig("rb-refresh", "refresh-line", "Refresh radar", false).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| { s.refresh_radar(cx); cx.notify(); }))))
-                .child(rbig("rb-clear", "restart-line", "Reset map", false).on_click(cx.listener(|this, _, _, cx| this.clear_map(cx))))).into_any_element(),
+                .child(rbig_tone("rb-clear-drawings", "eraser-line", "Clear drawings", RED).on_click(cx.listener(|this, _, _, cx| this.clear_all_drawings(cx))))
+                .child(rbig_tone("rb-clear", "close-line", "Clear map", RED).on_click(cx.listener(|this, _, _, cx| this.clear_map(cx))))).into_any_element(),
             group("Export", div().flex().gap(px(2.))
                 .child(rbig("rb-png", "image-line", "Still PNG", false).on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, cx| { s.save_map_snapshot(); cx.notify(); }))))
                 .child(rbig("rb-gif", "film-line", "GIF", false).on_click(cx.listener(|this, _, _, cx| this.export_motion(true, cx))))
@@ -967,13 +1025,23 @@ impl MapStudio {
         });
         let product_menu = self.with_menu("rb-site-product", rbig("rb-site-product-btn", "list-check", format!("{} ▾", l.radar.product.short()), false), false, cx, |this, cx| {
             let current = this.app.read(cx).live.radar.product;
-            SiteProduct::ALL.iter().map(|p| {
+            let tilt_now = this.app.read(cx).live.radar.site_tilt;
+            let mut v: Vec<_> = SiteProduct::ALL.iter().map(|p| {
                 let p = *p;
                 check(p.label(), current == p, live(move |m| { m.radar.product = p; m.radar.enabled = true; m.radar.source = RadarSource::Site; }))
-            }).collect()
+            }).collect();
+            // Higher tilts (CWXB-180): look higher in the storm (NWS Level III elevations).
+            v.push(MItem::Sep);
+            for (i, name) in crate::map::dualpol::TILTS.iter().enumerate() {
+                let t = i as u8;
+                v.push(check(*name, tilt_now == t, live(move |m| { m.radar.site_tilt = t; m.radar.enabled = true; m.radar.source = RadarSource::Site; })));
+            }
+            v
         });
         // Single-site clear-air filter (CWXB-88): hides weak returns around the radar.
-        let clear_air = self.with_menu("rb-clear-air", rbig("rb-clear-air-btn", "eraser-line", "Clear air ▾", l.radar.site_min_dbz > 0.0), false, cx, |this, cx| {
+        // Was "Clear air", which read as "clear the map" (owner, v1 review). It only filters weak
+        // single-site returns.
+        let clear_air = self.with_menu("rb-clear-air", rbig("rb-clear-air-btn", "eraser-line", "Hide weak echoes ▾", l.radar.site_min_dbz > 0.0), false, cx, |this, cx| {
             let current = this.app.read(cx).live.radar.site_min_dbz;
             crate::map::site_radar::MIN_DBZ_CHOICES.iter().map(|v| {
                 let v = *v;
@@ -991,6 +1059,7 @@ impl MapStudio {
         let history = self.with_menu("rb-history", rbig("rb-history-btn", "history-line", "Past radar ▾", l.is_radar_replay()), false, cx, |_, _| {
             let mut v: Vec<MItem> = crate::history::RADAR_REPLAY_HOURS.into_iter().map(|h| act(format!("Past {h} hours"), "", move |this, cx| this.app.update(cx, |s, cx| { s.start_radar_replay(h); cx.notify(); }))).collect();
             v.push(MItem::Sep);
+            v.push(act("Storm-relative velocity loop (last hour)", "", |this, cx| this.app.update(cx, |s, cx| s.start_site_radar_loop(Some(1), cx))));
             v.push(act("Past 3 hours of site velocity", "", |this, cx| this.app.update(cx, |s, cx| s.start_site_radar_replay(cx))));
             v.push(act("Event history…", "", |this, cx| this.app.update(cx, |s, cx| { s.modal = crate::app::Modal::History; cx.notify(); })));
             v.push(MItem::Sep);
@@ -1157,16 +1226,29 @@ impl MapStudio {
             }
             cx.notify();
         }))));
+        // Owner (v1 review): "Clicking clear does nothing. The model stays on there. No way to turn
+        // it off." Model off is now always the first thing on this tab, and it really ends the
+        // model: stops its loop, removes it and any comparison panels, and brings the live radar
+        // back.
+        let model_on = l.data.field.is_some() || l.layout != PanelLayout::Single;
+        let off = (if model_on { rbig_tone("rb-foff", "close-line", "Model off", RED) } else { rbig("rb-foff", "close-line", "Model off", false) }).on_click(cx.listener(|this, _, _, cx| {
+            this.forecast_picker = None;
+            this.app.update(cx, |s, cx| {
+                s.data_playing = false;
+                s.update_live(super::back_to_radar);
+                s.toast(crate::app::ToastKind::Info, "Model off: back to the live radar");
+                cx.notify();
+            });
+            cx.notify();
+        }));
         let mut out = vec![
+            group("Model", off).into_any_element(),
             group("Map", self.mode_buttons(Self::view_mode(&l), l.radar.enabled, cx)).into_any_element(),
             group("Model and product", pick).into_any_element(),
             group("Time", time).into_any_element(),
         ];
         if let Some(c2) = compare {
             out.push(group("Compare", c2).into_any_element());
-        }
-        if l.data.field.is_some() {
-            out.push(group("Forecast", div().flex().gap(px(2.)).child(rbig("rb-foff", "close-line", "Turn off", false).on_click(cx.listener(|this, _, _, cx| this.select_data_field(None, cx))))).into_any_element());
         }
         out
     }
@@ -1265,6 +1347,7 @@ impl MapStudio {
             group("Draw", div().flex().gap(px(2.))
                 .child(tb("rb-t-pen", Tool::Pen, "mark-pen-line", cx))
                 .child(tb("rb-t-arrow", Tool::Arrow, "arrow-right-up-line", cx))
+                .child(tb("rb-t-line", Tool::Line, "subtract-line", cx))
                 .child(tb("rb-t-circle", Tool::Circle, "checkbox-blank-circle-line", cx))
                 .child(tb("rb-t-box", Tool::Box, "shape-line", cx))
                 .child(tb("rb-t-area", Tool::Area, "shape-2-line", cx))
@@ -1293,7 +1376,7 @@ impl MapStudio {
                 })))).into_any_element(),
             group("Edit", stack()
                 .child(rsmall("rb-undo", "arrow-go-back-line", "Undo last mark").on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, _| s.update_live(|m| { m.annotations.pop(); })))))
-                .child(rsmall("rb-clear-draw", "eraser-line", "Remove drawings").on_click(cx.listener(|this, _, _, cx| this.app.update(cx, |s, _| s.update_live(|m| m.annotations.retain(|a| a.kind == AnnotationKind::RaisedArea))))))
+                .child(rsmall("rb-clear-draw", "eraser-line", "Clear drawings").on_click(cx.listener(|this, _, _, cx| this.clear_all_drawings(cx))))
                 .child(rsmall("rb-arrange", "drag-move-2-line", "Arrange on-air items").on_click(cx.listener(|this, _, _, cx| this.set_tool(Tool::Arrange, cx))))).into_any_element(),
         ]
     }

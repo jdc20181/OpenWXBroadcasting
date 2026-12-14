@@ -16,12 +16,41 @@ use crate::{
     show::Transition,
     ui::{
         button_primary, button_small, c, chip, col, frame_view::{frame_canvas, ImageSlot}, label, muted, row, section, swatch, toggle, BG,
-        BORDER, MUTED, PANEL, TEXT,
+        BORDER, CYAN, MUTED, PANEL, TEXT,
     },
     winter::{self, Band, WinterGrid, WinterKind, WinterMap},
 };
 
 /// Colours offered for legend bands: the winter ramp plus ice pinks and a few accents.
+/// Winter Studio ribbon tabs (Word / Map Studio style, owner v1 review).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WsTab {
+    Maps,
+    Area,
+    Model,
+    Legend,
+    Paint,
+    Draw,
+    Display,
+    Output,
+}
+
+impl WsTab {
+    const ALL: [WsTab; 8] = [WsTab::Maps, WsTab::Area, WsTab::Model, WsTab::Legend, WsTab::Paint, WsTab::Draw, WsTab::Display, WsTab::Output];
+    fn label(self) -> &'static str {
+        match self {
+            WsTab::Maps => "Maps",
+            WsTab::Area => "Area & text",
+            WsTab::Model => "Model",
+            WsTab::Legend => "Legend",
+            WsTab::Paint => "Paint",
+            WsTab::Draw => "Draw",
+            WsTab::Display => "On the map",
+            WsTab::Output => "Output",
+        }
+    }
+}
+
 const PALETTE: [&str; 14] = [
     "#D6ECFF", "#A9D3FF", "#5C9EF2", "#2E62CF", "#1E3FA6", "#4B3AA6", "#B05CC8", "#F6CCF6", "#F6B8D0", "#E5679A", "#C2185B", "#FFF4A3",
     "#F2D21E", "#8C97A8",
@@ -134,6 +163,12 @@ pub struct WinterStudio {
     zone_color: usize,
     /// Index into ZONE_SHAPES for the next zone.
     zone_shape: usize,
+    /// Ribbon tab, whether its options strip is open, and the two-click map delete.
+    ws_tab: WsTab,
+    ws_options: bool,
+    ws_confirm_delete: bool,
+    /// What the last Clear took off (map id, drawn shapes, painted counties), for "Put back".
+    cleared: Option<(String, Vec<winter::Zone>, std::collections::BTreeMap<String, f32>)>,
     /// The forecaster has checked the drawn zones (needed before they go into a graphic).
     zones_reviewed: bool,
     _subscriptions: Vec<Subscription>,
@@ -203,6 +238,10 @@ impl WinterStudio {
             last_amount: None,
             zone_color: 0,
             zone_shape: 0,
+            ws_tab: WsTab::Paint,
+            ws_options: false,
+            ws_confirm_delete: false,
+            cleared: None,
             zones_reviewed: false,
             _subscriptions: subs,
         };
@@ -300,6 +339,43 @@ impl WinterStudio {
         if self.brush == Brush::Zone {
             self.brush = Brush::Off;
         }
+    }
+
+    /// Take the drawn shapes off the map, and with `painting` the painted counties too. The map's
+    /// title, legend and model stay.
+    fn clear_drawn(&mut self, painting: bool, cx: &mut Context<Self>) {
+        self.finish_zone();
+        self.brush = Brush::Off;
+        let had_painting = painting && !self.map.overrides.is_empty();
+        if self.map.zones.is_empty() && !had_painting {
+            self.app.update(cx, |s, cx| {
+                s.toast(crate::app::ToastKind::Info, "Nothing drawn on this map".to_string());
+                cx.notify();
+            });
+            cx.notify();
+            return;
+        }
+        self.cleared = Some((self.map.id.clone(), self.map.zones.clone(), self.map.overrides.clone()));
+        self.map.zones.clear();
+        if painting {
+            self.map.overrides.clear();
+        }
+        self.zones_reviewed = false;
+        self.changed(cx);
+    }
+
+    /// Undo the last Clear on this map.
+    fn put_back(&mut self, cx: &mut Context<Self>) {
+        let Some((_, zones, overrides)) = self.cleared.take().filter(|c| c.0 == self.map.id) else { return };
+        self.finish_zone();
+        // Anything drawn since stays on top.
+        let newer = std::mem::replace(&mut self.map.zones, zones);
+        self.map.zones.extend(newer);
+        for (fips, v) in overrides {
+            self.map.overrides.entry(fips).or_insert(v);
+        }
+        self.zones_reviewed = false;
+        self.changed(cx);
     }
 
     // --- Model beside the map (CWXB-231) ------------------------------------------------------
@@ -1200,24 +1276,6 @@ impl Render for WinterStudio {
                 }))
             })));
 
-        let sidebar = col()
-            .id("ws-side")
-            .w(px(400.))
-            .h_full()
-            .flex_shrink_0()
-            .bg(c(PANEL))
-            .border_r_1()
-            .border_color(c(BORDER))
-            .overflow_y_scroll()
-            .child(maps_section)
-            .child(text_section)
-            .child(model_section)
-            .child(legend_section)
-            .child(paint_section)
-            .child(zones_section)
-            .child(display_section)
-            .child(related_section);
-
         let painting = self.brush != Brush::Off;
         // Model comparison: thumbnails in a grid, click one to use it.
         let compare_view = self.compare.as_ref().map(|cells| {
@@ -1274,78 +1332,282 @@ impl Render for WinterStudio {
                 )
                 .child(row().flex_wrap().gap(px(10.)).children(thumbs))
         });
-        // Toolbar in Map Studio's ribbon style (CWXB-232): the same big icon buttons in labelled
-        // groups. The side panel keeps every setting; this is the quick way to the tools.
+        // Word-style ribbon (owner, v1 review: Winter Studio's long left list was the problem):
+        // tabs over grouped icon buttons, like Map Studio. Tabs with text boxes (titles, legend
+        // bands, zone labels…) also open an options strip under the ribbon, instead of a sidebar.
         let toolbar = {
-            use crate::ui::map_studio::ribbon::{group, rbig};
+            use crate::ui::map_studio::ribbon::{group, rbig, rbig_tone, rcheck, stack};
+            let tab = self.ws_tab;
+            let tabs = WsTab::ALL.into_iter().map(|t| {
+                let on = t == tab;
+                div()
+                    .id(SharedString::from(format!("ws-tab-{}", t.label())))
+                    .px(px(14.))
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .border_b_2()
+                    .when(on, |d| d.text_color(c(CYAN)).border_color(c(CYAN)))
+                    .when(!on, |d| d.text_color(c(MUTED)).border_color(transparent_black()).hover(|s| s.text_color(c(TEXT))))
+                    .child(t.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.ws_tab == t {
+                            // Clicking the open tab again shows or hides its options strip.
+                            this.ws_options = !this.ws_options;
+                        } else {
+                            this.ws_tab = t;
+                            this.ws_options = true;
+                        }
+                        cx.notify();
+                    }))
+            }).collect::<Vec<_>>();
             let brush_now = self.brush;
             let toggle_brush = |b: Brush| move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.finish_zone();
                 this.brush = if this.brush == b { Brush::Off } else { b };
                 cx.notify();
             };
-            let mut paint = div().flex().gap(px(2.));
-            for (i, band) in m.bands.iter().enumerate() {
-                paint = paint.child(rbig(("ws-rb-band", i), "brush-line", band.label.clone(), brush_now == Brush::Band(i)).on_click(cx.listener(toggle_brush(Brush::Band(i)))));
-            }
-            let paint = paint
-                .child(rbig("ws-rb-none", "close-line", "None", brush_now == Brush::NoSnow).on_click(cx.listener(toggle_brush(Brush::NoSnow))))
-                .child(rbig("ws-rb-amount", "pencil-line", "Exact amount", brush_now == Brush::Amount).on_click(cx.listener(toggle_brush(Brush::Amount))))
-                .child(rbig("ws-rb-erase", "arrow-go-back-line", "Back to model", brush_now == Brush::Erase).on_click(cx.listener(toggle_brush(Brush::Erase))));
-            let drawing_shape = (brush_now == Brush::Zone).then_some(self.zone_shape);
-            let shape_icons = ["shape-2-line", "shape-line", "checkbox-blank-circle-line", "arrow-right-up-line"];
-            let draw = div().flex().gap(px(2.)).children(ZONE_SHAPES.iter().enumerate().map(|(i, (_, label, _))| {
-                rbig(("ws-rb-shape", i), shape_icons[i], *label, drawing_shape == Some(i)).on_click(cx.listener(move |this, _, _, cx| {
-                    if this.brush == Brush::Zone && this.zone_shape == i {
-                        // A second click on the active shape stops drawing.
-                        this.finish_zone();
-                    } else {
-                        this.zone_shape = i;
-                        this.start_zone(cx);
+            let groups: Vec<AnyElement> = match tab {
+                WsTab::Maps => vec![
+                    group("New map", div().flex().gap(px(2.)).children(WinterKind::ALL.iter().enumerate().map(|(i, k)| {
+                        let k = *k;
+                        rbig(("ws-rb-new", i), "file-add-line", format!("New {}", k.label().to_lowercase()), false).on_click(cx.listener(move |this, _, _, cx| this.new_map(k, cx)))
+                    }))).into_any_element(),
+                    group("Quick start", div().flex().gap(px(2.))
+                        .child(rbig("ws-rb-first", "snowy-line", "First call (3 days)", false).on_click(cx.listener(|this, _, _, cx| this.new_preset(WinterKind::Snow, 72, "First call", cx))))
+                        .child(rbig("ws-rb-final", "snowy-line", "Final call (2 days)", false).on_click(cx.listener(|this, _, _, cx| this.new_preset(WinterKind::Snow, 48, "Final call", cx))))
+                        .child(rbig("ws-rb-ice", "hail-line", "Ice storm", false).on_click(cx.listener(|this, _, _, cx| this.new_preset(WinterKind::Ice, 48, "Ice storm", cx))))).into_any_element(),
+                    group("This map", div().flex().gap(px(2.))
+                        .child(rbig_tone("ws-rb-clear-map", "eraser-line", "Clear map", crate::ui::RED).on_click(cx.listener(|this, _, _, cx| this.clear_drawn(true, cx))))
+                        .when(self.cleared.as_ref().is_some_and(|c| c.0 == m.id), |d| d.child(rbig("ws-rb-put-back-map", "arrow-go-back-line", "Put back", false).on_click(cx.listener(|this, _, _, cx| this.put_back(cx)))))
+                        .child(rbig("ws-rb-update", "restart-line", "Make an update", false).on_click(cx.listener(|this, _, _, cx| {
+                            let update = this.map.make_update();
+                            this.open(update, cx);
+                        })))
+                        .child(rbig_tone("ws-rb-delete", "close-line", if self.ws_confirm_delete { "Click again to delete" } else { "Delete map" }, crate::ui::RED).on_click(cx.listener(|this, _, _, cx| {
+                            if !this.ws_confirm_delete {
+                                this.ws_confirm_delete = true;
+                                cx.notify();
+                                return;
+                            }
+                            this.ws_confirm_delete = false;
+                            winter::delete(&this.map.id);
+                            let next = winter::all().first().cloned().unwrap_or_else(|| WinterMap::new(WinterKind::Snow, &this.map.state));
+                            this.open(next, cx);
+                        })))).into_any_element(),
+                ],
+                WsTab::Area => {
+                    let focus_km = m.focus.map(|f| f.km);
+                    vec![group("Area", div().flex().gap(px(2.)).children([(None, "Whole states", "map-2-line"), (Some(97.0), "60 mi around home", "focus-3-line"), (Some(161.0), "100 mi around home", "focus-3-line")].into_iter().enumerate().map(|(i, (km, text, icon))| {
+                        let on = match (km, focus_km) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => (a - b).abs() < 1.0,
+                            _ => false,
+                        };
+                        rbig(("ws-rb-area", i), icon, text, on).on_click(cx.listener(move |this, _, _, cx| {
+                            let home = this.app.read(cx).settings.home;
+                            let focus = km.map(|km| winter::Focus { lon: home.lon, lat: home.lat, km });
+                            if focus != this.map.focus {
+                                let state = this.map.state.clone();
+                                this.set_region(state, focus, cx);
+                            }
+                        }))
+                    })).child(rbig("ws-rb-nearby", "add-line", "Add nearby states", false).on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(states) = this.nearby_states(cx) {
+                            let focus = this.map.focus;
+                            this.set_region(states, focus, cx);
+                        }
+                    })))).into_any_element()]
+                }
+                WsTab::Model => vec![
+                    group("Load", div().flex().gap(px(2.))
+                        .child(rbig("ws-rb-reload", "refresh-line", if self.loading { "Loading…" } else { "Reload model" }, self.loading).on_click(cx.listener(|this, _, _, cx| {
+                            this.cache.clear();
+                            this.load_model(cx);
+                        })))).into_any_element(),
+                    group("Period", div().flex().gap(px(2.))
+                        .child(rbig("ws-rb-prev", "arrow-left-s-line", "Previous period", false).when(m.start == 0, |d| d.opacity(0.4)).on_click(cx.listener(|this, _, _, cx| {
+                            let next = this.map.start.saturating_sub(this.map.hours);
+                            this.set_start(next, cx);
+                        })))
+                        .child(rbig("ws-rb-next", "arrow-right-s-line", "Next period", false).when(m.start + 2 * m.hours > m.model.max_hours(), |d| d.opacity(0.4)).on_click(cx.listener(|this, _, _, cx| {
+                            let next = this.map.start + this.map.hours;
+                            if next + this.map.hours <= this.map.model.max_hours() {
+                                this.set_start(next, cx);
+                            }
+                        })))).into_any_element(),
+                    group("Models", div().flex().gap(px(2.))
+                        .child(rbig("ws-rb-compare", "layout-grid-line", "Compare models", self.compare.is_some()).on_click(cx.listener(|this, _, _, cx| {
+                            if this.compare.is_some() {
+                                this.compare = None;
+                                cx.notify();
+                            } else {
+                                this.start_compare(cx);
+                            }
+                        })))
+                        .child(rbig("ws-rb-side", "layout-column-line", "Model beside the map", self.side.is_some()).on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))))).into_any_element(),
+                ],
+                WsTab::Legend => vec![group("Bands", div().flex().gap(px(2.))
+                    .child(rbig("ws-rb-band-add", "add-line", "Add band", false).on_click(cx.listener(|this, _, _, cx| {
+                        let low = this.map.bands.last().map(|b| b.min).unwrap_or(1.0);
+                        this.map.bands.push(Band { label: "New band".into(), color: "#D6ECFF".into(), min: (low / 2.0 * 10.0).round() / 10.0 });
+                        this.reload_inputs = true;
+                        this.ws_options = true;
+                        this.changed(cx);
+                    })))
+                    .child(rbig("ws-rb-band-sort", "list-check", "Sort by amount", false).on_click(cx.listener(|this, _, _, cx| {
+                        this.map.sort_bands();
+                        this.reload_inputs = true;
+                        this.changed(cx);
+                    })))
+                    .child(rbig("ws-rb-band-reset", "restart-line", "Reset legend", false).on_click(cx.listener(|this, _, _, cx| {
+                        this.map.bands = this.map.kind.default_bands();
+                        this.reload_inputs = true;
+                        this.changed(cx);
+                    })))).into_any_element()],
+                WsTab::Paint => {
+                    let mut paint = div().flex().gap(px(2.));
+                    for (i, band) in m.bands.iter().enumerate() {
+                        paint = paint.child(rbig(("ws-rb-band", i), "brush-line", band.label.clone(), brush_now == Brush::Band(i)).on_click(cx.listener(toggle_brush(Brush::Band(i)))));
                     }
-                    cx.notify();
-                }))
-            }));
-            let models = div()
-                .flex()
-                .gap(px(2.))
-                .child(rbig("ws-rb-compare", "layout-grid-line", "Compare models", self.compare.is_some()).on_click(cx.listener(|this, _, _, cx| {
-                    if this.compare.is_some() {
-                        this.compare = None;
-                        cx.notify();
-                    } else {
-                        this.start_compare(cx);
+                    vec![
+                        group("Paint counties", paint
+                            .child(rbig("ws-rb-none", "close-line", "None", brush_now == Brush::NoSnow).on_click(cx.listener(toggle_brush(Brush::NoSnow))))
+                            .child(rbig("ws-rb-amount", "pencil-line", "Exact amount", brush_now == Brush::Amount).on_click(cx.listener(move |this, _, _, cx| {
+                                this.finish_zone();
+                                this.brush = if this.brush == Brush::Amount { Brush::Off } else { Brush::Amount };
+                                this.ws_options = true;
+                                cx.notify();
+                            })))
+                            .child(rbig("ws-rb-erase", "arrow-go-back-line", "Back to model", brush_now == Brush::Erase).on_click(cx.listener(toggle_brush(Brush::Erase))))).into_any_element(),
+                        group("Painted", div().flex().gap(px(2.))
+                            .child(rbig("ws-rb-clear-paint", "eraser-line", format!("Clear painting ({})", m.overrides.len()), false).on_click(cx.listener(|this, _, _, cx| {
+                                this.map.overrides.clear();
+                                this.changed(cx);
+                            })))).into_any_element(),
+                    ]
+                }
+                WsTab::Draw => {
+                    let drawing_shape = (brush_now == Brush::Zone).then_some(self.zone_shape);
+                    let shape_icons = ["shape-2-line", "shape-line", "checkbox-blank-circle-line", "arrow-right-up-line"];
+                    let open_points = m.zones.last().filter(|z| z.open).map(|z| (z.points.len(), z.points_needed()));
+                    let mut v = vec![group("Shapes", div().flex().gap(px(2.)).children(ZONE_SHAPES.iter().enumerate().map(|(i, (_, label, _))| {
+                        rbig(("ws-rb-shape", i), shape_icons[i], *label, drawing_shape == Some(i)).on_click(cx.listener(move |this, _, _, cx| {
+                            if this.brush == Brush::Zone && this.zone_shape == i {
+                                // A second click on the active shape stops drawing.
+                                this.finish_zone();
+                            } else {
+                                this.zone_shape = i;
+                                this.start_zone(cx);
+                            }
+                            cx.notify();
+                        }))
+                    }))).into_any_element()];
+                    if let Some((points, needed)) = open_points {
+                        v.push(group("Drawing", div().flex().gap(px(2.))
+                            .child(rbig("ws-rb-finish", "checkbox-blank-circle-line", if points >= needed { "Finish" } else { "Cancel" }, points >= needed).on_click(cx.listener(|this, _, _, cx| {
+                                this.finish_zone();
+                                cx.notify();
+                            })))
+                            .child(rbig("ws-rb-undo", "arrow-go-back-line", "Undo last point", false).when(points == 0, |d| d.opacity(0.4)).on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(z) = this.map.zones.last_mut().filter(|z| z.open) {
+                                    z.points.pop();
+                                    this.changed(cx);
+                                }
+                            })))).into_any_element());
                     }
-                })))
-                .child(rbig("ws-rb-side", "layout-column-line", "Model beside", self.side.is_some()).on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))));
-            let output = div()
-                .flex()
-                .gap(px(2.))
-                .child(rbig("ws-csv", "download-2-line", "County list", false).on_click(cx.listener(|this, _, _, cx| this.export_county_csv(cx))))
-                .child(rbig("ws-open-gfx", "palette-line", "Graphics Studio", false).on_click(cx.listener(|this, _, _, cx| this.open_in_graphics(cx))))
-                .child(rbig("ws-air", "broadcast-line", "Take to air", false).on_click(cx.listener(|this, _, _, cx| this.take_to_air(cx))));
-            div()
-                .id("ws-ribbon")
-                .flex()
+                    let finished = m.zones.iter().filter(|z| !z.open).count();
+                    v.push(group("Drawn", div().flex().gap(px(2.))
+                        .child(rbig("ws-rb-zone-last", "arrow-go-back-line", "Remove last shape", false).when(finished == 0, |d| d.opacity(0.4)).on_click(cx.listener(|this, _, _, cx| {
+                            this.finish_zone();
+                            this.map.zones.pop();
+                            this.changed(cx);
+                        })))
+                        .child(rbig_tone("ws-rb-zone-clear", "eraser-line", format!("Clear drawings ({finished})"), crate::ui::RED).when(m.zones.is_empty(), |d| d.opacity(0.4)).on_click(cx.listener(|this, _, _, cx| this.clear_drawn(false, cx))))
+                        .when(self.cleared.as_ref().is_some_and(|c| c.0 == m.id), |d| d.child(rbig("ws-rb-put-back", "arrow-go-back-line", "Put back", false).on_click(cx.listener(|this, _, _, cx| this.put_back(cx)))))).into_any_element());
+                    v
+                }
+                WsTab::Display => {
+                    let modern = crate::gfx::look::normalize(&m.look) == "modern";
+                    vec![
+                        group("Look", div().flex().gap(px(2.)).children([("modern", "Modern"), ("classic", "Classic")].into_iter().enumerate().map(|(i, (key, name))| {
+                            rbig(("ws-rb-look", i), "palette-line", name, (key == "modern") == modern).on_click(cx.listener(move |this, _, _, cx| {
+                                this.map.look = key.to_string();
+                                this.changed(cx);
+                            }))
+                        }))).into_any_element(),
+                        group("Show", stack()
+                            .child(rcheck("ws-rb-smooth", "Smooth model contours", m.smooth).on_click(cx.listener(|this, _, _, cx| {
+                                this.map.smooth = !this.map.smooth;
+                                this.changed(cx);
+                            })))
+                            .child(rcheck("ws-rb-blips", "Town totals", m.blips).on_click(cx.listener(|this, _, _, cx| {
+                                this.map.blips = !this.map.blips;
+                                this.changed(cx);
+                            })))
+                            .child(rcheck("ws-rb-blip-bands", "Band names on towns", m.blip_bands).on_click(cx.listener(|this, _, _, cx| {
+                                this.map.blip_bands = !this.map.blip_bands;
+                                this.changed(cx);
+                            })))).into_any_element(),
+                        group("Towns", div().flex().gap(px(2.)).children([6u32, 10, 14, 20].into_iter().enumerate().map(|(i, n)| {
+                            rbig(("ws-rb-towns", i), "map-pin-2-line", format!("{n} towns"), m.towns == n).on_click(cx.listener(move |this, _, _, cx| {
+                                this.map.towns = n;
+                                this.changed(cx);
+                            }))
+                        }))).into_any_element(),
+                    ]
+                }
+                WsTab::Output => vec![
+                    group("Send", div().flex().gap(px(2.))
+                        .child(rbig_tone("ws-air", "broadcast-line", "Take to air", crate::ui::RED).on_click(cx.listener(|this, _, _, cx| this.take_to_air(cx))))
+                        .child(rbig_tone("ws-open-gfx", "palette-line", "Open in Graphics Studio", crate::ui::GREEN).on_click(cx.listener(|this, _, _, cx| this.open_in_graphics(cx))))
+                        .child(rbig("ws-csv", "download-2-line", "County list (CSV)", false).on_click(cx.listener(|this, _, _, cx| this.export_county_csv(cx))))).into_any_element(),
+                    group("More winter graphics", div().flex().gap(px(2.))
+                        .child(rbig("ws-rb-related", "gallery-line", "More graphics ▾", self.ws_options).on_click(cx.listener(|this, _, _, cx| {
+                            this.ws_options = !this.ws_options;
+                            cx.notify();
+                        })))).into_any_element(),
+                ],
+            };
+            // The options strip for this tab: the text boxes and lists that don't fit on buttons.
+            let options: Option<AnyElement> = if !self.ws_options {
+                None
+            } else {
+                match tab {
+                    WsTab::Maps => Some(maps_section.into_any_element()),
+                    WsTab::Area => Some(text_section.into_any_element()),
+                    WsTab::Model => Some(model_section.into_any_element()),
+                    WsTab::Legend => Some(legend_section.into_any_element()),
+                    WsTab::Paint => Some(paint_section.into_any_element()),
+                    WsTab::Draw => Some(zones_section.into_any_element()),
+                    WsTab::Display => None,
+                    WsTab::Output => Some(related_section.into_any_element()),
+                }
+            };
+            col()
                 .w_full()
-                .h(px(84.))
                 .flex_shrink_0()
-                .pt(px(3.))
-                .bg(c(PANEL))
-                .border_b_1()
-                .border_color(c(BORDER))
-                .overflow_x_scroll()
-                .child(group("Paint", paint))
-                .child(group("Draw", draw))
-                .child(group("Models", models))
-                .child(group("Output", output))
+                .child(div().flex().items_end().w_full().px(px(6.)).bg(c(BG)).border_b_1().border_color(c(BORDER)).children(tabs))
+                .child(div().id("ws-ribbon").flex().w_full().h(px(84.)).pt(px(3.)).bg(c(PANEL)).border_b_1().border_color(c(BORDER)).overflow_x_scroll().children(groups))
+                .when_some(options, |d, o| d.child(
+                    div()
+                        .id("ws-options")
+                        .w_full()
+                        .max_h(px(300.))
+                        .overflow_y_scroll()
+                        .bg(c(PANEL))
+                        .border_b_1()
+                        .border_color(c(BORDER))
+                        .child(div().max_w(px(900.)).child(o)),
+                ))
         };
         let stage = col()
             .flex_1()
             .min_w_0()
             .h_full()
             .bg(c(BG))
-            .child(toolbar)
             .child(
                 row()
                     .gap(px(8.))
@@ -1424,7 +1686,7 @@ impl Render for WinterStudio {
                 }
             });
 
-        row().size_full().child(sidebar).child(stage)
+        col().size_full().child(toolbar).child(stage)
     }
 }
 

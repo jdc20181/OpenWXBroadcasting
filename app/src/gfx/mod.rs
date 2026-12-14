@@ -10,6 +10,7 @@ pub mod browser;
 pub mod bind_ext;
 pub mod chart;
 pub mod diagrams;
+pub mod chance_map;
 pub mod check;
 pub mod date_badge;
 pub mod icons;
@@ -17,6 +18,9 @@ pub mod look;
 pub mod meteocons;
 pub mod model;
 pub mod motifs;
+pub mod mrms_map;
+pub mod nws_precip;
+pub mod wpc_qpf;
 pub mod remix;
 pub mod holidays;
 pub mod riskmap;
@@ -26,6 +30,7 @@ pub mod explain_set;
 pub mod winter_map;
 pub mod render;
 pub mod templates;
+pub mod theme;
 pub mod testing;
 pub mod text;
 mod variable_font;
@@ -38,12 +43,23 @@ use crate::config::Brand;
 /// Brand kit tokens: `$kit.<name>` (a kit colour, e.g. `$kit.navy`) and `$stationblock` (the
 /// colour behind the station logo). `a|b` falls back to `b` when `a` doesn't resolve, so a
 /// template can say `$stationblock|#7A0A10` and keep its own colour until a kit sets one.
+/// Theme tokens (CWXB-236): `$theme.<name>` is the active theme's colour (e.g.
+/// `$theme.header_from|#FFFFFF`), and `$panelbox` is a content panel in the theme's style.
 pub fn parse_color(value: &str, brand: &Brand) -> Color {
     value.split('|').find_map(|v| resolve_color(v.trim(), brand)).unwrap_or(Color::WHITE)
 }
 
 fn resolve_color(value: &str, brand: &Brand) -> Option<Color> {
+    // Text on the station / theme accent colour: black or white, whichever reads.
+    if value == "$onprimary" {
+        return parse_hex(&brand.primary).map(crate::map::layers::ink_on);
+    }
+    if let Some(name) = value.strip_prefix("$theme.") {
+        let active = theme::active();
+        return active.theme.token(name).and_then(parse_hex);
+    }
     let resolved = match value {
+        "$panelbox" => brand.panel.as_str(),
         "$primary" => brand.primary.as_str(),
         "$secondary" => brand.secondary.as_str(),
         "$panel" => brand.panel.as_str(),

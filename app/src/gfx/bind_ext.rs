@@ -92,6 +92,8 @@ pub const CATALOG_EXT: &[(&str, &str)] = &[
     ("power.status", "Where the outage numbers come from, or that no utilities are set up"),
     ("power.etr", "Latest estimated restoration time"),
     ("power.facilities", "Hospitals and water plants in hard-hit counties"),
+    ("chance.title", "On a chance-of map: its title, e.g. Chance of 2\"+ of Snow (also chance.what, .window, .date, .home, .source, .issued)"),
+    ("mrms.title", "On an MRMS map (hail swath, rotation, radar rain): its title (also mrms.time, .date, .home, .source)"),
     ("nowcast.arrival", "Chance a storm reaches home in the next hour (also nowcast.eta)"),
     ("nowcast.top", "Strongest storm's nowcast: hail, wind, heavy rain, weakening chance"),
     ("nowcast.hail", "Highest hail threat now (also nowcast.wind, nowcast.rain)"),
@@ -197,6 +199,9 @@ pub const CATALOG_EXT: &[(&str, &str)] = &[
     ("commute.am", "Morning commute"),
     ("commute.pm", "Evening commute"),
     ("lightning.rate", "Strikes per 5 minutes near home, trend"),
+    ("cell.top", "Strongest storm: height of its top now"),
+    ("cell.top_trend", "Strongest storm: growing, shrinking or steady"),
+    ("cell.top_site", "Radar the storm top comes from"),
     ("day0.name_es", "Day name in Spanish (0-6)"),
     ("day0.condition_es", "Forecast condition in Spanish (0-6)"),
     ("condition_es", "Current sky in Spanish"),
@@ -1035,6 +1040,16 @@ pub fn extend(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
         b.set(&format!("arrival.{key}.model"), if info.model.is_empty() { "--" } else { info.model });
         b.set(&format!("arrival.{key}.date"), &info.date);
     }
+    // "Chance of X" maps (CWXB-234): defaults; the render replaces them from the map layer's spec.
+    for key in ["chance.title", "chance.what", "chance.window", "chance.source", "chance.home", "chance.issued"] {
+        b.set(key, "--");
+    }
+    b.set("chance.date", "");
+    // NOAA MRMS maps: same idea.
+    for key in ["mrms.title", "mrms.source", "mrms.time", "mrms.home"] {
+        b.set(key, "--");
+    }
+    b.set("mrms.date", "");
     threat_summaries(b, data, settings);
     travel_bindings(b, data, settings);
     model_agreement(b);
@@ -1278,6 +1293,20 @@ pub fn extend(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
             .map(|(t, dbz)| (DateTime::from_timestamp(*t, 0).map(|t| t.with_timezone(&Local).format("%-I:%M").to_string()).unwrap_or_default(), *dbz))
             .collect();
         b.set_series("cell.dbz", pts);
+    }
+    // Echo-top trend of the strongest storm (CWXB-178). Only for real storms (40 dBZ or more), so
+    // quiet weather never downloads radar scans.
+    if let Some(trend) = data
+        .cells
+        .iter()
+        .filter(|c| c.max_dbz >= 40.0)
+        .max_by(|a, b| a.max_dbz.total_cmp(&b.max_dbz))
+        .and_then(crate::map::echo_tops::trend)
+    {
+        b.set("cell.top", &trend.height_text());
+        b.set("cell.top_trend", &trend.change_text());
+        b.set("cell.top_site", trend.site);
+        b.set_series("cell.tops", trend.series());
     }
 
     // ---- Sun, moon, seasons -------------------------------------------------------------

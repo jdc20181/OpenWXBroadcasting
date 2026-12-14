@@ -95,6 +95,9 @@ const SAMPLE: &[(&str, &str)] = &[
     ("spc.day3.window", "Storm timing Monday still being refined"),
     ("spc.home.window", "Strongest storms likely 4 PM to 10 PM"),
     ("cell0.summary", "Strong storm 14 mi SW, moving NE at 35 mph"),
+    ("cell.top", "42,000 ft"),
+    ("cell.top_trend", "Growing (up 6,000 ft in 29 min)"),
+    ("cell.top_site", "VWX"),
 ];
 
 /// Bindings for a preview mode, built from the live ones.

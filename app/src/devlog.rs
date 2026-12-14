@@ -159,9 +159,25 @@ pub fn http_failure_level(url: &str, status: reqwest::StatusCode, body: &str, op
     push(if serious { Level::Error } else { Level::Warn }, "http", message);
 }
 
+/// The station's site answered 5xx once; the request is tried again.
+pub fn site_busy(url: &str, status: reqwest::StatusCode) {
+    push(Level::Warn, "http", format!("{status}: the site or its weather source was busy; trying again • {url}"));
+}
+
 /// The relay couldn't serve a public feed, so the app read the source directly. A warning:
 /// the data still arrived.
 pub fn relay_fallback(direct_url: &str, relay_problem: &str) {
+    // Once per source every 30 minutes: the data arrived, and a source that blocks the relay
+    // (FAA) would otherwise add a warning at every refresh.
+    static SEEN: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+    let host = direct_url.split('/').nth(2).unwrap_or(direct_url).to_string();
+    if let Ok(mut seen) = SEEN.lock() {
+        seen.retain(|(_, at)| at.elapsed().as_secs() < 1800);
+        if seen.iter().any(|(h, _)| *h == host) {
+            return;
+        }
+        seen.push((host, std::time::Instant::now()));
+    }
     push(Level::Warn, "http", format!("relay {relay_problem}; read directly instead • {direct_url}"));
 }
 

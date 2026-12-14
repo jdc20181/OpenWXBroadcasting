@@ -13,7 +13,7 @@ use crate::{map::scene::DataField, net};
 
 #[path = "grid_noaa.rs"]
 mod noaa;
-pub use noaa::{fetch_box, fits as noaa_fits, progress as noaa_progress};
+pub use noaa::{fetch_box, fits as noaa_fits, progress as noaa_progress, sample_first_record};
 
 /// Grid resolution over the view. Keep the number of requested locations at 60.
 pub const NX: usize = 10;

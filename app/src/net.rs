@@ -259,7 +259,13 @@ async fn check_level(response: reqwest::Response, optional: bool) -> Result<reqw
     let html = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/html"));
     let body = if html { "HTML error page from the gateway".to_owned() } else { response.text().await.unwrap_or_default() };
-    crate::devlog::http_failure_level(&url, status, &body, optional);
+    if status.is_server_error() && from_station_site(&url) {
+        // The site is restarting or its source was slow. Requests are tried again, so one miss is
+        // a warning; `breaker_note` logs an error once if the site stays down.
+        crate::devlog::site_busy(&url, status);
+    } else {
+        crate::devlog::http_failure_level(&url, status, &body, optional);
+    }
     if status.as_u16() == 429 {
         return Err(RateLimit { host: host_of(&url), retry_after }.into());
     }
@@ -338,10 +344,21 @@ fn breaker_record(host: &str, sent: &std::result::Result<reqwest::Response, reqw
 fn breaker_note(host: &str, ok: bool) {
     let event = breaker().lock().map(|mut b| b.record(host, ok, chrono::Utc::now().timestamp())).unwrap_or(BreakerEvent::None);
     match event {
-        BreakerEvent::WentDown(until) => log::warn!("{host} unreachable; retrying at {}", local_hm(until)),
+        BreakerEvent::WentDown(until) => {
+            log::warn!("{host} unreachable; retrying at {}", local_hm(until));
+            if from_station_site(&format!("https://{host}")) {
+                crate::devlog::push(crate::devlog::Level::Error, "http", format!("{host} isn't answering; trying again at {}", local_hm(until)));
+            }
+        }
         BreakerEvent::CameBack => log::info!("{host} answers again"),
         BreakerEvent::None => {}
     }
+}
+
+/// The URL is on the station's own site / relay (Settings > site address).
+fn from_station_site(url: &str) -> bool {
+    let base = current_api_base();
+    !base.is_empty() && host_of(url) == host_of(&base)
 }
 
 fn host_of(url: &str) -> String {

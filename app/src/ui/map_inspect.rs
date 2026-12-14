@@ -58,6 +58,7 @@ fn cell_block(cell: &crate::data::StormCell, app: &Entity<AppState>, kv: impl Fn
     let accent = c(to8(level_color.red()) << 16 | to8(level_color.green()) << 8 | to8(level_color.blue()));
     let track_app = app.clone();
     let track_cell = cell.clone();
+    let tops = crate::map::echo_tops::trend(cell);
     col()
         .gap(px(4.))
         .p(px(8.))
@@ -74,6 +75,7 @@ fn cell_block(cell: &crate::data::StormCell, app: &Entity<AppState>, kv: impl Fn
         .child(kv("Moving", motion))
         .child(kv("From home", format!("{:.0} mi {}", cell.distance_mi, cell.direction)))
         .when(cell.area_sq_mi > 0.0, |d| d.child(kv("Size", format!("{:.0} sq mi", cell.area_sq_mi))))
+        .when_some(tops, |d, tops| d.child(tops_block(&tops, accent, &kv)))
         .when(!cell.tags.is_empty(), |d| d.child(muted(cell.tags.join(" • "))))
         .when(!path.is_empty(), |d| {
             d.child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(MUTED)).child("In its path"))
@@ -89,6 +91,27 @@ fn cell_block(cell: &crate::data::StormCell, app: &Entity<AppState>, kv: impl Fn
                     cx.notify();
                 });
             }))
+        })
+}
+
+/// The storm's height now, whether it is growing, and a bar for each of the last radar scans.
+fn tops_block(tops: &crate::map::echo_tops::Trend, accent: Rgba, kv: &impl Fn(&str, String) -> Div) -> Div {
+    const HEIGHT: f32 = 40.0;
+    let tallest = tops.tops.iter().map(|t| t.kft).fold(10.0f32, f32::max);
+    let points = tops.series();
+    let ends = match (points.first(), points.last()) {
+        (Some(a), Some(b)) if points.len() >= 2 => Some((a.0.clone(), b.0.clone())),
+        _ => None,
+    };
+    col()
+        .gap(px(4.))
+        .child(kv("Storm top", tops.height_text()))
+        .when(!tops.change_text().is_empty(), |d| d.child(kv("Height trend", tops.change_text())))
+        .when_some(ends, |d, (from, to)| {
+            d.child(row().items_end().gap(px(3.)).h(px(HEIGHT)).children(points.iter().map(|(_, kft)| {
+                div().flex_1().h(px((kft / tallest * HEIGHT).max(2.0))).rounded(px(2.)).bg(accent)
+            })))
+            .child(row().justify_between().child(muted(from)).child(muted(format!("{} radar, storm top each scan", tops.site))).child(muted(to)))
         })
 }
 

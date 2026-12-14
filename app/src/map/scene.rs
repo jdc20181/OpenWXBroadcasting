@@ -93,6 +93,12 @@ impl SiteProduct {
     pub fn is_dual_pol(self) -> bool {
         matches!(self, SiteProduct::Correlation | SiteProduct::DiffReflectivity)
     }
+
+    /// Decoded from NWS Level III by the app (not map tiles) at this tilt: dual-pol always,
+    /// reflectivity and velocity above the lowest tilt (CWXB-180).
+    pub fn level3_at(self, tilt: u8) -> bool {
+        self.is_dual_pol() || (tilt > 0 && matches!(self, SiteProduct::SuperRes | SiteProduct::Reflectivity | SiteProduct::Velocity))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -110,6 +116,11 @@ pub struct RadarLayer {
     pub product: SiteProduct,
     /// Single-site reflectivity under this dBZ is hidden (clear air, insects, clutter); 0 = off.
     pub site_min_dbz: f32,
+    /// Single-site elevation (CWXB-180): 0 = lowest tilt, 1-3 = the next three NWS Level III
+    /// tilts. Above the lowest, reflectivity and velocity come from Level III too.
+    pub site_tilt: u8,
+    /// Blend from one radar frame to the next while the loop plays (CWXB-175).
+    pub smooth_loop: bool,
 }
 
 impl Default for RadarLayer {
@@ -125,6 +136,8 @@ impl Default for RadarLayer {
             site: "AUTO".into(),
             product: SiteProduct::SuperRes,
             site_min_dbz: crate::map::site_radar::DEFAULT_MIN_DBZ,
+            site_tilt: 0,
+            smooth_loop: false,
         }
     }
 }
@@ -693,6 +706,8 @@ pub enum AnnotationKind {
     Spotlight,
     /// Rectangle between two opposite corners (CWXB-228).
     Box,
+    /// Straight line between two points, no arrow head.
+    Line,
 }
 
 impl AnnotationKind {
@@ -715,6 +730,7 @@ impl AnnotationKind {
             AnnotationKind::Ruler => "Ruler",
             AnnotationKind::Spotlight => "Spotlight",
             AnnotationKind::Box => "Box",
+            AnnotationKind::Line => "Line",
         }
     }
 
@@ -1074,6 +1090,10 @@ pub struct CameraKey {
 #[serde(default)]
 pub struct MapScene {
     pub view: GeoView,
+    /// Tilted 3D map (CWXB-163): pitch and bearing of the camera over the map plane. Flat by
+    /// default; old scenes load flat.
+    #[serde(default)]
+    pub tilt: crate::engine3d::tilt::Tilt,
     pub basemap: Basemap,
     pub labels: bool,
     pub radar: RadarLayer,
@@ -1499,6 +1519,7 @@ impl Default for MapScene {
 impl MapScene {
     pub fn from_settings(settings: &Settings) -> Self {
         Self {
+            tilt: Default::default(),
             view: settings.home,
             basemap: settings.basemap,
             labels: true,

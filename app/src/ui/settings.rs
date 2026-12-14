@@ -1160,6 +1160,29 @@ impl SettingsView {
         }
     }
 
+    /// Graphics theme (CWXB-236): one switch that restyles every graphic (colours, panels,
+    /// frame, background). Data colours (legends, hazard and radar colours) never change.
+    fn graphics_theme_group(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.draft.graphics_theme.clone();
+        let chips = std::iter::once((String::new(), "Look only (no theme)".to_string()))
+            .chain(crate::gfx::theme::all().into_iter().map(|t| (t.id, t.name)))
+            .enumerate()
+            .map(|(i, (id, name))| {
+                chip(("set-gtheme", i), name, current == id).on_click(cx.listener(move |this, _, _, cx| {
+                    this.draft.graphics_theme = id.clone();
+                    cx.notify();
+                }))
+            })
+            .collect::<Vec<_>>();
+        group("Graphics theme")
+            .child(muted("Restyles every graphic at once: colours, panels, header and background. Legends, alert and radar colours never change. Themes are files in the media library's themes folder, so you can share one."))
+            .child(row().flex_wrap().gap(px(5.)).children(chips))
+            .child(toggle("set-themefonts", "Use the theme's fonts (off: your station fonts win)", self.draft.theme_fonts).on_click(cx.listener(|this, _, _, cx| {
+                this.draft.theme_fonts = !this.draft.theme_fonts;
+                cx.notify();
+            })))
+    }
+
     /// Open on the Branding & sponsors page (header button).
     pub fn show_branding(&mut self, cx: &mut Context<Self>) {
         self.category = SettingsCategory::Branding;
@@ -1486,6 +1509,7 @@ impl Render for SettingsView {
                         None => "No photo yet: the card shows the station logo instead.".to_string(),
                     }))
             ))
+            .when(category == SettingsCategory::Branding, |body| body.child(self.graphics_theme_group(cx)))
             .when(category == SettingsCategory::Branding, |body| body.child(self.sponsor_settings(cx)))
             .when(category == SettingsCategory::Branding, |body| body.child(
                 group("Brand & on-air theme")

@@ -243,6 +243,66 @@ fn region(home: (f64, f64), state: Option<&str>) -> Option<Arc<Region>> {
     Some(r)
 }
 
+/// A map shaded pixel by pixel from a NOAA grid: a chance map (CWXB-234) or an MRMS map.
+enum Shaded {
+    Chance(crate::gfx::chance_map::ChanceSpec),
+    Mrms(crate::gfx::mrms_map::Product),
+}
+
+impl Shaded {
+    fn parse(spec: &str) -> Option<Self> {
+        crate::gfx::chance_map::parse(spec).map(Shaded::Chance).or_else(|| crate::gfx::mrms_map::Product::parse(spec).map(Shaded::Mrms))
+    }
+
+    fn lookup(&self, bbox: (f64, f64, f64, f64)) -> crate::gfx::chance_map::Lookup {
+        match self {
+            Shaded::Chance(c) => crate::gfx::chance_map::lookup(c, bbox),
+            Shaded::Mrms(p) => crate::gfx::mrms_map::lookup(*p, bbox),
+        }
+    }
+
+    fn colors(&self) -> Vec<&'static str> {
+        match self {
+            Shaded::Chance(c) => c.kind.colors().to_vec(),
+            Shaded::Mrms(p) => p.colors().to_vec(),
+        }
+    }
+
+    fn band(&self, v: f32) -> Option<usize> {
+        match self {
+            Shaded::Chance(_) => crate::gfx::chance_map::band(v),
+            Shaded::Mrms(p) => p.band(v),
+        }
+    }
+
+    /// The value on a town's tag ("" for none).
+    fn label(&self, v: f32) -> String {
+        match self {
+            Shaded::Chance(_) => crate::gfx::chance_map::percent_label(v),
+            Shaded::Mrms(p) => p.value_label(v),
+        }
+    }
+
+    fn empty_note(&self) -> String {
+        match self {
+            Shaded::Chance(c) => format!("Under 10% chance of {}+ here", c.amount()),
+            Shaded::Mrms(crate::gfx::mrms_map::Product::Hail) => "No hail detected in the past 24 hours".into(),
+            Shaded::Mrms(crate::gfx::mrms_map::Product::Rotation) => "No notable rotation in the past 24 hours".into(),
+            Shaded::Mrms(crate::gfx::mrms_map::Product::Rain(h)) => format!("Under 0.1\" of rain in the past {h} hours"),
+            Shaded::Mrms(crate::gfx::mrms_map::Product::Obs(crate::gfx::nws_precip::Period::MonthToDate)) => "Under 0.25\" of rain so far this month".into(),
+            Shaded::Mrms(crate::gfx::mrms_map::Product::Obs(crate::gfx::nws_precip::Period::Days(n))) if *n <= 3 => format!("Under 0.1\" of rain in the past {n} days"),
+            Shaded::Mrms(crate::gfx::mrms_map::Product::Obs(crate::gfx::nws_precip::Period::Days(n))) => format!("Under 0.25\" of rain in the past {n} days"),
+            Shaded::Mrms(crate::gfx::mrms_map::Product::Coverage) => "Radar sees low everywhere here".into(),
+            Shaded::Mrms(crate::gfx::mrms_map::Product::Qpf7) => "Under 0.25\" of rain expected in the next 7 days".into(),
+        }
+    }
+}
+
+/// The (west, south, east, north) box the home map shows (chance maps fetch data for it).
+pub fn region_bbox(home: (f64, f64)) -> Option<(f64, f64, f64, f64)> {
+    region(home, None).map(|r| r.bbox)
+}
+
 fn centre_of(rings: &[Vec<(f64, f64)>]) -> (f64, f64) {
     let n = rings.iter().map(|r| r.len()).sum::<usize>().max(1) as f64;
     let (sx, sy) = rings.iter().flatten().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
@@ -414,6 +474,8 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
     // "arrival" (any precipitation) or "arrival:snow" (CWXB-233).
     let arrival = spec.trim().strip_prefix("arrival").map(|rest| rest.contains("snow"));
     let arrival_map = arrival.and_then(|snow| snap.as_ref().and_then(|s| s.arrival[snow as usize].clone()));
+    // "chance:snow:2:72" (CWXB-234): shaded by NOAA's chance of more than the amount.
+    let chance = Shaded::parse(spec);
     let Some(region) = region(home, wsw.then_some("18")) else {
         // Counties not downloaded yet (first run): a neutral placeholder.
         if let Some(rect) = Rect::from_xywh(0.0, 0.0, w, h) {
@@ -477,7 +539,10 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
             pb.close();
         }
         let Some(path) = pb.finish() else { continue };
-        let fill = if arrival.is_some() {
+        let fill = if chance.is_some() {
+            // The chance shading goes over this base after the counties are drawn.
+            none
+        } else if arrival.is_some() {
             arrival_map
                 .as_ref()
                 .and_then(|a| a.county.get(county_index).copied().flatten())
@@ -545,6 +610,50 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
         }
         pb.finish()
     };
+    // Chance maps: shade each pixel by its 10% band, then put the county lines back on top.
+    let mut chance_note: Option<String> = None;
+    let mut chance_field = None;
+    if let Some(c) = &chance {
+        match c.lookup(region.bbox) {
+            crate::gfx::chance_map::Lookup::Ready(f) => {
+                let colors: Vec<Color> = c.colors().iter().filter_map(|h| parse_hex(h)).collect();
+                let (mx, my, mw, mh) = (ox as f32, oy as f32, (gw * scale) as f32, (gh * scale) as f32);
+                let (sx, sy) = (local.sx.abs().max(0.01), local.sy.abs().max(0.01));
+                let (dx0, dy0) = ((local.tx + mx * local.sx).floor(), (local.ty + my * local.sy).floor());
+                let (dw, dh) = ((mw * sx).ceil() as u32 + 1, (mh * sy).ceil() as u32 + 1);
+                let mut any = false;
+                if let Some(mut img) = Pixmap::new(dw.max(1), dh.max(1)) {
+                    let width = img.width() as usize;
+                    let pixels = img.pixels_mut();
+                    for py in 0..dh as usize {
+                        let ly = (dy0 + py as f32 + 0.5 - local.ty) / local.sy;
+                        let lat = north - (ly as f64 - oy) / scale;
+                        for px in 0..dw as usize {
+                            let lx = (dx0 + px as f32 + 0.5 - local.tx) / local.sx;
+                            let lon = west + (lx as f64 - ox) / (k * scale);
+                            if let Some(b) = f.at(lon, lat).and_then(|v| c.band(v)) {
+                                any = true;
+                                pixels[py * width + px] = alpha(colors[b], 1.0).premultiply().to_color_u8();
+                            }
+                        }
+                    }
+                    pm.draw_pixmap(dx0 as i32, dy0 as i32, img.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), mask);
+                }
+                let s = Stroke { width: line_w, ..Stroke::default() };
+                for (rings, _) in &region.counties {
+                    if let Some(path) = path_of(rings) {
+                        pm.stroke_path(&path, &paint(alpha(line, 0.7)), &s, local, mask);
+                    }
+                }
+                if !any {
+                    chance_note = Some(c.empty_note());
+                }
+                chance_field = Some(f);
+            }
+            crate::gfx::chance_map::Lookup::Loading => chance_note = Some("Loading NOAA data…".into()),
+            crate::gfx::chance_map::Lookup::Failed(e) => chance_note = Some(e),
+        }
+    }
     // State lines, thicker than county lines, so Indiana and Kentucky read apart.
     if !region.whole_state {
         let rings = crate::map::boundaries::state_rings();
@@ -564,14 +673,20 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
         pm.stroke_path(&path, &paint(alpha(Color::WHITE, 1.0)), &s, local, mask);
     }
     // Nothing to shade on a severe map: say so on the map instead of a bare grey region.
-    if !shaded && !timing && !wsw {
+    if (!shaded && !timing && !wsw && chance.is_none()) || chance_note.is_some() {
         // Inside the drawn map, near its top, sized to the map (the layer box can be bigger than the
         // map: on four small maps side by side this floated above the map and past its edges).
         let (mx, my, mw, mh) = (ox as f32, oy as f32, (gw * scale) as f32, (gh * scale) as f32);
         let sx = local.sx.abs().max(0.01);
         let mut st = TextStyle { family: font.to_string(), weight: Weight::Bold, size: (mw * 0.065).clamp(10.0, 44.0) * sx, color: Color::WHITE, letter_spacing: 0.0 };
         // The flooding-rain map (WPC) isn't about storms.
-        let options: [&str; 2] = if HAZARDS.get(h_i) == Some(&"flood") { ["No flooding rain expected", "No flooding rain"] } else { ["No severe storms expected", "No severe storms"] };
+        let options: [&str; 2] = if let Some(note) = chance_note.as_deref() {
+            [note, note]
+        } else if HAZARDS.get(h_i) == Some(&"flood") {
+            ["No flooding rain expected", "No flooding rain"]
+        } else {
+            ["No severe storms expected", "No severe storms"]
+        };
         let room = mw * 0.9 * sx - st.size * 1.2;
         let text = if measure(options[0], &st) <= room { options[0] } else { options[1] };
         if measure(text, &st) > room {
@@ -594,7 +709,14 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
     let mut boxes: Vec<(f32, f32, f32, f32)> = Vec::new();
     for (name, lon, lat) in region.towns.iter().take(count) {
         let (x, y) = to(*lon, *lat);
-        let text = name.to_uppercase();
+        // Chance / MRMS maps: each town's value on its tag.
+        let text = match (&chance_field, &chance) {
+            (Some(f), Some(c)) => {
+                let value = f.at(*lon, *lat).map(|v| c.label(v)).unwrap_or_default();
+                if value.is_empty() { name.to_uppercase() } else { format!("{} {value}", name.to_uppercase()) }
+            }
+            _ => name.to_uppercase(),
+        };
         let tw = measure(&text, &st);
         let (px, py) = (local.tx + x * local.sx, local.ty + y * local.sy);
         let (bw, bh) = (tw + size * 0.6, ascent + descent + size * 0.35);

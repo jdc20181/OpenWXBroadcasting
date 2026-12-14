@@ -58,6 +58,7 @@ pub fn fps() -> f32 {
 }
 
 fn apply_globals(settings: &Settings) {
+    crate::gfx::theme::set_active(&settings.graphics_theme, settings.theme_fonts, &settings.graphics_look);
     crate::net::set_api_base(&settings.api_base);
     crate::map::winter_radar::set_enabled(settings.snow_radar_repaint);
     crate::camera::ensure(settings.webcam_on, &settings.webcam_device);
@@ -68,6 +69,20 @@ fn apply_globals(settings: &Settings) {
 fn start(feed: mpsc::SyncSender<RecordFrame>) -> ProgramRun {
     let settings = Arc::new(Settings::load());
     apply_globals(&settings);
+    // The studio loads county/state outlines and the town list at start-up (app::init), but this
+    // is a separate process: without these, the stream had no county lines or storm-ETA towns
+    // while the studio's own view did. Both read the cached files, so this is quick after the
+    // first run.
+    let _ = crate::net::spawn(async {
+        if let Err(e) = crate::map::boundaries::ensure_loaded().await {
+            log::warn!("on-air process: county outlines unavailable: {e}");
+        }
+    });
+    let _ = crate::net::spawn(async {
+        if let Err(e) = crate::places::ensure_loaded().await {
+            log::warn!("on-air process: national place list unavailable: {e}");
+        }
+    });
     let scene = crate::map::scene::MapScene::from_settings(&settings);
     let style = build_style(&scene, None, None, &settings.api_base, 0);
     let engine = MapEngine::start(style.clone(), scene.view);

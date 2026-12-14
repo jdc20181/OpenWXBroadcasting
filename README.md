@@ -1,4 +1,4 @@
-<p align="center"><img src="brand/svg/openwx-logo.svg" alt="OpenWX Broadcasting" width="420"></p>
+<p align="center"><a href="https://crowdedwx.com/openwx"><img src="brand/svg/openwx-logo.svg" alt="OpenWX Broadcasting" width="420"></a></p>
 
 # OpenWX Broadcasting
 
@@ -7,21 +7,21 @@ weather coverage, built on free public data from NOAA and the National Weather S
 small teams, volunteers and weather enthusiasts who want professional-looking coverage without a
 TV station's budget or an IT department.
 
-> **Status: early alpha.** Expect rough edges, and please [report what you find](https://github.com/jdc20181/OpenWXBroadcasting/issues).
+> **Status: Alpha.** Expect rough edges, and please [report what you find](https://github.com/jdc20181/OpenWXBroadcasting/issues).
 >
 > OpenWX is **not an official warning source**. For life-safety decisions, follow the National
 > Weather Service and your local emergency management.
 
 ## Download
 
-Get the latest version from **[Releases](https://github.com/jdc20181/OpenWXBroadcasting/releases)**.
+Get the latest version from **[OpenWx's Website (Or go to the releases tab)](https://crowdedwx.com/openwx)**.
 Pick the file for your computer:
 
 | Your computer | Download | Status |
 |---|---|---|
 | **Windows** 10 or 11 (64-bit) | `OpenWXBroadcasting-Windows-V<version>-<build>.exe` | Supported |
-| **Linux** (64-bit; Ubuntu, Debian, Fedora and most others) | `OpenWXBroadcasting-Linux-V<version>-<build>.AppImage` or `.deb` | Coming soon |
-| **macOS** 11 or newer (Apple Silicon) | `OpenWXBroadcasting-MacOS-V<version>-<build>.dmg` | Coming soon, best effort |
+| **Linux** (64-bit; Ubuntu, Debian, Fedora and most others) | `OpenWXBroadcasting-Linux-V<version>-<build>.AppImage` or `.deb` | Supported; Some features may not be present |
+| **macOS** 11 or newer (Apple Silicon) | `OpenWXBroadcasting-MacOS-V<version>-<build>.dmg` | Supported; Some features may no be present |
 
 **Windows:** run the installer. No admin rights needed. The app checks for updates and installs
 them for you.
@@ -56,12 +56,6 @@ Change anything later in **Settings**.
 - **Program output:** a clean full-screen feed for a second screen, a capture card or OBS.
 - **Updates and bug reports** from inside the app.
 
-## Screenshots
-
-<!-- Screenshots go in docs/screenshots/ (map-studio.png, graphics-studio.png, show-builder.png,
-severe-mode.png) and are linked here once taken from a release build. -->
-
-_Coming with the next release._
 
 ## Data
 

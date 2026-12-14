@@ -559,6 +559,7 @@ impl AppState {
 
     fn ext_start(&mut self) {
         crate::gfx::look::set_default(&self.settings.graphics_look);
+        crate::gfx::theme::set_active(&self.settings.graphics_theme, self.settings.theme_fonts, &self.settings.graphics_look);
         // Restore the last live map; say so only after an unexpected close.
         if let Some(session) = ops::load_session() {
             if let Some(live) = session.live.clone() {
