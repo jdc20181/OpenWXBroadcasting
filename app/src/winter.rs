@@ -31,11 +31,11 @@ pub const STATES: &[(&str, &str, &str)] = &[
 ];
 
 pub fn state_name(fips: &str) -> &'static str {
-    STATES.iter().find(|s| s.0 == fips).map(|s| s.2).unwrap_or("Indiana")
+    STATES.iter().find(|s| s.0 == fips).map(|s| s.2).unwrap_or("Your area")
 }
 
 pub fn state_code(fips: &str) -> &'static str {
-    STATES.iter().find(|s| s.0 == fips).map(|s| s.1).unwrap_or("IN")
+    STATES.iter().find(|s| s.0 == fips).map(|s| s.1).unwrap_or("")
 }
 
 /// What a winter map shows.
@@ -155,15 +155,17 @@ pub fn km_between(a: (f64, f64), b: (f64, f64)) -> f64 {
     (((a.0 - b.0) * k).powi(2) + (a.1 - b.1).powi(2)).sqrt() * 111.2
 }
 
-/// State FIPS prefixes in a map's `state` ("18" or "18,21,17").
+/// State FIPS prefixes in a map's `state` ("18" or "18,21,17"); none until an area is known.
 pub fn state_list(state: &str) -> Vec<String> {
-    let v: Vec<String> = state.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    if v.is_empty() { vec!["18".into()] } else { v }
+    state.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
 /// "Indiana" or "IN, KY and IL" for a map's states.
 pub fn region_name(state: &str) -> String {
     let list = state_list(state);
+    if list.is_empty() {
+        return "Your area".into();
+    }
     if list.len() == 1 {
         return state_name(&list[0]).to_string();
     }
@@ -326,15 +328,29 @@ pub struct WinterMap {
     pub zones: Vec<Zone>,
     /// Only the home area (counties within this distance of home), not whole states.
     pub focus: Option<Focus>,
+    /// The area was picked by the app, so it follows the home location until the user sets one.
+    pub auto_area: bool,
 }
 
 impl Default for WinterMap {
     fn default() -> Self {
-        Self::new(WinterKind::Snow, "18")
+        Self::new(WinterKind::Snow, "")
     }
 }
 
 impl WinterMap {
+    /// The map v0.1.7 and earlier made by itself on first use, always of Indiana, still untouched.
+    pub fn is_old_starter(&self) -> bool {
+        self.state == "18"
+            && self.kind == WinterKind::Snow
+            && self.title == WinterKind::Snow.default_title()
+            && self.subtitle.is_empty()
+            && self.overrides.is_empty()
+            && self.zones.is_empty()
+            && self.focus.is_none()
+            && self.based_on.is_empty()
+    }
+
     pub fn new(kind: WinterKind, state: &str) -> Self {
         let hours = 48;
         Self {
@@ -359,6 +375,7 @@ impl WinterMap {
             based_on: String::new(),
             zones: Vec::new(),
             focus: None,
+            auto_area: false,
         }
     }
 
@@ -683,10 +700,33 @@ pub fn delete(id: &str) {
     write(&maps);
 }
 
+/// CWXB-250: every edit saves, so the file is written on a background thread (it held the UI
+/// thread on each click). Writes run one at a time and an older one never lands after a newer.
 fn write(maps: &[WinterMap]) {
     if cfg!(test) {
         return;
     }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static GEN: AtomicU64 = AtomicU64::new(0);
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let maps = maps.to_vec();
+    std::thread::spawn(move || {
+        let _guard = LOCK.lock();
+        if GEN.load(Ordering::SeqCst) == gen {
+            write_now(&maps);
+        }
+    });
+}
+
+/// Write the maps now (on quit), so an edit made just before closing is never lost.
+pub fn flush() {
+    if !cfg!(test) {
+        write_now(&all());
+    }
+}
+
+fn write_now(maps: &[WinterMap]) {
     let p = path();
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -821,6 +861,12 @@ mod tests {
         assert_eq!(parse_states("Indiana, Ohio").as_deref(), Some("18,39"));
         assert_eq!(parse_states("IN, XX"), None);
         assert_eq!(parse_states(" "), None);
+        // No area yet: nothing is assumed.
+        assert!(state_list("").is_empty());
+        assert_eq!(region_name(""), "Your area");
+        assert_eq!(region_codes(""), "");
+        assert!(WinterMap::new(WinterKind::Snow, "18").is_old_starter());
+        assert!(!WinterMap::new(WinterKind::Snow, "20").is_old_starter());
         assert_eq!(region_name("18"), "Indiana");
         assert_eq!(region_name("18,21,17"), "IN, KY and IL");
         assert_eq!(region_codes("18,21"), "IN, KY");

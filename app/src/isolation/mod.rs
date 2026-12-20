@@ -12,6 +12,7 @@ pub mod child;
 pub mod client;
 pub mod data_worker;
 pub mod export_worker;
+pub mod guard;
 pub mod map_process;
 pub mod ipc;
 pub mod output_window;

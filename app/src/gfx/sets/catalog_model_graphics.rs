@@ -729,6 +729,11 @@ pub(super) fn draw(
     };
     if ensemble_metric(s.metric) { return ensemble_draw(pm,g,local,mask,w,h,raw,s,opacity,font); }
     let produced = if raw.starts_with("live:") { live_payload(s, raw) } else { None };
+    // CWXB-248: drawn without data (its model isn't the one Map Studio loaded): fetch that
+    // model's grid in the background; the next refresh of the graphic fills it.
+    if produced.is_none() && !raw.trim_start().starts_with('{') && live_supported(s) {
+        request_model_grid(s.model);
+    }
     let raw = produced.as_deref().unwrap_or(raw);
     let valid = if raw.len() <= 1_000_000 {
         serde_json::from_str::<Input>(raw).ok()

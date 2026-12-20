@@ -49,15 +49,7 @@ pub fn load_status(sync_folder: &str) -> WarningStatus {
 /// Merge with what other workstations wrote, then save.
 pub fn save_status(sync_folder: &str, mine: &mut WarningStatus) {
     let theirs = load_status(sync_folder);
-    for (k, v) in theirs.acks {
-        mine.acks.entry(k).or_insert(v);
-    }
-    for (k, v) in theirs.assigned {
-        mine.assigned.entry(k).or_insert(v);
-    }
-    for (k, v) in theirs.aired {
-        mine.aired.entry(k).and_modify(|t| *t = (*t).min(v)).or_insert(v);
-    }
+    merge_status(mine, theirs);
     mine.updated = chrono::Utc::now().timestamp();
     let path = status_path(sync_folder);
     if let Some(dir) = path.parent() {
@@ -68,6 +60,20 @@ pub fn save_status(sync_folder: &str, mine: &mut WarningStatus) {
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(tmp, path);
         }
+    }
+}
+
+/// Add what `theirs` knows to `mine`: first acknowledgment and assignment win, and the earliest
+/// on-air time.
+pub fn merge_status(mine: &mut WarningStatus, theirs: WarningStatus) {
+    for (k, v) in theirs.acks {
+        mine.acks.entry(k).or_insert(v);
+    }
+    for (k, v) in theirs.assigned {
+        mine.assigned.entry(k).or_insert(v);
+    }
+    for (k, v) in theirs.aired {
+        mine.aired.entry(k).and_modify(|t| *t = (*t).min(v)).or_insert(v);
     }
 }
 

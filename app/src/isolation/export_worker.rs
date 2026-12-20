@@ -31,6 +31,9 @@ pub struct VideoJob {
 /// Returns the file and a note about the music.
 pub fn render_video(doc: &GraphicDoc, settings: &Settings, data: &Arc<WxSnapshot>, seconds: f32, webm: bool, path: PathBuf, audio: Option<PathBuf>) -> Result<(PathBuf, String)> {
     use crate::program::render_graphic;
+    // A graphic with states exports its first state, not every state on top of each other.
+    let viewed = doc.default_view();
+    let doc = viewed.as_ref().unwrap_or(doc);
     let render = |t: f32| {
         let (w, h) = (doc.width, doc.height);
         if webm {
@@ -75,7 +78,30 @@ pub fn run_process() -> Result<()> {
 
 /// Graphics Studio video export: in the export process when isolation is on, otherwise (or if
 /// that process fails) here. Blocking; call off the UI thread.
+/// Video exports running now (CWXB-246: closing asks before dropping one).
+static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn running() -> usize {
+    RUNNING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+struct Counted;
+
+impl Counted {
+    fn new() -> Self {
+        RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Counted
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub fn export_video(isolate: bool, doc: GraphicDoc, settings: Settings, data: Arc<WxSnapshot>, seconds: f32, webm: bool, path: PathBuf, audio: Option<PathBuf>) -> Result<(PathBuf, String)> {
+    let _counted = Counted::new();
     if isolate {
         match export_in_process(&doc, &settings, &data, seconds, webm, &path, &audio) {
             Ok(Ok(done)) => return Ok(done),
@@ -84,7 +110,8 @@ pub fn export_video(isolate: bool, doc: GraphicDoc, settings: Settings, data: Ar
             Err(e) => log::warn!("video export: export process unavailable ({e:#}); rendering in the studio"),
         }
     }
-    render_video(&doc, &settings, &data, seconds, webm, path, audio)
+    // In the studio (isolation off, or the export process couldn't start): guarded (CWXB-244).
+    super::guard::draw_result("the video", move || render_video(&doc, &settings, &data, seconds, webm, path, audio))
 }
 
 fn export_in_process(doc: &GraphicDoc, settings: &Settings, data: &Arc<WxSnapshot>, seconds: f32, webm: bool, path: &PathBuf, audio: &Option<PathBuf>) -> Result<std::result::Result<(PathBuf, String), String>> {

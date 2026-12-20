@@ -20,7 +20,26 @@ const KEYS: [(&str, Option<bool>, bool); 4] = [
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn keys() -> Vec<String> {
-    KEYS.iter().map(|k| k.0.to_string()).collect()
+    KEYS.iter().map(|k| k.0.to_string()).chain(std::iter::once(BUG.to_string())).collect()
+}
+
+/// CWXB-134: small on-air bug, "LIVE • 1,234 watching", top right over the program. Every layer
+/// hides when there is no count (not streaming to YouTube, or the page showed none).
+const BUG: &str = "set_promo__watching_bug";
+
+fn watching_bug() -> GraphicDoc {
+    let mut d = GraphicDoc::new("Watching Now Bug", "Viewer and social", None);
+    let (x, y, w, h) = (1440., 48., 432., 72.);
+    let when = "{{live.watching}}";
+    d.layers.push(rect("Bug back", (x, y, w, h), "#000000B8", h / 2.).with_anim(AnimKind::Pop, 0., 0.35).show_if(when));
+    d.layers.push(rect("Live dot", (x + 26., y + 24., 24., 24.), "#E5383B", 12.).with_anim(AnimKind::Pop, 0.1, 0.35).show_if(when));
+    super::reference::label(&mut d, "Live", (x + 62., y, 96., h), "LIVE", 34., "#FFFFFF", Align::Left);
+    super::reference::label(&mut d, "Watching", (x + 156., y, w - 176., h), "{{live.watching_text}}", 30., "#FFFFFF", Align::Right);
+    for l in d.layers.iter_mut() {
+        l.show_if = when.into();
+    }
+    d.template = Some(BUG.to_string());
+    d
 }
 
 /// (headline, detail, accent colour): an alert at home first, then today's forecast.
@@ -59,6 +78,9 @@ fn rect(name: &str, (x, y, w, h): (f32, f32, f32, f32), color: &str, radius: f32
 }
 
 pub(super) fn build(key: &str) -> Option<GraphicDoc> {
+    if key == BUG {
+        return Some(watching_bug());
+    }
     let &(_, format, thumb) = KEYS.iter().find(|k| k.0 == key)?;
     let label = super::reference::label;
     let mut d = if thumb {
@@ -109,6 +131,8 @@ pub(super) fn sample(doc: &mut GraphicDoc) {
         ("set.promo.detail", "SAMPLE • 2 to 4 inches by morning"),
         ("set.promo.accent", "$primary"),
         ("set.promo.watch", "SAMPLE ONLY • Not for broadcast"),
+        ("live.watching", "1,234"),
+        ("live.watching_text", "SAMPLE • 1,234 watching"),
     ] {
         doc.data_overrides.push((k.into(), v.into()));
     }

@@ -1,4 +1,4 @@
-//! Ensemble forecasts (Open-Meteo ensemble API, GFS 31 members) for home and the largest towns
+//! Ensemble forecasts (NOAA GEFS, 31 members, read directly from NOAA) for home and the largest towns
 //! in the coverage area: spaghetti and plume charts, mean / spread / percentile / probability
 //! maps at towns, confidence by day, and best / likely / worst-case scenarios.
 
@@ -39,36 +39,144 @@ pub fn set_latest(e: Ensemble) {
     }
 }
 
+/// The ensemble for the towns from NOAA's GEFS (31 runs: control + 30), read directly from NOAA's
+/// open-data copy (CWXB-80: replaces the Open-Meteo ensemble API). GEFS files are 6-hourly at
+/// 0.5°; each run's 6-hour values are spread over the hours (temperature between the 6-hour
+/// points, rain and snow evenly over each 6 hours) so the charts keep their hourly layout. Hours
+/// start at 00 UTC today and run 7 days.
 pub async fn fetch(points: Vec<(String, f64, f64)>) -> Result<Ensemble> {
-    let lats = points.iter().map(|p| format!("{:.3}", p.1)).collect::<Vec<_>>().join(",");
-    let lons = points.iter().map(|p| format!("{:.3}", p.2)).collect::<Vec<_>>().join(",");
-    let url = format!(
-        "https://ensemble-api.open-meteo.com/v1/ensemble?latitude={lats}&longitude={lons}&hourly=temperature_2m,precipitation,snowfall&models=gfs_seamless&forecast_days=7&temperature_unit=fahrenheit&precipitation_unit=inch&timeformat=unixtime&timezone=GMT"
-    );
-    let v: serde_json::Value = crate::net::get_logged(&url, std::time::Duration::from_secs(40)).await?.json().await?;
-    let locs: Vec<serde_json::Value> = match v {
-        serde_json::Value::Array(a) => a,
-        other => vec![other],
+    use futures_util::{stream, StreamExt};
+    anyhow::ensure!(!points.is_empty(), "ensemble: no places");
+    let base = "https://noaa-gefs-pds.s3.amazonaws.com";
+    let now = chrono::Utc::now().timestamp();
+    // Newest run (about 5 hours to publish) whose 7-day file is out.
+    let mut cycle = (now - 5 * 3600) - (now - 5 * 3600).rem_euclid(6 * 3600);
+    let file = |run: i64, m: usize, lead: i64| {
+        let t = chrono::DateTime::from_timestamp(run, 0).unwrap_or_default();
+        let (date, hh) = (t.format("%Y%m%d"), t.format("%H"));
+        let member = if m == 0 { "gec00".to_string() } else { format!("gep{m:02}") };
+        format!("{base}/gefs.{date}/{hh}/atmos/pgrb2ap5/{member}.t{hh}z.pgrb2a.0p50.f{lead:03}")
     };
-    if locs.len() != points.len() {
-        return Err(anyhow!("ensemble: {} of {} places", locs.len(), points.len()));
+    let mut run = None;
+    for _ in 0..4 {
+        if crate::gfx::chance_map::get_text(&format!("{}.idx", file(cycle, 30, 192))).await.is_ok() {
+            run = Some(cycle);
+            break;
+        }
+        cycle -= 6 * 3600;
     }
-    let times: Vec<i64> = locs[0].pointer("/hourly/time").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
-    let members = |loc: &serde_json::Value, var: &str| -> Vec<Vec<f32>> {
-        let Some(h) = loc.get("hourly").and_then(|h| h.as_object()) else { return Vec::new() };
-        let mut keys: Vec<&String> = h.keys().filter(|k| *k == var || k.starts_with(&format!("{var}_member"))).collect();
-        keys.sort();
-        keys.iter()
-            .filter_map(|k| h.get(*k).and_then(|a| a.as_array()))
-            .map(|a| a.iter().map(|x| x.as_f64().unwrap_or(f64::NAN) as f32).collect())
-            .collect()
+    let run = run.ok_or_else(|| anyhow!("ensemble: no recent NOAA GEFS run"))?;
+    let day0 = now - now.rem_euclid(86_400);
+    let hours = 7 * 24;
+    let last_lead = ((day0 + hours * 3600 - run) / 3600 + 6).div_euclid(6) * 6;
+    let leads: Vec<i64> = (0..=last_lead.max(6)).step_by(6).collect();
+    let members = crate::gfx::chance_map::GEFS_MEMBERS;
+    let coords: std::sync::Arc<Vec<(f64, f64)>> = std::sync::Arc::new(points.iter().map(|p| (p.1, p.2)).collect());
+    let jobs: Vec<(usize, i64)> = (0..members).flat_map(|m| leads.iter().map(move |&l| (m, l))).collect();
+    // Per (member, lead): temperature (K) and the 6-hour liquid (mm) and snow share, per point.
+    type Got = (usize, i64, Vec<f32>, Vec<f32>, Vec<f32>);
+    let results: Vec<Result<Got>> = stream::iter(jobs)
+        .map(|(m, lead)| {
+            let url = file(run, m, lead);
+            let coords = coords.clone();
+            async move {
+                let mut last = anyhow!("not loaded");
+                for wait in [0u64, 2, 5] {
+                    if wait > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                    }
+                    match gefs_point_file(&url, lead, &coords).await {
+                        Ok((t, p, s)) => return Ok((m, lead, t, p, s)),
+                        Err(e) => last = e,
+                    }
+                }
+                Err(last)
+            }
+        })
+        .buffer_unordered(16)
+        .collect()
+        .await;
+    let n = points.len();
+    // [member][lead index][point]
+    let mut temp = vec![vec![vec![f32::NAN; n]; leads.len()]; members];
+    let mut liquid = temp.clone();
+    let mut snow = temp.clone();
+    let mut ok = vec![0usize; members];
+    for r in results.into_iter().flatten() {
+        let (m, lead, t, p, s) = r;
+        let k = (lead / 6) as usize;
+        temp[m][k] = t;
+        liquid[m][k] = p;
+        snow[m][k] = s;
+        ok[m] += 1;
+    }
+    let keep: Vec<usize> = (0..members).filter(|&m| ok[m] * 10 >= leads.len() * 9).collect();
+    anyhow::ensure!(keep.len() >= 20, "ensemble: only {} of 31 GEFS runs loaded", keep.len());
+    let times: Vec<i64> = (0..hours).map(|h| day0 + h * 3600).collect();
+    let series = |m: usize, p: usize, hour_t: i64| -> (f32, f32, f32) {
+        // Position in 6-hour steps since the run.
+        let x = (hour_t - run) as f32 / 21_600.0;
+        let k = x.floor().max(0.0) as usize;
+        let f = (x - k as f32).clamp(0.0, 1.0);
+        let at = |v: &Vec<Vec<f32>>, i: usize| v.get(i.min(leads.len() - 1)).and_then(|r| r.get(p)).copied().unwrap_or(f32::NAN);
+        let t0 = at(&temp[m], k);
+        let t1 = at(&temp[m], k + 1);
+        let t = if t1.is_finite() { t0 + (t1 - t0) * f } else { t0 };
+        // The bucket ending at the next 6-hour point covers this hour.
+        let bucket = k + 1;
+        let (liq, share) = if hour_t < run || bucket >= leads.len() { (0.0, 0.0) } else { (at(&liquid[m], bucket), at(&snow[m], bucket)) };
+        let inch_h = liq.max(0.0) / 25.4 / 6.0;
+        ((t - 273.15) * 1.8 + 32.0, inch_h, inch_h * share.clamp(0.0, 1.0) * 10.0)
     };
     let towns = points
         .into_iter()
-        .zip(locs.iter())
-        .map(|((name, lat, lon), loc)| TownEnsemble { name, lat, lon, temp: members(loc, "temperature_2m"), precip: members(loc, "precipitation"), snow: members(loc, "snowfall") })
+        .enumerate()
+        .map(|(p, (name, lat, lon))| {
+            let mut town = TownEnsemble { name, lat, lon, ..TownEnsemble::default() };
+            for &m in &keep {
+                let rows: Vec<(f32, f32, f32)> = times.iter().map(|&t| series(m, p, t)).collect();
+                town.temp.push(rows.iter().map(|r| r.0).collect());
+                town.precip.push(rows.iter().map(|r| if r.1.is_finite() { r.1 } else { 0.0 }).collect());
+                town.snow.push(rows.iter().map(|r| if r.2.is_finite() { r.2 } else { 0.0 }).collect());
+            }
+            town
+        })
         .collect();
     Ok(Ensemble { times, towns })
+}
+
+/// One GEFS member file at the points: 2 m temperature (K), the 6-hour liquid (mm) and the share
+/// of it that fell as snow (0..1). Lead 0 has no precipitation.
+async fn gefs_point_file(url: &str, lead: i64, points: &std::sync::Arc<Vec<(f64, f64)>>) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    let index = crate::gfx::chance_map::get_text(&format!("{url}.idx")).await?;
+    let lines: Vec<(u64, &str)> = index.lines().filter_map(|l| Some((l.split(':').nth(1)?.parse().ok()?, l))).collect();
+    let range_of = |pick: &dyn Fn(&str) -> bool| -> Option<String> {
+        let i = lines.iter().position(|(_, l)| pick(l))?;
+        Some(match lines.get(i + 1) {
+            Some((next, _)) => format!("bytes={}-{}", lines[i].0, next - 1),
+            None => format!("bytes={}-", lines[i].0),
+        })
+    };
+    let tmp = range_of(&|l| l.contains(":TMP:2 m above ground:")).ok_or_else(|| anyhow!("GEFS file has no 2 m temperature"))?;
+    let tbytes = crate::gfx::chance_map::get(url, Some(tmp)).await?;
+    let pts = points.clone();
+    let temp = tokio::task::spawn_blocking(move || crate::grid::sample_first_record(&tbytes, &pts).map(|r| r.0)).await??;
+    if lead == 0 {
+        let zero = vec![0.0; points.len()];
+        return Ok((temp, zero.clone(), zero));
+    }
+    let ((a, b), names) = crate::gfx::chance_map::gefs_range(&index).ok_or_else(|| anyhow!("GEFS file has no precipitation"))?;
+    let range = b.map_or(format!("bytes={a}-"), |b| format!("bytes={a}-{b}"));
+    let bytes = crate::gfx::chance_map::get(url, Some(range)).await?;
+    let pts = points.clone();
+    let (liq, share) = tokio::task::spawn_blocking(move || -> Result<(Vec<f32>, Vec<f32>)> {
+        let (records, _) = crate::grid::sample_records(&bytes, &pts, names.len())?;
+        let pick = |name: &str| names.iter().position(|n| n == name).and_then(|i| records.get(i)).cloned();
+        let liq = pick("APCP").ok_or_else(|| anyhow!("no APCP"))?;
+        let share = pick("CSNOW").unwrap_or_else(|| vec![0.0; liq.len()]);
+        Ok((liq, share))
+    }).await??;
+    Ok((temp, liq, share))
 }
 
 /// Percentile (0-100) of a set of values.
@@ -162,4 +270,21 @@ pub fn bind(b: &mut crate::gfx::bind::Bindings) {
         conf.push((day, c));
     }
     b.set_series("ens.confidence", conf);
+}
+
+#[cfg(test)]
+mod tests {
+    /// Live check (network): GEFS ensemble for two towns (cargo test -- --ignored --nocapture ensemble_gefs_live).
+    #[test]
+    #[ignore]
+    fn ensemble_gefs_live() {
+        let t = std::time::Instant::now();
+        let e = crate::net::runtime().block_on(super::fetch(vec![("Home".into(), 38.39, -86.93), ("Evansville".into(), 37.97, -87.57)])).unwrap();
+        let home = &e.towns[0];
+        println!("GEFS ensemble: {} members, {} hours, {:.1} s", home.temp.len(), e.times.len(), t.elapsed().as_secs_f32());
+        let highs = home.day_highs(1);
+        println!("tomorrow highs {:.0}..{:.0} F, 72 h rain p50 {:.2} in, snow p90 {:.1} in", super::percentile(&highs, 0.0), super::percentile(&highs, 100.0), super::percentile(&super::TownEnsemble::totals(&home.precip, 72), 50.0), super::percentile(&super::TownEnsemble::totals(&home.snow, 72), 90.0));
+        assert!(home.temp.len() >= 20 && e.times.len() == 168);
+        assert!(highs.iter().all(|h| (-40.0..120.0).contains(h)));
+    }
 }

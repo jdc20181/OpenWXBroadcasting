@@ -12,8 +12,8 @@
 //! a theme's fonts unless "use theme fonts" is switched on.
 //!
 //! Themes are JSON files in the media library's `themes` folder (shareable: copy the file to
-//! another station). Six starter themes are built in: Classic, Modern, Light, High contrast,
-//! Winter and Severe.
+//! another station). Twelve are built in (`builtin`). The picker with their pictures is
+//! ui/theme_browser.rs; after changing a built-in theme, redraw the pictures (see there).
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -256,7 +256,8 @@ impl Theme {
         }
         let native = if super::look::normalize(look) == "classic" { PanelStyle::Flat } else { PanelStyle::Glass };
         let token_panel = matches!(fill, Fill::Solid { color } if color == PANEL_TOKEN);
-        if self.panel.style == native && !token_panel {
+        // A theme with a panel colour of its own (Winter, Glass) draws it even in the same style.
+        if self.panel.style == native && !token_panel && self.token("panel").is_none() {
             return None;
         }
         let panel = super::parse_color(&brand.panel, brand);
@@ -310,7 +311,7 @@ pub fn is_stock_background(fill: &Fill) -> bool {
 
 // ---- Starter themes ----------------------------------------------------------------------------
 
-/// The six built-in themes, in picker order.
+/// The built-in themes, in picker order.
 pub fn builtin() -> Vec<Theme> {
     let classic = Theme {
         id: "classic".into(),
@@ -423,7 +424,147 @@ pub fn builtin() -> Vec<Theme> {
         background: ThemeBackground { from: "#12060A".into(), to: "#3D1015".into(), angle: 140.0, ..ThemeBackground::default() },
         ..Theme::default()
     };
-    vec![classic, modern, light, high_contrast, winter, severe]
+    let minimal = Theme {
+        id: "minimal".into(),
+        name: "Minimal".into(),
+        colors: ThemeColors {
+            primary: some("#8AB4F8"),
+            secondary: some("#2A2E35"),
+            panel: some("#1D2025"),
+            panel_edge: some("rgba(255,255,255,0.20)"),
+            text: some("#FFFFFF"),
+            muted: some("#B3BAC5"),
+            header_from: some("#17191D"),
+            header_to: some("#17191D"),
+            header_ink: some("#FFFFFF"),
+            accent_bar_from: some("#8AB4F8"),
+            accent_bar_to: some("#8AB4F8"),
+            accent_bar_ink: some("#10141A"),
+            footer_from: some("#17191D"),
+            footer_to: some("#17191D"),
+            ..ThemeColors::default()
+        },
+        panel: ThemePanel { style: PanelStyle::Outline, radius: Some(4.0), ..ThemePanel::default() },
+        background: ThemeBackground { from: "#17191D".into(), to: "#1F2228".into(), angle: 180.0, ..ThemeBackground::default() },
+        ..Theme::default()
+    };
+    let glass = Theme {
+        id: "glass".into(),
+        name: "Glass".into(),
+        colors: ThemeColors {
+            primary: some("#7DF3E1"),
+            secondary: some("#5A62C8"),
+            panel: some("#3B3680"),
+            panel_edge: some("rgba(255,255,255,0.48)"),
+            text: some("#FFFFFF"),
+            muted: some("#D5D3F2"),
+            header_from: some("#5B3FC4"),
+            header_to: some("#1B7F9A"),
+            header_ink: some("#FFFFFF"),
+            accent_bar_from: some("#2B2566"),
+            accent_bar_to: some("#1C4F78"),
+            footer_from: some("#171236"),
+            footer_to: some("#123F58"),
+            ..ThemeColors::default()
+        },
+        panel: ThemePanel { style: PanelStyle::Glass, radius: Some(30.0), opacity: 0.62 },
+        background: ThemeBackground { from: "#24175C".into(), to: "#0E6382".into(), angle: 135.0, ..ThemeBackground::default() },
+        ..Theme::default()
+    };
+    let spring = Theme {
+        id: "spring".into(),
+        name: "Spring".into(),
+        season: some("spring"),
+        colors: ThemeColors {
+            primary: some("#C6F08A"),
+            secondary: some("#2A6B4A"),
+            panel: some("#0F3A2A"),
+            panel_edge: some("rgba(214,255,190,0.35)"),
+            text: some("#F6FFF5"),
+            muted: some("#C6E2CC"),
+            header_from: some("#F8FFF2"),
+            header_to: some("#D3F0BE"),
+            header_ink: some("#12402C"),
+            accent_bar_from: some("#B03A6B"),
+            accent_bar_to: some("#C9527F"),
+            footer_from: some("#0A2A20"),
+            footer_to: some("#17523C"),
+            ..ThemeColors::default()
+        },
+        background: ThemeBackground { from: "#0E3F30".into(), to: "#3F8560".into(), angle: 150.0, ..ThemeBackground::default() },
+        ..Theme::default()
+    };
+    let summer = Theme {
+        id: "summer".into(),
+        name: "Summer".into(),
+        season: some("summer"),
+        colors: ThemeColors {
+            primary: some("#FFD54A"),
+            secondary: some("#0F5F8C"),
+            panel: some("#083A5A"),
+            panel_edge: some("rgba(255,225,130,0.40)"),
+            text: some("#FFFFFF"),
+            muted: some("#C6E1F0"),
+            header_from: some("#FFF3C4"),
+            header_to: some("#FFCF5C"),
+            header_ink: some("#4A2400"),
+            accent_bar_from: some("#B8430D"),
+            accent_bar_to: some("#D2601A"),
+            footer_from: some("#062B44"),
+            footer_to: some("#0B4D74"),
+            ..ThemeColors::default()
+        },
+        panel: ThemePanel { style: PanelStyle::Solid, opacity: 0.88, ..ThemePanel::default() },
+        background: ThemeBackground { from: "#0A4A76".into(), to: "#1E86B4".into(), angle: 170.0, ..ThemeBackground::default() },
+        ..Theme::default()
+    };
+    let fall = Theme {
+        id: "fall".into(),
+        name: "Fall".into(),
+        season: some("fall"),
+        colors: ThemeColors {
+            primary: some("#FFB547"),
+            secondary: some("#5A2A12"),
+            panel: some("#2E170C"),
+            panel_edge: some("rgba(255,190,110,0.38)"),
+            text: some("#FFF8EE"),
+            muted: some("#E6CBAE"),
+            header_from: some("#FFF2DE"),
+            header_to: some("#F0C78C"),
+            header_ink: some("#4A1E06"),
+            accent_bar_from: some("#8A2F10"),
+            accent_bar_to: some("#B5501C"),
+            footer_from: some("#1B0D06"),
+            footer_to: some("#4A220D"),
+            ..ThemeColors::default()
+        },
+        panel: ThemePanel { style: PanelStyle::Solid, opacity: 0.88, ..ThemePanel::default() },
+        background: ThemeBackground { from: "#2A140A".into(), to: "#7A3D17".into(), angle: 145.0, ..ThemeBackground::default() },
+        ..Theme::default()
+    };
+    let tropical = Theme {
+        id: "tropical".into(),
+        name: "Tropical".into(),
+        colors: ThemeColors {
+            primary: some("#FFA27F"),
+            secondary: some("#0C6570"),
+            panel: some("#05343E"),
+            panel_edge: some("rgba(160,245,235,0.38)"),
+            text: some("#F3FFFD"),
+            muted: some("#B9DDDD"),
+            header_from: some("#EBFFFB"),
+            header_to: some("#A9EDE2"),
+            header_ink: some("#043B42"),
+            accent_bar_from: some("#B8432B"),
+            accent_bar_to: some("#CF5F43"),
+            footer_from: some("#04242C"),
+            footer_to: some("#0A4D58"),
+            ..ThemeColors::default()
+        },
+        background: ThemeBackground { from: "#063440".into(), to: "#0E7F89".into(), angle: 160.0, ..ThemeBackground::default() },
+        ..Theme::default()
+    };
+    vec![classic, modern, light, high_contrast, winter, severe, minimal, glass, spring, summer, fall, tropical]
 }
 
 /// Themes saved as JSON in `dir` (the media library's `themes` folder). Bad files are skipped
@@ -468,7 +609,7 @@ pub fn save(theme: &Theme) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-/// Every theme to offer: the six built in, then the library's files (a file with a built-in id
+/// Every theme to offer: the built-in ones, then the library's files (a file with a built-in id
 /// replaces that built-in).
 pub fn all() -> Vec<Theme> {
     let mut out = builtin();
@@ -595,9 +736,13 @@ fn hex(c: tiny_skia::Color) -> String {
     format!("#{:02X}{:02X}{:02X}", c.red(), c.green(), c.blue())
 }
 
+/// The least contrast text may have in a theme: a little over the 3:1 large-text level, which
+/// left the Light theme's amber dim on the dark red alert graphic.
+const MIN_INK: f32 = 3.5;
+
 /// Text that a theme would leave hard to read (light text on a light theme's white panels, for
 /// example) switches to black or white, whichever reads on what's under it. Data colours on
-/// shapes are not touched; only the ink of text that fails the 3:1 large-text level changes.
+/// shapes are not touched; only the ink of text that reads worse than `MIN_INK` changes.
 fn fix_ink(doc: &mut GraphicDoc, theme: &Theme, brand: &Brand) -> bool {
     use super::model::LayerKind;
     let mut changed = false;
@@ -621,7 +766,7 @@ fn fix_ink(doc: &mut GraphicDoc, theme: &Theme, brand: &Brand) -> bool {
         }
         let Some(under) = under_color(doc, i, theme, brand) else { continue };
         let ink = super::parse_color(&color, brand);
-        if crate::map::layers::contrast(ink, under) >= 3.0 {
+        if crate::map::layers::contrast(ink, under) >= MIN_INK {
             continue;
         }
         let better = hex(crate::map::layers::ink_on(under));

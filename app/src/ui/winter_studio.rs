@@ -16,7 +16,7 @@ use crate::{
     show::Transition,
     ui::{
         button_primary, button_small, c, chip, col, frame_view::{frame_canvas, ImageSlot}, label, muted, row, section, swatch, toggle, BG,
-        BORDER, CYAN, MUTED, PANEL, TEXT,
+        BORDER, CYAN, MUTED, PANEL, PANEL_2, TEXT,
     },
     winter::{self, Band, WinterGrid, WinterKind, WinterMap},
 };
@@ -176,15 +176,33 @@ pub struct WinterStudio {
 
 impl WinterStudio {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let map = winter::all().first().cloned().unwrap_or_else(|| {
-            let m = WinterMap::new(WinterKind::Snow, &home_state(&app, cx));
-            winter::save(&m);
-            m
-        });
+        let saved = winter::all();
+        let map = match saved.first().cloned() {
+            Some(mut m) => {
+                // Older versions started everyone on Indiana: move that map to the home state.
+                if saved.len() == 1 && !m.auto_area && m.is_old_starter() {
+                    m.auto_area = true;
+                    let home = home_state(&app, cx).unwrap_or_default();
+                    if home != m.state {
+                        m.state = home;
+                        m.grid = None;
+                    }
+                    winter::save(&m);
+                }
+                m
+            }
+            None => {
+                // Empty until the county outlines are there; render then fills in the home state.
+                let mut m = WinterMap::new(WinterKind::Snow, &home_state(&app, cx).unwrap_or_default());
+                m.auto_area = true;
+                winter::save(&m);
+                m
+            }
+        };
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title (e.g. Final Call Snow Totals)"));
         let subtitle = cx.new(|cx| InputState::new(window, cx).placeholder("Subtitle (optional)"));
         let period = cx.new(|cx| InputState::new(window, cx).placeholder("Legend heading (e.g. Through Friday 11/13)"));
-        let state_input = cx.new(|cx| InputState::new(window, cx).placeholder("States, e.g. IN or IN, KY, IL"));
+        let state_input = cx.new(|cx| InputState::new(window, cx).placeholder("States, e.g. KS or KS, OK, MO"));
         let zone_label = cx.new(|cx| InputState::new(window, cx).placeholder("Zone label"));
         zone_label.update(cx, |s, cx| s.set_value(ZONE_LABELS[0].to_string(), window, cx));
         let amount_input = cx.new(|cx| InputState::new(window, cx).placeholder("Amount, e.g. 4.5"));
@@ -205,6 +223,7 @@ impl WinterStudio {
                         if states == this.map.state {
                             return;
                         }
+                        this.map.auto_area = false;
                         this.set_region(states, this.map.focus, cx);
                         return;
                     }
@@ -264,6 +283,7 @@ impl WinterStudio {
 
     fn open(&mut self, map: WinterMap, cx: &mut Context<Self>) {
         self.finish_zone();
+        self.ws_confirm_delete = false;
         self.map = map;
         self.brush = Brush::Off;
         self.compare = None;
@@ -279,6 +299,7 @@ impl WinterStudio {
         let mut m = WinterMap::new(kind, &self.map.state);
         m.model = self.map.model;
         m.focus = self.map.focus;
+        m.auto_area = self.map.auto_area;
         // Keep the legend set up last time for this kind (CWXB-83 item 12).
         if let Some(bands) = winter::last_bands(kind) {
             m.bands = bands;
@@ -300,17 +321,29 @@ impl WinterStudio {
         self.changed(cx);
     }
 
+    /// Keep a map whose area the app picked on the home state: once the county outlines arrive, and
+    /// when the home location changes. A map with painting or drawn zones is left alone.
+    fn follow_home(&mut self, cx: &mut Context<Self>) {
+        if !self.map.auto_area || !self.map.overrides.is_empty() || !self.map.zones.is_empty() {
+            return;
+        }
+        let Some(state) = home_state(&self.app, cx).filter(|s| *s != self.map.state) else { return };
+        let home = self.app.read(cx).settings.home;
+        let focus = self.map.focus.map(|f| winter::Focus { lon: home.lon, lat: home.lat, km: f.km });
+        self.set_region(state, focus, cx);
+    }
+
     /// The home state plus every state with a county within 150 km of home.
     fn nearby_states(&self, cx: &App) -> Option<String> {
         let home = self.app.read(cx).settings.home;
         let all = crate::map::boundaries::counties_named()?;
-        let mut states = vec![home_state(&self.app, cx)];
+        let mut states: Vec<String> = home_state(&self.app, cx).into_iter().collect();
         for c in all.iter() {
             if !states.contains(&c.state) && winter::km_between(winter::county_centre(&c.rings), (home.lon, home.lat)) <= 150.0 {
                 states.push(c.state.clone());
             }
         }
-        Some(states.join(","))
+        (!states.is_empty()).then(|| states.join(","))
     }
 
     // --- Hand-drawn zones (CWXB-83 item 8) ---------------------------------------------------
@@ -418,8 +451,10 @@ impl WinterStudio {
         let gen = side.gen;
         let (label, source, product) = crate::gfx::winter_map::MODEL_PANELS[side.pick.min(crate::gfx::winter_map::MODEL_PANELS.len() - 1)];
         let Some(model) = self.app.read(cx).data.models[source.index()].clone() else {
-            side.caption = format!("{label}: not loaded yet. Open it once in Map Studio, or wait for the background model load.");
+            // CWXB-247: load it here (it used to wait for Map Studio to open it first).
+            side.caption = format!("{label}: loading from NOAA…");
             side.image = None;
+            self.app.update(cx, |s, cx| s.ensure_model_loop(source, cx));
             cx.notify();
             return;
         };
@@ -436,16 +471,19 @@ impl WinterStudio {
         let map = self.map.clone();
         let h24 = self.app.read(cx).settings.clock_24h;
         let task = cx.background_executor().spawn(async move {
-            let mut pm = tiny_skia::Pixmap::new(960, 640)?;
-            let time = crate::gfx::winter_map::draw_model_panel(&mut pm, &map, &model, product, hour)?;
-            let (w, h) = (pm.width(), pm.height());
-            let mut px = pm.take();
-            for p in px.chunks_exact_mut(4) {
-                p.swap(0, 2);
-                p[3] = 255;
-            }
-            let image = image::RgbaImage::from_raw(w, h, px).map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])))?;
-            Some((image, time))
+            crate::isolation::guard::draw("the Winter Studio model panel", || {
+                let mut pm = tiny_skia::Pixmap::new(960, 640)?;
+                let time = crate::gfx::winter_map::draw_model_panel(&mut pm, &map, &model, product, hour)?;
+                let (w, h) = (pm.width(), pm.height());
+                let mut px = pm.take();
+                for p in px.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                    p[3] = 255;
+                }
+                let image = image::RgbaImage::from_raw(w, h, px).map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])))?;
+                Some((image, time))
+            })
+            .flatten()
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -534,7 +572,7 @@ impl WinterStudio {
             .collect();
         for (model, map) in jobs {
             let font = font.clone();
-            let task = cx.background_executor().spawn(async move { thumbnail(&map, &font) });
+            let task = cx.background_executor().spawn(async move { crate::isolation::guard::draw("a Winter Studio model thumbnail", || thumbnail(&map, &font)).flatten() });
             cx.spawn(async move |this, cx| {
                 let image = task.await;
                 let _ = this.update(cx, |this, cx| {
@@ -615,6 +653,7 @@ impl WinterStudio {
         m.subtitle = subtitle.to_string();
         m.period = winter::window_text(0, hours);
         m.focus = self.map.focus;
+        m.auto_area = self.map.auto_area;
         if let Some(bands) = winter::last_bands(kind) {
             m.bands = bands;
         }
@@ -651,6 +690,15 @@ impl WinterStudio {
 
     /// Fill the map from the selected model and window (cached for 30 minutes per model).
     fn load_model(&mut self, cx: &mut Context<Self>) {
+        if self.map.state.is_empty() {
+            self.status = if crate::map::boundaries::counties_named().is_none() {
+                "Waiting for county outlines to download…".into()
+            } else {
+                "Type a state to start".into()
+            };
+            cx.notify();
+            return;
+        }
         let key = grid_key(&self.map, self.map.model);
         let now = chrono::Utc::now().timestamp();
         if let Some(g) = self.cache.get(&key).filter(|g| now - g.fetched_at < 1800) {
@@ -743,14 +791,17 @@ impl WinterStudio {
         let settings = state.settings.clone();
         let data = state.data.clone();
         let task = cx.background_executor().spawn(async move {
-            let pm = crate::program::render_graphic(&doc, &settings, &data, crate::gfx::render::SETTLED, 1280, 720, None);
-            let (w, h) = (pm.width(), pm.height());
-            let mut px = pm.take();
-            for p in px.chunks_exact_mut(4) {
-                p.swap(0, 2);
-                p[3] = 255;
-            }
-            image::RgbaImage::from_raw(w, h, px).map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])))
+            crate::isolation::guard::draw("the Winter Studio preview", || {
+                let pm = crate::program::render_graphic(&doc, &settings, &data, crate::gfx::render::SETTLED, 1280, 720, None);
+                let (w, h) = (pm.width(), pm.height());
+                let mut px = pm.take();
+                for p in px.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                    p[3] = 255;
+                }
+                image::RgbaImage::from_raw(w, h, px).map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])))
+            })
+            .flatten()
         });
         cx.spawn(async move |this, cx| {
             let image = task.await;
@@ -767,6 +818,9 @@ impl WinterStudio {
     /// A click on the preview paints the county under it with the selected brush.
     fn paint_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         if self.brush == Brush::Off {
+            // CWXB-247: a click with nothing picked used to do nothing at all; say what to pick.
+            self.status = "Pick a band on the Paint tab (or a shape on the Draw tab), then click the map".into();
+            cx.notify();
             return;
         }
         let Some((fx, fy)) = self.slot.to_frame(position) else { return };
@@ -876,19 +930,15 @@ fn trim_num(v: f32) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-fn home_state(app: &Entity<AppState>, cx: &App) -> String {
+/// The state the home location is in, when known.
+fn home_state(app: &Entity<AppState>, cx: &App) -> Option<String> {
     let home = app.read(cx).settings.home;
-    crate::map::boundaries::counties_named()
-        .and_then(|all| {
-            all.iter()
-                .find(|c| c.rings.iter().any(|r| crate::gfx::winter_map::inside_pub(r, home.lon, home.lat)))
-                .map(|c| c.state.clone())
-        })
-        .unwrap_or_else(|| "18".into())
+    crate::map::boundaries::state_at(home.lat, home.lon)
 }
 
 impl Render for WinterStudio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_home(cx);
         if self.reload_inputs {
             self.fill_inputs(window, cx);
         }
@@ -902,7 +952,7 @@ impl Render for WinterStudio {
         let map_chips = maps.iter().take(12).enumerate().map(|(i, saved)| {
             let saved = saved.clone();
             let active = saved.id == m.id;
-            chip(("ws-map", i), format!("{} · {}{}", saved.title, winter::state_code(&saved.state), if saved.based_on.is_empty() { "" } else { " (update)" }), active)
+            chip(("ws-map", i), format!("{} · {}{}", saved.title, if saved.state.is_empty() { winter::region_name("") } else { winter::region_codes(&saved.state) }, if saved.based_on.is_empty() { "" } else { " (update)" }), active)
                 .on_click(cx.listener(move |this, _, _, cx| this.open(saved.clone(), cx)))
         });
         let maps_section = section("Winter maps")
@@ -919,7 +969,14 @@ impl Render for WinterStudio {
                         let update = this.map.make_update();
                         this.open(update, cx);
                     })))
-                    .child(button_small("ws-del", "Delete this map").on_click(cx.listener(|this, _, _, cx| {
+                    .child(button_small("ws-del", if self.ws_confirm_delete { "Click again to delete" } else { "Delete this map" }).on_click(cx.listener(|this, _, _, cx| {
+                        // CWXB-247: this one deleted at once, unlike the ribbon's Delete map.
+                        if !this.ws_confirm_delete {
+                            this.ws_confirm_delete = true;
+                            cx.notify();
+                            return;
+                        }
+                        this.ws_confirm_delete = false;
                         winter::delete(&this.map.id);
                         let next = winter::all().first().cloned().unwrap_or_else(|| WinterMap::new(WinterKind::Snow, &this.map.state));
                         this.open(next, cx);
@@ -964,6 +1021,7 @@ impl Render for WinterStudio {
                     .child(button_small("ws-nearby", "Add nearby states").on_click(cx.listener(|this, _, _, cx| {
                         if let Some(states) = this.nearby_states(cx) {
                             let focus = this.map.focus;
+                            this.map.auto_area = false;
                             this.set_region(states, focus, cx);
                         }
                     }))),
@@ -980,6 +1038,16 @@ impl Render for WinterStudio {
             let g = *g;
             chip(("ws-model", i), g.label(), m.model == g).on_click(cx.listener(move |this, _, _, cx| {
                 this.map.model = g;
+                // CWXB-247: a shorter-range model (HRRR reaches 48 hours) used to fail with "model
+                // not loaded" on a longer window; fit the window inside its reach instead.
+                let reach = g.max_hours();
+                if this.map.start + this.map.hours > reach {
+                    this.map.start = this.map.start.min(reach.saturating_sub(12));
+                    this.map.hours = HOURS.iter().copied().filter(|h| this.map.start + h <= reach).max().unwrap_or(12);
+                    this.map.period = winter::window_text(this.map.start, this.map.hours);
+                    this.reload_inputs = true;
+                    this.status = format!("{} reaches {reach} hours: the window now fits inside it", g.label());
+                }
                 this.load_model(cx);
                 this.changed(cx);
             }))
@@ -990,6 +1058,14 @@ impl Render for WinterStudio {
             chip(("ws-hours", i), if h < 48 { format!("{h} h") } else { format!("{} days", h / 24) }, m.hours == h)
                 .when(h > reach, |d| d.opacity(0.4))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    // CWXB-247: a window past the model's reach used to load anyway and fail
+                    // ("model not loaded"); say why instead.
+                    let reach = this.map.model.max_hours();
+                    if this.map.start + h > reach {
+                        this.status = format!("{} reaches {reach} hours: pick a shorter window, an earlier start, or a longer-range model", this.map.model.label());
+                        cx.notify();
+                        return;
+                    }
                     this.map.hours = h;
                     this.map.period = winter::window_text(this.map.start, h);
                     this.reload_inputs = true;
@@ -1002,6 +1078,16 @@ impl Render for WinterStudio {
             // The chip for the current start: same label as when it was picked, within an hour.
             let on = if start == 0 { m.start == 0 } else { m.start.abs_diff(start) <= 1 && m.start != 0 };
             chip(("ws-start", i), text, on).on_click(cx.listener(move |this, _, _, cx| {
+                // CWXB-247: keep the window inside the model's reach (shorten it if needed).
+                let reach = this.map.model.max_hours();
+                if start >= reach {
+                    this.status = format!("{} doesn't reach that far ({reach} hours)", this.map.model.label());
+                    cx.notify();
+                    return;
+                }
+                if start + this.map.hours > reach {
+                    this.map.hours = HOURS.iter().copied().filter(|h| start + h <= reach).max().unwrap_or(reach - start);
+                }
                 this.map.start = start;
                 this.map.period = winter::window_text(start, this.map.hours);
                 this.reload_inputs = true;
@@ -1137,6 +1223,11 @@ impl Render for WinterStudio {
                     .gap(px(6.))
                     .child(muted(format!("{} counties painted", m.overrides.len())))
                     .child(button_small("ws-clear-paint", "Clear painting").on_click(cx.listener(|this, _, _, cx| {
+                        // CWXB-247: undoable with Put back, like Clear map.
+                        if this.map.overrides.is_empty() {
+                            return;
+                        }
+                        this.cleared = Some((this.map.id.clone(), Vec::new(), this.map.overrides.clone()));
                         this.map.overrides.clear();
                         this.changed(cx);
                     }))),
@@ -1320,7 +1411,7 @@ impl Render for WinterStudio {
                     row()
                         .gap(px(8.))
                         .items_center()
-                        .child(div().flex_1().text_size(px(13.)).text_color(c(TEXT)).child(format!("{} models, same window and legend. GFS is read from NOAA; the others come through Open-Meteo.", cells.len())))
+                        .child(div().flex_1().text_size(px(13.)).text_color(c(TEXT)).child(format!("{} models, same window and legend. Each is read from NOAA or its maker's own files; one that can't cover this area shows NOAA GFS and says so.", cells.len())))
                         .child(button_small("ws-cmp-avg", format!("Use the average of {} loaded", loaded.len())).when(loaded.len() < 2, |d| d.opacity(0.4)).on_click(cx.listener(move |this, _, _, cx| {
                             let refs: Vec<&WinterGrid> = loaded.iter().collect();
                             if refs.len() >= 2 {
@@ -1335,7 +1426,7 @@ impl Render for WinterStudio {
         // Word-style ribbon (owner, v1 review: Winter Studio's long left list was the problem):
         // tabs over grouped icon buttons, like Map Studio. Tabs with text boxes (titles, legend
         // bands, zone labels…) also open an options strip under the ribbon, instead of a sidebar.
-        let toolbar = {
+        let (toolbar, options) = {
             use crate::ui::map_studio::ribbon::{group, rbig, rbig_tone, rcheck, stack};
             let tab = self.ws_tab;
             let tabs = WsTab::ALL.into_iter().map(|t| {
@@ -1353,6 +1444,8 @@ impl Render for WinterStudio {
                     .when(!on, |d| d.text_color(c(MUTED)).border_color(transparent_black()).hover(|s| s.text_color(c(TEXT))))
                     .child(t.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        // CWXB-247: a half-done "Delete map" never stays armed for a later click.
+                        this.ws_confirm_delete = false;
                         if this.ws_tab == t {
                             // Clicking the open tab again shows or hides its options strip.
                             this.ws_options = !this.ws_options;
@@ -1417,6 +1510,7 @@ impl Render for WinterStudio {
                     })).child(rbig("ws-rb-nearby", "add-line", "Add nearby states", false).on_click(cx.listener(|this, _, _, cx| {
                         if let Some(states) = this.nearby_states(cx) {
                             let focus = this.map.focus;
+                            this.map.auto_area = false;
                             this.set_region(states, focus, cx);
                         }
                     })))).into_any_element()]
@@ -1483,10 +1577,16 @@ impl Render for WinterStudio {
                             })))
                             .child(rbig("ws-rb-erase", "arrow-go-back-line", "Back to model", brush_now == Brush::Erase).on_click(cx.listener(toggle_brush(Brush::Erase))))).into_any_element(),
                         group("Painted", div().flex().gap(px(2.))
-                            .child(rbig("ws-rb-clear-paint", "eraser-line", format!("Clear painting ({})", m.overrides.len()), false).on_click(cx.listener(|this, _, _, cx| {
+                            .child(rbig("ws-rb-clear-paint", "eraser-line", format!("Clear painting ({})", m.overrides.len()), false).when(m.overrides.is_empty(), |d| d.opacity(0.4)).on_click(cx.listener(|this, _, _, cx| {
+                                // CWXB-247: same as Clear map, so Put back can undo it.
+                                if this.map.overrides.is_empty() {
+                                    return;
+                                }
+                                this.cleared = Some((this.map.id.clone(), Vec::new(), this.map.overrides.clone()));
                                 this.map.overrides.clear();
                                 this.changed(cx);
-                            })))).into_any_element(),
+                            })))
+                            .when(self.cleared.as_ref().is_some_and(|c| c.0 == m.id), |d| d.child(rbig("ws-rb-put-back-paint", "arrow-go-back-line", "Put back", false).on_click(cx.listener(|this, _, _, cx| this.put_back(cx)))))).into_any_element(),
                     ]
                 }
                 WsTab::Draw => {
@@ -1586,22 +1686,77 @@ impl Render for WinterStudio {
                     WsTab::Output => Some(related_section.into_any_element()),
                 }
             };
-            col()
+            let bar = col()
                 .w_full()
                 .flex_shrink_0()
                 .child(div().flex().items_end().w_full().px(px(6.)).bg(c(BG)).border_b_1().border_color(c(BORDER)).children(tabs))
-                .child(div().id("ws-ribbon").flex().w_full().h(px(84.)).pt(px(3.)).bg(c(PANEL)).border_b_1().border_color(c(BORDER)).overflow_x_scroll().children(groups))
-                .when_some(options, |d, o| d.child(
-                    div()
-                        .id("ws-options")
-                        .w_full()
-                        .max_h(px(300.))
-                        .overflow_y_scroll()
-                        .bg(c(PANEL))
-                        .border_b_1()
-                        .border_color(c(BORDER))
-                        .child(div().max_w(px(900.)).child(o)),
-                ))
+                .child(div().id("ws-ribbon").flex().flex_wrap().w_full().pt(px(2.)).bg(c(PANEL)).border_b_1().border_color(c(BORDER)).children(groups));
+            (bar, options)
+        };
+        // CWXB-250: the tab's options (text boxes, lists) sit in a side panel on the right instead
+        // of a strip under the toolbar, so the toolbar stays for navigation and the preview keeps
+        // its full height.
+        // Same side panel as Graphics Studio: a heading that says what it edits and a Hide button
+        // that folds it to a thin strip.
+        let tab_name = self.ws_tab.label();
+        let has_options = !matches!(self.ws_tab, WsTab::Display);
+        let options_panel = match options {
+            Some(o) => Some(
+                div()
+                    .id("ws-options")
+                    .w(px(340.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .bg(c(PANEL))
+                    .border_l_1()
+                    .border_color(c(BORDER))
+                    .child(
+                        row()
+                            .justify_between()
+                            .px(px(12.))
+                            .py(px(9.))
+                            .border_b_1()
+                            .border_color(c(BORDER))
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(format!("{tab_name} options")))
+                            .child(
+                                div().id("ws-side-hide").flex().items_center().gap(px(2.)).cursor_pointer().text_size(px(11.)).text_color(c(MUTED)).hover(|s| s.text_color(c(TEXT)))
+                                    .child("Hide")
+                                    .child(crate::ui::icons::ri("arrow-right-s-line", 13., MUTED))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ws_options = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(o)
+                    .into_any_element(),
+            ),
+            None if has_options => Some(
+                div()
+                    .id("ws-side-strip")
+                    .flex()
+                    .flex_col()
+                    .w(px(30.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .items_center()
+                    .pt(px(10.))
+                    .gap(px(8.))
+                    .bg(c(PANEL))
+                    .border_l_1()
+                    .border_color(c(BORDER))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(PANEL_2)))
+                    .child(crate::ui::icons::ri("arrow-left-s-line", 16., TEXT))
+                    .child(crate::ui::icons::ri("settings-3-line", 15., MUTED))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ws_options = true;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ),
+            None => None,
         };
         let stage = col()
             .flex_1()
@@ -1621,7 +1776,10 @@ impl Render for WinterStudio {
                         "Painting: click counties on the map".to_string()
                     } else {
                         format!("{} · {}", m.title, m.source_text())
-                    })),
+                    }))
+                    // CWXB-247: loading, errors and hints used to show only inside the Model tab's
+                    // options, so a failed load looked like a broken map. Shown here on every tab.
+                    .when(!self.status.is_empty(), |r| r.child(div().max_w(px(520.)).text_size(px(12.)).text_color(c(MUTED)).child(self.status.clone()))),
             )
             .when_some(compare_view, |s, v| s.child(v))
             .when(self.compare.is_none(), |s| {
@@ -1686,7 +1844,7 @@ impl Render for WinterStudio {
                 }
             });
 
-        col().size_full().child(toolbar).child(stage)
+        col().size_full().child(toolbar).child(row().flex_1().min_h_0().w_full().items_start().child(stage).children(options_panel))
     }
 }
 

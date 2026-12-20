@@ -78,7 +78,18 @@ fn state() -> &'static Mutex<State> {
 
 /// Restarts so far and the last problem (for the Live tab / Readiness).
 pub fn health() -> (bool, u32, Option<String>) {
-    state().lock().map(|s| (s.link.is_some(), s.restarts, s.last_error.clone())).unwrap_or((false, 0, None))
+    // UI callers never wait on the lock (a mirror thread may hold it while writing).
+    static LAST: Mutex<(bool, u32, Option<String>)> = Mutex::new((false, 0, None));
+    match state().try_lock() {
+        Ok(s) => {
+            let h = (s.link.is_some(), s.restarts, s.last_error.clone());
+            if let Ok(mut l) = LAST.lock() {
+                *l = h.clone();
+            }
+            h
+        }
+        Err(_) => LAST.lock().map(|l| l.clone()).unwrap_or((false, 0, None)),
+    }
 }
 
 fn send(msg: &ToChild) -> Result<()> {
@@ -89,6 +100,34 @@ fn send(msg: &ToChild) -> Result<()> {
         s.link = None;
     }
     r
+}
+
+/// The studio is closing normally (CWXB-246). A normal close is not a crash: the on-air process
+/// is told to stop (it ends any stream and saves any recording, then exits), and nothing restarts
+/// it. If the studio crashes instead, this never runs and the on-air process holds as before.
+pub fn shutdown() {
+    if let Ok(mut s) = state().lock() {
+        s.want_stream = None;
+        s.want_output = None;
+        s.recording = None;
+        s.next_try = Some(Instant::now() + Duration::from_secs(3600));
+    }
+    let pid = state().lock().ok().and_then(|s| s.link.as_ref().map(|l| l.pid));
+    if send(&ToChild::Shutdown).is_ok() {
+        log::info!("closing: told the on-air process to stop");
+        return;
+    }
+    // Our link broke while sending: end the process we were linked to. A process we never linked
+    // to (say, one still holding a stream after an earlier crash) is left alone; it ends itself.
+    if let Some(pid) = pid.filter(|p| *p != std::process::id()) {
+        log::info!("closing: ending the on-air process {pid}");
+        kill(pid);
+    }
+}
+
+/// End a helper process this studio started (by its process id).
+pub fn end_process(pid: u32) {
+    kill(pid);
 }
 
 /// Connects to the running on-air process, or starts one and connects.
@@ -130,6 +169,9 @@ fn connect(rv: &super::Rendezvous) -> Result<()> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], rv.port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
     stream.set_nodelay(true)?;
+    // A write that can't finish in 2 s drops the link (the supervisor then reconnects to the same
+    // process) instead of holding the shared lock and freezing the studio.
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     ipc::send(&mut stream, &ToChild::Hello { version: IPC_VERSION, token: rv.token.clone() })?;
     let mut reader = BufReader::new(stream.try_clone()?);
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
@@ -434,12 +476,23 @@ pub fn stop_recording(compositor: &Compositor) -> Receiver<Result<PathBuf>> {
 /// Process information for the Live tab and the developer log: (Program drawn there, its fps,
 /// its memory in MB, Program window open).
 pub fn program_health() -> (bool, f32, u32, bool) {
-    state().lock().map(|s| (s.program_ready, s.program_fps, s.memory_mb, s.output_open)).unwrap_or_default()
+    // Never wait on the lock from the UI; a busy lock reads as the last known values.
+    static LAST: Mutex<(bool, f32, u32, bool)> = Mutex::new((false, 0.0, 0, false));
+    match state().try_lock() {
+        Ok(s) => {
+            let h = (s.program_ready, s.program_fps, s.memory_mb, s.output_open);
+            if let Ok(mut l) = LAST.lock() {
+                *l = h;
+            }
+            h
+        }
+        Err(_) => LAST.lock().map(|l| *l).unwrap_or_default(),
+    }
 }
 
-/// Keys, clicks and closes from the Program window since the last call.
+/// Keys, clicks and closes from the Program window since the last call (a busy lock = next tick).
 pub fn take_events() -> Vec<OutputEvent> {
-    state().lock().map(|mut s| std::mem::take(&mut s.events)).unwrap_or_default()
+    state().try_lock().map(|mut s| std::mem::take(&mut s.events)).unwrap_or_default()
 }
 
 /// Opens the Program window in the on-air process (starting the process if needed).
@@ -556,6 +609,11 @@ fn sync_music() {
 const ONAIR_MEMORY_BUDGET_MB: u32 = 6 * 1024;
 
 pub fn supervise(compositor: &Compositor) {
+    // Runs on the UI thread. If a mirror thread holds the lock (writing to a slow on-air
+    // process), skip this tick instead of freezing the studio; the next tick tries again.
+    if state().try_lock().is_err() {
+        return;
+    }
     sync_music();
     report_and_budget();
     // Frames through shared memory only while the on-air process can't draw Program itself.
@@ -583,7 +641,8 @@ pub fn supervise(compositor: &Compositor) {
         if last_heard.is_some_and(|t| t.elapsed() >= HUNG_AFTER) {
             log::warn!("the on-air process stopped answering; restarting it");
             if let Some(pid) = pid {
-                kill(pid);
+                // taskkill waits; never on the UI thread.
+                std::thread::spawn(move || kill(pid));
             }
             if let Ok(mut s) = state().lock() {
                 s.link = None;
@@ -599,6 +658,23 @@ pub fn supervise(compositor: &Compositor) {
     if state().lock().map(|s| s.next_try.is_some_and(|t| now < t)).unwrap_or(true) {
         return;
     }
+    // Starting / reconnecting the on-air process can wait seconds (process start up to 10 s,
+    // connect 2 s, hello 3 s); one background attempt at a time, never on the UI thread.
+    static RECONNECTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RECONNECTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("onair-reconnect".into()).spawn(move || {
+        reconnect_now(now);
+        RECONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        RECONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// One reconnect attempt (background thread; see `supervise`).
+fn reconnect_now(now: Instant) {
     match connect_or_spawn() {
         Ok(()) => {
             let (resend, output) = state().lock().ok().map(|mut s| {
@@ -660,7 +736,7 @@ fn report_and_budget() {
             let pid = link.pid;
             drop(s);
             log::warn!("supervisor: on-air process over its memory budget; restarting it");
-            kill(pid);
+            std::thread::spawn(move || kill(pid));
             if let Ok(mut s) = state().lock() {
                 s.link = None;
                 s.last_error = Some("the on-air process used too much memory and was restarted".into());

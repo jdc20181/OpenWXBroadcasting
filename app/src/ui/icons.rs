@@ -116,6 +116,14 @@ impl AssetSource for AppAssets {
         if let Some((_, bytes)) = BRAND_IMAGES.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
+        // Sample pictures of the Map layers panel.
+        if let Some(key) = path.strip_prefix("layers/").and_then(|p| p.strip_suffix(".jpg")) {
+            return Ok(super::layer_pictures::get(key).map(Cow::Borrowed));
+        }
+        // Sample pictures of the More themes panel.
+        if let Some(key) = path.strip_prefix("themes/").and_then(|p| p.strip_suffix(".jpg")) {
+            return Ok(super::theme_pictures::get(key).map(Cow::Borrowed));
+        }
         gpui_kit::assets::Assets.load(path)
     }
 

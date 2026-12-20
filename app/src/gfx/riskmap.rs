@@ -50,6 +50,94 @@ pub const ARRIVAL_COLORS: [&str; 3] = ["#2F6FDE", "#3FBF6F", "#F2C531"];
 /// Counties where the model shows little to none.
 pub const ARRIVAL_NONE: &str = "#DADDE2";
 
+// ---- Hand painting: correct or shade in counties by hand in Graphics Studio ------------------
+//
+// A county map layer's spec can end in `|paint=<lon>,<lat>=<#hex>;…`: those counties (keyed by
+// their centre) are filled with the painted colour instead of the data's. Stored in the graphic,
+// so a correction stays in saves, exports and on air.
+
+/// The spec without its painting, and the painted (centre, colour) pairs.
+pub fn split_paint(spec: &str) -> (&str, Vec<((f64, f64), String)>) {
+    let Some((base, rest)) = spec.split_once("|paint=") else { return (spec, Vec::new()) };
+    let paints = rest
+        .split(';')
+        .filter_map(|entry| {
+            let (at, color) = entry.split_once('=')?;
+            let (lon, lat) = at.split_once(',')?;
+            Some(((lon.trim().parse().ok()?, lat.trim().parse().ok()?), color.trim().to_string()))
+        })
+        .collect();
+    (base, paints)
+}
+
+/// The spec with `centre` painted `color` (None: back to the data).
+pub fn set_paint(spec: &str, centre: (f64, f64), color: Option<&str>) -> String {
+    let (base, mut paints) = split_paint(spec);
+    paints.retain(|(c, _)| !same_centre(*c, centre));
+    if let Some(color) = color {
+        paints.push((centre, color.to_string()));
+    }
+    join_paint(base, &paints)
+}
+
+/// The spec with every painted county back to the data.
+pub fn clear_paint(spec: &str) -> String {
+    split_paint(spec).0.to_string()
+}
+
+fn join_paint(base: &str, paints: &[((f64, f64), String)]) -> String {
+    if paints.is_empty() {
+        return base.to_string();
+    }
+    let list: Vec<String> = paints.iter().map(|((lon, lat), c)| format!("{lon:.3},{lat:.3}={c}")).collect();
+    format!("{base}|paint={}", list.join(";"))
+}
+
+fn same_centre(a: (f64, f64), b: (f64, f64)) -> bool {
+    (a.0 - b.0).abs() < 0.002 && (a.1 - b.1).abs() < 0.002
+}
+
+/// Colours offered for painting this map, with their legend names.
+pub fn paint_palette(spec: &str) -> Vec<(&'static str, &'static str)> {
+    let base = split_paint(spec).0.trim();
+    if base.starts_with("arrival") {
+        vec![(ARRIVAL_COLORS[0], "Early window"), (ARRIVAL_COLORS[1], "Middle window"), (ARRIVAL_COLORS[2], "Late window"), (ARRIVAL_NONE, "Little to none")]
+    } else if base.starts_with("timing") {
+        vec![(TIMING_COLORS[0], "First hour"), (TIMING_COLORS[1], "Second hour"), (TIMING_COLORS[2], "Third hour"), ("#8A8F98", "None")]
+    } else {
+        // SPC's categorical colours, then none.
+        vec![("#C1E9C1", "Thunder"), ("#66A366", "Marginal"), ("#FFE066", "Slight"), ("#FFA366", "Enhanced"), ("#E06666", "Moderate"), ("#EE99EE", "High"), ("#8A8F98", "None")]
+    }
+}
+
+/// Whether hand painting works on this map (the catalog and winter maps draw their own).
+pub fn paintable(spec: &str) -> bool {
+    let base = split_paint(spec).0.trim();
+    !(base.starts_with("set:") || base.starts_with("winter:") || base.is_empty())
+}
+
+/// The centre of the county under (`x`, `y`) in a `w` x `h` map layer (layer pixels).
+pub fn county_at(spec: &str, w: f32, h: f32, x: f32, y: f32) -> Option<(f64, f64)> {
+    let base = split_paint(spec).0;
+    let snap = store().read().ok().and_then(|s| s.clone());
+    let home = snap.as_ref().map(|s| s.home).unwrap_or((38.39, -86.93));
+    let region = region(home, base.trim().starts_with("wsw").then_some("18"))?;
+    let (west, south, east, north) = region.bbox;
+    let k = ((south + north) / 2.0).to_radians().cos();
+    let (gw, gh) = ((east - west) * k, north - south);
+    let pad = 0.04;
+    let scale = ((w as f64 * (1.0 - 2.0 * pad)) / gw).min((h as f64 * (1.0 - 2.0 * pad)) / gh);
+    let ox = (w as f64 - gw * scale) / 2.0;
+    let oy = (h as f64 - gh * scale) / 2.0;
+    let lon = west + (x as f64 - ox) / (k * scale);
+    let lat = north - (y as f64 - oy) / scale;
+    region
+        .counties
+        .iter()
+        .find(|(rings, _)| rings.iter().filter(|r| inside(r, lon, lat)).count() % 2 == 1)
+        .map(|(_, centre)| *centre)
+}
+
 /// "7A" / "12P" (or "07:00" on a 24-hour clock).
 fn hour_label(t: chrono::DateTime<chrono::Local>, h24: bool) -> String {
     use chrono::Timelike;
@@ -72,6 +160,37 @@ fn bin_arrivals(times: &[Option<i64>]) -> Option<(i64, i64, i64, Vec<Option<u8>>
     Some((lo, hi, step, county))
 }
 
+/// Points checked across a county (degrees from its centre, lat / lon): the centre and eight
+/// around it, about 10-13 km out (a county is roughly 30-40 km across here).
+const ARRIVAL_PROBES: [(f64, f64); 9] = [(0.0, 0.0), (0.1, 0.0), (-0.1, 0.0), (0.0, 0.13), (0.0, -0.13), (0.07, 0.09), (0.07, -0.09), (-0.07, 0.09), (-0.07, -0.09)];
+
+/// A county the model misses while at least 4 of its 5 nearest neighbours (within ~70 km) have
+/// an arrival is a gap in a coarse grid, not a real dry spot: give it the latest of theirs (the
+/// cautious time). Only holes are filled; the edge of the snow stays where the model puts it.
+fn fill_arrival_holes(centres: &[(f64, f64)], times: &mut [Option<i64>]) {
+    let before = times.to_vec();
+    for (i, &(lon, lat)) in centres.iter().enumerate() {
+        if before[i].is_some() {
+            continue;
+        }
+        let k = lat.to_radians().cos();
+        let mut near: Vec<(f64, Option<i64>)> = centres
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(j, &(x, y))| ((((x - lon) * k).powi(2) + (y - lat).powi(2)).sqrt(), before[j]))
+            .filter(|(d, _)| *d < 0.65)
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        near.truncate(5);
+        let with: Vec<i64> = near.iter().filter_map(|(_, t)| *t).collect();
+        // Five neighbours near enough (a county on the map's edge has fewer) and 4+ of them wet.
+        if near.len() == 5 && with.len() >= 4 {
+            times[i] = with.iter().max().copied();
+        }
+    }
+}
+
 /// Bin each county's first arrival into three windows from the first model loop (HRRR, then
 /// NBM, then GFS) that covers home and shows it.
 fn compute_arrival(data: &WxSnapshot, home: (f64, f64), snow: bool, h24: bool) -> Option<Arrival> {
@@ -84,7 +203,16 @@ fn compute_arrival(data: &WxSnapshot, home: (f64, f64), snow: bool, h24: bool) -
     for source in [Source::Hrrr, Source::Nbm, Source::Gfs] {
         let Some(model) = data.model(source).filter(|m| m.region.covers(view)) else { continue };
         first_covering.get_or_insert(source.label());
-        let times: Vec<Option<i64>> = region.counties.iter().map(|(_, (lon, lat))| model.first_arrival(*lat, *lon, now - 1800, snow, 0.01)).collect();
+        // Counties inside the snow were left unshaded. One point per county (its centre)
+        // can fall between a coarse model's (GFS ~25 km) cells with snow: check points across
+        // the county and take the earliest, then fill a lone hole whose neighbours all have it.
+        let mut times: Vec<Option<i64>> = region
+            .counties
+            .iter()
+            .map(|(_, (lon, lat))| ARRIVAL_PROBES.iter().filter_map(|(dlat, dlon)| model.first_arrival(lat + dlat, lon + dlon, now - 1800, snow, 0.01)).min())
+            .collect();
+        let centres: Vec<(f64, f64)> = region.counties.iter().map(|(_, c)| *c).collect();
+        fill_arrival_holes(&centres, &mut times);
         let Some((lo, hi, step, county)) = bin_arrivals(&times) else { continue };
         let local = |t: i64| chrono::Local.timestamp_opt(t, 0).single();
         let first_day = local(lo).map(|t| t.date_naive());
@@ -456,6 +584,8 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
         c.set_alpha((c.alpha() * a * opacity).clamp(0.0, 1.0));
         c
     };
+    // Hand-painted counties (corrections) are drawn over the data's colour.
+    let (spec, paints) = split_paint(spec);
     // Catalog sets (gfx::sets) draw their own maps.
     if spec.trim().starts_with("set:") && crate::gfx::sets::draw_map(pm, glyphs, local, mask, w, h, spec.trim(), opacity, font) {
         return;
@@ -563,6 +693,7 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
         } else {
             color_at(areas, *clon, *clat).unwrap_or(none)
         };
+        let fill = paints.iter().find(|(c, _)| same_centre(*c, (*clon, *clat))).and_then(|(_, hex)| parse_hex(hex)).unwrap_or(fill);
         shaded |= fill != none;
         pm.fill_path(&path, &paint(alpha(fill, 1.0)), FillRule::EvenOdd, local, mask);
         let mut s = Stroke::default();
@@ -735,6 +866,36 @@ pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, local: Transform, mask: Op
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arrival_holes_fill_but_edges_stay() {
+        // A 3 x 3 block of counties ~0.4° apart; the middle one missed by the model.
+        let mut centres = Vec::new();
+        for r in 0..3 {
+            for c in 0..3 {
+                centres.push((-87.0 + c as f64 * 0.4, 38.0 + r as f64 * 0.4));
+            }
+        }
+        let mut times: Vec<Option<i64>> = (0..9).map(|i| if i == 4 { None } else { Some(1000 + i as i64) }).collect();
+        super::fill_arrival_holes(&centres, &mut times);
+        assert!(times[4].is_some_and(|t| t >= 1007), "a lone hole takes the latest neighbouring time");
+        // The east column dry: an edge, so nothing there is filled.
+        let mut times: Vec<Option<i64>> = (0..9).map(|i| if i % 3 == 2 { None } else { Some(1000) }).collect();
+        super::fill_arrival_holes(&centres, &mut times);
+        assert!(times[2].is_none() && times[5].is_none() && times[8].is_none());
+    }
+
+    #[test]
+    fn paint_round_trips() {
+        let spec = super::set_paint("arrival:snow", (-86.931, 38.402), Some("#3FBF6F"));
+        let spec = super::set_paint(&spec, (-87.1, 38.2), Some("#DADDE2"));
+        let (base, paints) = super::split_paint(&spec);
+        assert_eq!(base, "arrival:snow");
+        assert_eq!(paints.len(), 2);
+        let spec = super::set_paint(&spec, (-86.931, 38.402), None);
+        assert_eq!(super::split_paint(&spec).1.len(), 1);
+        assert_eq!(super::clear_paint(&spec), "arrival:snow");
+    }
+
     #[test]
     fn arrival_windows_bin_whole_hours() {
         let h = 3600;

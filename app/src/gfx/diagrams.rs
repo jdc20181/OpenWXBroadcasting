@@ -9,6 +9,17 @@ use super::text::{draw_line, measure, GlyphCache, TextStyle, Weight};
 /// Every diagram, for the Graphics Studio picker: (key, label).
 pub const DIAGRAMS: &[(&str, &str)] = &[
     ("supercell", "Supercell and tornado"),
+    // CWXB-117: animated 3D clouds and storms (engine3d::clouds).
+    ("storm3d_cumulus", "3D: fair-weather clouds building"),
+    ("storm3d_supercell", "3D: supercell growing (tower, anvil, rain, lightning)"),
+    ("storm3d_rain", "3D: storm with a rain shaft"),
+    ("storm3d_snow", "3D: snow squall"),
+    // CWXB-118: AR-style 3D objects for explainers (engine3d::objects).
+    ("object3d_house", "3D object: house"),
+    ("object3d_car", "3D object: car"),
+    ("object3d_tree", "3D object: tree"),
+    ("object3d_pole", "3D object: power pole"),
+    ("object3d_flood", "3D: floodwater rising around a house and car"),
     ("tornado_lifecycle", "Tornado life cycle"),
     ("rfd", "Rear-flank downdraft and hook"),
     ("tornado_vs_straight", "Tornado vs straight-line wind"),
@@ -299,6 +310,14 @@ impl Canvas<'_> {
 /// Draw diagram `name` into the layer box at animation time `time`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(pm: &mut Pixmap, glyphs: &mut GlyphCache, tf: Transform, mask: Option<&Mask>, w: f32, h: f32, name: &str, time: f32, opacity: f32, font: &str) {
+    if let Some(kind) = crate::engine3d::clouds::StormKind::from_name(name) {
+        crate::engine3d::clouds::draw(pm, tf, mask, w, h, kind, time, opacity);
+        return;
+    }
+    if crate::engine3d::objects::is_object(name) {
+        crate::engine3d::objects::draw(pm, tf, mask, w, h, name, time, opacity);
+        return;
+    }
     #[allow(non_snake_case)]
     let (SKY, GROUND, CLOUD, DARK, WARM, COLD, YELLOW, WATER, WHITE, RED, GREEN) = (
         col(36, 64, 104),

@@ -169,6 +169,44 @@ impl Show {
         true
     }
 
+    /// Save for YouTube (CWXB-197): a video title from the show's name, the station and the date
+    /// ("Morning Weather · OpenWX · Tue Dec 15, 2026"), within YouTube's 100 characters.
+    pub fn youtube_title(&self, station: &str, date: chrono::NaiveDate) -> String {
+        let name = if self.name.trim().is_empty() { "Weather Update" } else { self.name.trim() };
+        let mut parts = vec![name.to_string()];
+        if !station.trim().is_empty() && !name.contains(station.trim()) {
+            parts.push(station.trim().to_string());
+        }
+        parts.push(date.format("%a %b %-d, %Y").to_string());
+        let title: String = parts.join(" · ").replace(['<', '>'], "");
+        title.chars().take(100).collect()
+    }
+
+    /// Save for YouTube (CWXB-197): a description with a line about the show, what is in it,
+    /// the chapters (when there are enough for YouTube) and the place and station.
+    pub fn youtube_description(&self, station: &str, place: &str, date: chrono::NaiveDate) -> String {
+        let mut out = Vec::new();
+        let who = if station.trim().is_empty() { "Your local weather".to_string() } else { station.trim().to_string() };
+        let at = if place.trim().is_empty() { String::new() } else { format!(" for {}", place.trim()) };
+        out.push(format!("{who} weather update{at}, {}.", date.format("%A, %B %-d, %Y")));
+        let (chapters, _) = self.youtube_chapters(10.0);
+        if chapters.len() >= 3 {
+            out.push(String::new());
+            out.push("Chapters:".into());
+            out.extend(chapters);
+        } else {
+            let topics: Vec<&str> = self.scenes.iter().map(|s| s.title.trim()).filter(|t| !t.is_empty()).collect();
+            if !topics.is_empty() {
+                out.push(String::new());
+                out.push(format!("In this update: {}.", topics.join(", ")));
+            }
+        }
+        out.push(String::new());
+        out.push("Forecast data: NOAA / National Weather Service.".into());
+        // YouTube's limit is 5,000 characters and no angle brackets.
+        out.join("\n").replace(['<', '>'], "").chars().take(5000).collect()
+    }
+
     /// YouTube chapters from the rundown (CWXB-199): "0:00 Radar", "1:12 7-Day Forecast"...
     /// Times add up each scene's planned length. YouTube wants the first chapter at 0:00, at least
     /// three chapters and each one 10 seconds or longer, so a shorter scene (an open, a bumper)
@@ -230,6 +268,19 @@ mod chapter_tests {
         assert_eq!(ch, ["0:00 Radar", "0:35 7-Day Forecast", "1:51 Sign-Off"]);
         show.scenes[2].duration = 0.0;
         assert_eq!(show.youtube_chapters(10.0).1, 1);
+    }
+
+    #[test]
+    fn youtube_title_and_description() {
+        let mut show = Show::new("Morning Weather");
+        show.scenes = vec![scene("Radar", 30.0), scene("7-Day Forecast", 72.0), scene("Sign-Off", 12.0)];
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        assert_eq!(show.youtube_title("Station 9", date), "Morning Weather · Station 9 · Tue Dec 15, 2026");
+        let d = show.youtube_description("Station 9", "Jasper, IN", date);
+        assert!(d.starts_with("Station 9 weather update for Jasper, IN, Tuesday, December 15, 2026."));
+        assert!(d.contains("Chapters:\n0:00 Radar\n0:30 7-Day Forecast"));
+        show.scenes.truncate(1);
+        assert!(show.youtube_description("", "", date).contains("In this update: Radar."));
     }
 
     #[test]

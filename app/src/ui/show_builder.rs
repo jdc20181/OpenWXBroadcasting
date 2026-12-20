@@ -20,19 +20,8 @@ use crate::{
     },
 };
 
-// CC0 provenance and original downloads are listed in docs/SHOW-AUDIO-SOURCES.md.
-const WEATHER_MUSIC: [(&str, &str, &str, &[u8]); 5] = [
-    ("Mellow Cafe Vibe", "Guitar, upright bass and brushes", "Mellow Cafe Vibe - John Bartmann.mp3",
-        include_bytes!("../../assets/music/Mellow Cafe Vibe - John Bartmann.mp3")),
-    ("Busted Guitar 2", "Relaxed electric jazz guitar", "Busted Guitar 2 - HoliznaCC0.mp3",
-        include_bytes!("../../assets/music/Busted Guitar 2 - HoliznaCC0.mp3")),
-    ("Bossa Nova", "Light retro bossa", "Bossa Nova - Joth.mp3",
-        include_bytes!("../../assets/music/Bossa Nova - Joth.mp3")),
-    ("Moil", "Slow Rhodes and baritone sax", "Moil - Ruskerdax.mp3",
-        include_bytes!("../../assets/music/Moil - Ruskerdax.mp3")),
-    ("Catchy Swing", "Brighter sax, bass and drums", "Catchy Swing - Doge.mp3",
-        include_bytes!("../../assets/music/Catchy Swing - Doge.mp3")),
-];
+// The built-in "Weather music" tracks live in the music catalog (audio_catalog::builtin); CC0
+// provenance and original downloads are listed in docs/SHOW-AUDIO-SOURCES.md.
 
 /// A rundown row being dragged to a new position.
 #[derive(Clone)]
@@ -81,6 +70,8 @@ pub struct ShowBuilder {
     music_page: usize,
     music_importing: bool,
     music_search: Entity<InputState>,
+    /// The music catalog (same browser as Media > Music) in the music panel.
+    music_browser: Entity<crate::ui::music_browser::MusicBrowser>,
     picking_graphic: bool,
     syncing: bool,
     show_name: Entity<InputState>,
@@ -155,7 +146,7 @@ impl ShowBuilder {
         let show_name = cx.new(|cx| InputState::new(window, cx).placeholder("Show name").default_value(name));
         let scene_title = cx.new(|cx| InputState::new(window, cx).placeholder("Scene title"));
         let scene_notes = cx.new(|cx| InputState::new(window, cx).placeholder("Talking points / notes"));
-        let music_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search tracks, dates or bundles"));
+        let music_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search your imported music"));
         let caption = cx.new(|cx| InputState::new(window, cx).placeholder("Caption text"));
         let sched_time = cx.new(|cx| InputState::new(window, cx).placeholder("Time, e.g. 17:58"));
         let sched_arg = cx.new(|cx| InputState::new(window, cx).placeholder("Scene number / graphic name"));
@@ -170,6 +161,13 @@ impl ShowBuilder {
                 }
             }),
         ];
+        let music_browser = cx.new(|cx| crate::ui::music_browser::MusicBrowser::new(true, window, cx));
+        subscriptions.push(cx.subscribe(&music_browser, |this, _, e: &crate::ui::music_browser::MusicPicked, cx| {
+            if let Some(track) = crate::audio_catalog::tracks().get(e.0) {
+                crate::audio_catalog::stop_preview();
+                this.attach_imported_soundtrack(track.copy_to_media(), cx);
+            }
+        }));
         subscriptions.push(cx.subscribe_in(&show_name, window, |this, state, e: &InputEvent, _, cx| {
             if matches!(e, InputEvent::Change) && !this.syncing {
                 let v = state.read(cx).value().to_string();
@@ -201,6 +199,7 @@ impl ShowBuilder {
             music_page: 0,
             music_importing: false,
             music_search,
+            music_browser,
             picking_graphic: false,
             syncing: false,
             show_name,
@@ -345,14 +344,9 @@ impl ShowBuilder {
         cx.notify();
     }
 
+    /// Music imported into the Media folder (the bundled catalog is the music browser above it).
     fn library_music(&self, cx: &mut Context<Self>) -> Div {
-        const PAGE_SIZE: usize = 20;
         let query = self.music_search.read(cx).value().trim().to_lowercase();
-        let mut bundled = crate::audio_catalog::tracks().iter().filter(|track| {
-            track.title.to_lowercase().contains(&query) || track.bundle().contains(&query)
-        }).skip(self.music_page * PAGE_SIZE);
-        let bundled_page: Vec<_> = bundled.by_ref().take(PAGE_SIZE).collect();
-        let bundled_has_more = bundled.next().is_some();
         let mut results = self.app.read(cx).media.iter()
             .filter(|m| library::is_audio(std::path::Path::new(&m.name))
                 && m.name.replace('_', " ").to_lowercase().contains(&query))
@@ -360,44 +354,88 @@ impl ShowBuilder {
         let visible: Vec<_> = results.by_ref().take(20).collect();
         let more = results.next().is_some();
         col().gap(px(5.))
-            .child(Input::new(&self.music_search))
-            .child(label("Bundled Abstraction loops · CC0"))
-            .when(bundled_page.is_empty(), |d| d.child(muted("No matching bundled loops.")))
-            .child(div().id("bundled-music-results").max_h(px(200.)).overflow_y_scroll().child(
-                col().gap(px(3.)).children(bundled_page.into_iter().enumerate().map(|(i, track)| {
-                    row().flex_wrap().gap(px(6.))
-                        .child(button_small(("bundled-loop", i), track.title.clone()).on_click(cx.listener(move |this, _, _, cx| {
-                            this.attach_imported_soundtrack(track.copy_to_media(), cx);
-                        })))
-                        .child(muted(track.bundle().to_string()))
-                }).collect::<Vec<_>>()),
-            ))
-            .when(self.music_page > 0 || bundled_has_more, |d| d.child(row().flex_wrap().gap(px(6.))
-                .when(self.music_page > 0, |r| r.child(button_small("bundled-prev", "Previous").on_click(cx.listener(|this, _, _, cx| {
-                    this.music_page = this.music_page.saturating_sub(1);
-                    cx.notify();
-                }))))
-                .child(muted(format!("Page {}", self.music_page + 1)))
-                .when(bundled_has_more, |r| r.child(button_small("bundled-next", "Next").on_click(cx.listener(|this, _, _, cx| {
-                    this.music_page += 1;
-                    cx.notify();
-                }))))))
             .child(row().flex_wrap().gap(px(6.))
-                .child(label("Local music library"))
+                .child(label("Your imported music"))
                 .child(button_small("import-music-library", if self.music_importing { "Importing…" } else { "Import tracks…" })
                     .on_click(cx.listener(|this, _, _, cx| this.import_music_library(cx)))))
+            .child(Input::new(&self.music_search))
             .when(visible.is_empty(), |d| d.child(muted("No matching audio files in Media.")))
-            .child(div().id("music-search-results").max_h(px(200.)).overflow_y_scroll().child(
-                col().gap(px(3.)).children(visible.into_iter().enumerate().map(|(i, name)| {
-                    button_small(("library-music", i), name.replace('_', " ")).on_click(cx.listener(move |this, _, _, cx| {
-                        this.music_catalog_open = false;
-                        this.set_soundtrack(Some(name.clone()), cx);
-                        this.bed_picker = false;
-                        cx.notify();
-                    }))
-                }).collect::<Vec<_>>()),
-            ))
+            .child(col().gap(px(1.)).children(visible.into_iter().enumerate().map(|(i, name)| {
+                track_row(("library-music", i), name.replace('_', " "), String::new()).on_click(cx.listener(move |this, _, _, cx| {
+                    this.music_catalog_open = false;
+                    this.set_soundtrack(Some(name.clone()), cx);
+                    this.bed_picker = false;
+                    cx.notify();
+                }))
+            }).collect::<Vec<_>>()))
             .when(more, |d| d.child(muted("Showing the first 20 matches. Type a title or artist to narrow the list.")))
+    }
+
+    /// The music list as a side panel on the right, over the preview and rundown instead of
+    /// pushing them down. Used for both the show soundtrack (Music tab > Weather music) and a
+    /// scene's soundtrack (Scene tab).
+    fn music_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let for_show = self.ribbon == RibbonTab::Music && self.bed_picker;
+        let for_scene = self.ribbon == RibbonTab::Scene && self.music_catalog_open;
+        if !for_show && !for_scene {
+            return None;
+        }
+        let title = if for_show { "Show soundtrack".to_string() } else {
+            let state = self.app.read(cx);
+            self.selected.and_then(|i| state.show.scenes.get(i)).map(|s| format!("Soundtrack for \u{201C}{}\u{201D}", s.title)).unwrap_or_else(|| "Scene soundtrack".into())
+        };
+        Some(
+            div()
+                .id("music-side-panel")
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(px(480.))
+                .flex()
+                .flex_col()
+                .bg(c(PANEL))
+                .border_l_1()
+                .border_color(c(BORDER))
+                .shadow_lg()
+                .occlude()
+                .child(
+                    row()
+                        .flex_shrink_0()
+                        .justify_between()
+                        .items_center()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(c(BORDER))
+                        .child(div().min_w_0().truncate().text_size(px(13.)).text_color(c(TEXT)).child(title))
+                        .child(
+                            div()
+                                .id("music-panel-close")
+                                .flex_shrink_0()
+                                .p(px(3.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c(PANEL_2)))
+                                .child(crate::ui::icons::ri("close-line", 16., MUTED))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bed_picker = false;
+                                    this.music_catalog_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("music-side-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(10.))
+                        .child(col().gap(px(12.)).child(self.music_browser.clone()).child(self.library_music(cx))),
+                )
+                .into_any_element(),
+        )
     }
 
     fn select(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -435,6 +473,7 @@ impl ShowBuilder {
         if [&self.show_name, &self.scene_title, &self.scene_notes, &self.music_search,
             &self.caption, &self.sched_time, &self.sched_arg].into_iter()
             .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+            || self.music_browser.read(cx).search_focused(window, cx)
         {
             return;
         }
@@ -1132,18 +1171,6 @@ impl ShowBuilder {
                                 .when(scene.soundtrack.is_some(), |d| d.child(button_small("scene-soundtrack-clear", "Remove").on_click(cx.listener(|this, _, _, cx| {
                                     this.edit_scene(cx, |scene| scene.soundtrack = None);
                                 })))))
-                            .when(self.music_catalog_open, |d| d.child(
-                                col().gap(px(5.))
-                                    .child(muted("CC0 instrumental music"))
-                                    .children(WEATHER_MUSIC.into_iter().enumerate().map(|(i, (title, description, filename, bytes))| {
-                                        row().flex_wrap().gap(px(6.))
-                                            .child(button_small(("catalog-track", i), title).on_click(cx.listener(move |this, _, _, cx| {
-                                                this.attach_imported_soundtrack(library::import_builtin_track(filename, bytes), cx);
-                                            })))
-                                            .child(muted(description))
-                                    }).collect::<Vec<_>>())
-                                    .child(self.library_music(cx)),
-                            ))
                             .child(muted(scene.soundtrack.clone().unwrap_or_else(|| "Use the graphic or clip’s own audio when available".into())))
                             .child(muted("A scene soundtrack replaces the scene’s own audio and plays once when taken. It also silences the show soundtrack while it plays. Save the show to keep it."))
                             .child(muted("Notes"))
@@ -1547,6 +1574,27 @@ impl ShowBuilder {
                             cx.notify();
                         });
                     })))
+                    // CWXB-197 Save for YouTube: title and description to paste, and YouTube's own
+                    // upload page (no sign-in or upload from the app).
+                    .child(rbig("yt-title", "text", "Copy title", false).on_click(cx.listener(|this, _, _, cx| {
+                        let (title, _) = {
+                            let s = this.app.read(cx);
+                            (s.show.youtube_title(&s.settings.station_name, chrono::Local::now().date_naive()), ())
+                        };
+                        cx.write_to_clipboard(ClipboardItem::new_string(title));
+                        this.app.update(cx, |s, cx| { s.toast(ToastKind::Info, "Video title copied"); cx.notify(); });
+                    })))
+                    .child(rbig("yt-desc", "list-check", "Copy description", false).on_click(cx.listener(|this, _, _, cx| {
+                        let text = {
+                            let s = this.app.read(cx);
+                            s.show.youtube_description(&s.settings.station_name, &s.settings.home_label, chrono::Local::now().date_naive())
+                        };
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        this.app.update(cx, |s, cx| { s.toast(ToastKind::Info, "Video description copied (with chapters when the show has 3 or more)"); cx.notify(); });
+                    })))
+                    .child(rbig("yt-upload", "send-plane-line", "Open YouTube upload", false).on_click(|_, _, _| {
+                        let _ = open::that("https://www.youtube.com/upload");
+                    }))
                     .child(rbig("open-exports", "stack-line", "Open Exports folder", false).on_click(|_, _, _| {
                         let _ = open::that(crate::config::LibraryPaths::get().exports);
                     }))).into_any_element(),
@@ -1583,17 +1631,6 @@ impl ShowBuilder {
                         this.load_show(show.clone(), window, cx);
                     }))
             }).collect::<Vec<_>>()).into_any_element())
-        } else if tab == RibbonTab::Music && self.bed_picker {
-            Some(col().gap(px(5.))
-                .child(muted("CC0 instrumental music"))
-                .children(WEATHER_MUSIC.into_iter().enumerate().map(|(i, (title, description, filename, bytes))| {
-                    row().gap(px(6.))
-                        .child(button_small(("bed-track", i), title).on_click(cx.listener(move |this, _, _, cx| {
-                            this.attach_imported_soundtrack(library::import_builtin_track(filename, bytes), cx);
-                        })))
-                        .child(muted(description))
-                }).collect::<Vec<_>>())
-                .child(self.library_music(cx)).into_any_element())
         } else {
             None
         };
@@ -1604,7 +1641,7 @@ impl ShowBuilder {
             .w_full()
             .flex_shrink_0()
             .child(div().flex().items_end().w_full().px(px(6.)).bg(c(BG)).border_b_1().border_color(c(BORDER)).children(tabs))
-            .child(div().id("show-ribbon-body").w_full().h(px(84.)).flex().pt(px(3.)).bg(c(PANEL)).border_b_1().border_color(c(BORDER)).overflow_x_scroll().children(groups))
+            .child(div().id("show-ribbon-body").w_full().flex().flex_wrap().pt(px(2.)).bg(c(PANEL)).border_b_1().border_color(c(BORDER)).children(groups))
             .when_some(dropdown, |d, dd| d.child(div().id("show-ribbon-drop").w_full().max_h(px(320.)).overflow_y_scroll().p(px(10.)).bg(c(PANEL_2)).border_b_1().border_color(c(BORDER)).child(dd)))
             .into_any_element()
     }
@@ -1784,7 +1821,7 @@ impl ShowBuilder {
                     .when(!cam.ptz.is_empty(), |d| d.child(row().flex_wrap().gap(px(2.)).children(ptz_buttons)))
                     .child(button_small(("timelapse", i), "Time-lapse (24 h)").on_click(cx.listener(move |this, _, _, cx| {
                         let n = name.clone();
-                        let task = cx.background_executor().spawn(async move { crate::travel::timelapse(&n, 24) });
+                        let task = cx.background_executor().spawn(async move { crate::isolation::guard::draw_result("the travel timelapse", || crate::travel::timelapse(&n, 24)) });
                         cx.spawn(async move |this, cx| {
                             let result = task.await;
                             let _ = this.update(cx, |this, cx| {
@@ -1998,14 +2035,34 @@ impl Render for ShowBuilder {
         let ribbon = self.ribbon(cx);
         let (rundown, timeline) = self.rundown(cx);
         let program = self.program_panel(timeline, cx);
+        let music = self.music_panel(cx);
         col()
             .size_full()
             .bg(c(BG))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .child(ribbon)
-            .child(row().flex_1().min_h_0().items_start().child(program).child(rundown))
+            .child(row().relative().flex_1().min_h_0().items_start().child(program).child(rundown).children(music))
     }
+}
+
+/// One track in the music side panel: the title on the left (cut with "…" when long), a short
+/// note on the right.
+fn track_row(id: impl Into<ElementId>, title: String, note: String) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(8.))
+        .py(px(5.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(|s| s.bg(c(PANEL_2)))
+        .child(crate::ui::icons::ri("play-line", 13., MUTED))
+        .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(c(TEXT)).child(title))
+        .when(!note.is_empty(), |d| d.child(div().flex_shrink_0().max_w(px(150.)).truncate().text_size(px(11.)).text_color(c(MUTED)).child(note)))
 }
 
 /// Small picture of a map scene, captured from the Map bus when the scene is added or replaced.

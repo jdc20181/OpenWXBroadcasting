@@ -405,6 +405,13 @@ pub fn winter_map(map: &crate::winter::WinterMap) -> GraphicDoc {
     if map.kind.with_ice() {
         rows.push(crate::winter::Band { label: "Ice (pink stripes)".into(), color: crate::winter::ICE_HATCH.into(), min: 0.0 });
     }
+    // CWXB-56: each labelled hand-drawn zone ("Flakes possible") gets its own legend row, once
+    // per label, so the legend builds itself as the forecaster draws.
+    for zone in map.zones.iter().filter(|z| !z.open && !z.label.trim().is_empty() && z.shape != "arrow") {
+        if !rows.iter().any(|r| r.label.eq_ignore_ascii_case(zone.label.trim())) {
+            rows.push(crate::winter::Band { label: zone.label.trim().to_string(), color: if zone.color.is_empty() { "#7FB2F0".into() } else { zone.color.clone() }, min: f32::INFINITY });
+        }
+    }
     let n = rows.len().max(1) as f32;
     let gap = 18.0;
     let top = ly + 122.0;

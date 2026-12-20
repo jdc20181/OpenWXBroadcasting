@@ -1506,6 +1506,76 @@ pub fn checkerboard(width: u32, height: u32) -> Pixmap {
 }
 
 #[cfg(test)]
+mod fault_isolation_tests {
+    use super::*;
+    use crate::gfx::model::{Fill, GraphicDoc, Layer};
+
+    /// CWXB-244 proof: a layer that faults on purpose, drawn on a background thread as the studio
+    /// draws its previews. The thread (and so the process) carries on, the faulting layer is left
+    /// out and the rest of the graphic still draws, also on the next frame.
+    #[test]
+    fn a_faulting_layer_leaves_the_rest_of_the_graphic_drawn() {
+        let mut doc = GraphicDoc::new("fault test", "Test", Some(Fill::solid("#000000")));
+        doc.layers.push(Layer::rect("red box", 0.0, 0.0, doc.width as f32, doc.height as f32, Fill::solid("#ff0000"), 0.0));
+        doc.layers.push(Layer::rect(crate::gfx::render::TEST_FAULT_LAYER, 0.0, 0.0, 100.0, 100.0, Fill::solid("#00ff00"), 0.0));
+        let drawn = std::thread::spawn(move || {
+            let settings = Settings::default();
+            let data = WxSnapshot::default();
+            let first = render_graphic(&doc, &settings, &data, crate::gfx::render::SETTLED, 192, 108, None);
+            let second = render_graphic(&doc, &settings, &data, crate::gfx::render::SETTLED, 192, 108, None);
+            (first, second)
+        })
+        .join();
+        let (first, second) = drawn.expect("the drawing thread must not die");
+        for pm in [first, second] {
+            let px = pm.pixel(96, 54).expect("pixel");
+            assert!(px.red() > 200 && px.green() < 40, "the red box still draws: {px:?}");
+            // The faulting layer (top-left green box) is left out.
+            let corner = pm.pixel(2, 2).expect("pixel");
+            assert!(corner.green() < 40, "the faulting layer is left out: {corner:?}");
+        }
+    }
+
+    /// CWXB-244 step 3 measurement (run by hand with --ignored --nocapture): what a preview costs
+    /// to draw in the studio, against what it would cost to send the same picture back from
+    /// another process (a shared-memory style copy of the pixels, and starting a process per job).
+    #[test]
+    #[ignore]
+    fn measure_preview_cost_in_process_vs_across_processes() {
+        let doc = crate::gfx::templates::winter_map(&crate::winter::WinterMap::default());
+        let settings = Settings::default();
+        let data = WxSnapshot::default();
+        let t = std::time::Instant::now();
+        let n = 5;
+        let mut pm = None;
+        for _ in 0..n {
+            pm = Some(render_graphic(&doc, &settings, &data, crate::gfx::render::SETTLED, 1280, 720, None));
+        }
+        let draw_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let pm = pm.expect("drawn");
+        // The pixels through a file mapping, as shm.rs does for program frames.
+        let path = std::env::temp_dir().join(format!("cwx-preview-cost-{}.bin", std::process::id()));
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            std::fs::write(&path, pm.data()).expect("write");
+            let back = std::fs::read(&path).expect("read");
+            assert_eq!(back.len(), pm.data().len());
+        }
+        let copy_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let _ = std::fs::remove_file(&path);
+        // Starting a process (a short-lived helper per preview, as the data and export jobs do).
+        let exe = if cfg!(windows) { "cmd" } else { "true" };
+        let args: &[&str] = if cfg!(windows) { &["/C", "exit"] } else { &[] };
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            let _ = std::process::Command::new(exe).args(args).status();
+        }
+        let spawn_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        println!("CWXB-244 preview cost: draw 1280x720 in the studio {draw_ms:.1} ms; send the picture back {copy_ms:.1} ms; start a process {spawn_ms:.1} ms");
+    }
+}
+
+#[cfg(test)]
 mod output_rate_tests {
     use super::*;
 

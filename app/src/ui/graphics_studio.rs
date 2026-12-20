@@ -32,8 +32,9 @@ use crate::{
     ui::{
         badge, button_danger, button_small, c, chip, col,
         frame_view::{fit_16_9, ImageSlot},
-        heading, label, muted, row, section, slider, swatch, toggle, BG, BORDER, CYAN, MUTED,
-        PANEL, PANEL_2, RAISED, RED, TEXT,
+        heading, label, muted, row, section, slider, swatch,
+        theme_browser::{ThemeBrowser, ThemeEvent},
+        toggle, BG, BORDER, CYAN, MUTED, PANEL, PANEL_2, RAISED, RED, TEXT,
     },
 };
 
@@ -81,11 +82,76 @@ fn gnav_btn(id: impl Into<ElementId>, icon: &'static str, text: impl Into<Shared
 /// Toolbar menus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GMenu {
-    Add,
     Preview,
     Export,
     Send,
 }
+
+/// Ribbon tabs of the editor: navigation lives in the
+/// ribbon, editing in the right side panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GTab {
+    Home,
+    Insert,
+    Layer,
+    Animate,
+    Data,
+    Output,
+}
+
+impl GTab {
+    const ALL: [GTab; 6] = [GTab::Home, GTab::Insert, GTab::Layer, GTab::Animate, GTab::Data, GTab::Output];
+
+    fn label(self) -> &'static str {
+        match self {
+            GTab::Home => "Home",
+            GTab::Insert => "Insert",
+            GTab::Layer => "Layer",
+            GTab::Animate => "Animate",
+            GTab::Data => "Data",
+            GTab::Output => "Output",
+        }
+    }
+}
+
+/// Everything the Insert tab can add: (group, id, icon, label, new layer).
+const INSERTS: &[(&str, &str, &str, &str, fn() -> Layer)] = &[
+    ("Text and shapes", "add-text", "text", "Text", || Layer::text("Text", 200.0, 200.0, 800.0, 120.0, "New text", "$display", 72.0, Weight::Bold, "$text", Align::Left)),
+    ("Text and shapes", "add-box", "shape-line", "Box", || Layer::rect("Box", 200.0, 200.0, 600.0, 300.0, Fill::solid("$secondary"), 12.0)),
+    ("Text and shapes", "add-plate", "shape-2-line", "Angled plate", || Layer::plate("Plate", 200.0, 200.0, 900.0, 110.0, Fill::linear("#FFFFFF", "#E3E9F2", 90.0), 0.18, false)),
+    ("Text and shapes", "add-ellipse", "checkbox-blank-circle-line", "Ellipse", || Layer::new("Ellipse", 300.0, 300.0, 300.0, 300.0, LayerKind::Ellipse { fill: Fill::solid("$primary"), stroke: None })),
+    // Live countdown text: {{until:date}} or {{until:date HH:MM}} (gfx::bind::dynamic).
+    ("Text and shapes", "add-countdown", "time-line", "Countdown", || {
+        use chrono::Datelike;
+        let today = chrono::Local::now().date_naive();
+        let year = if (today.month(), today.day()) > (12, 25) { today.year() + 1 } else { today.year() };
+        Layer::text("Countdown", 200.0, 200.0, 900.0, 140.0, &format!("{{{{until:{year}-12-25}}}} to Christmas"), "$display", 80.0, Weight::Bold, "$text", Align::Left)
+    }),
+    ("Text and shapes", "add-line", "subtract-line", "Line", || Layer::new("Line", 200.0, 500.0, 600.0, 40.0, LayerKind::Line { color: "$primary".into(), width: 8.0, arrow: false })),
+    ("Weather", "add-icon", "sun-cloudy-line", "Weather icon", || Layer::icon("Icon", 300.0, 300.0, 240.0, "{{condition}}", "{{daypart}}")),
+    ("Weather", "add-meter", "dashboard-3-line", "Risk meter", || Layer::meter("Risk meter", 200.0, 400.0, 1200.0, 110.0, "{{spc.home.level}}", "bar")),
+    ("Weather", "add-riskmap", "map-2-line", "County risk map", || Layer::risk_map("County risk map", 160.0, 200.0, 1100.0, 760.0, "categorical:1")),
+    ("Weather", "add-datebadge", "calendar-line", "Date badge", || Layer::date_badge("Date badge", 1560.0, 700.0, 260.0, 320.0, "", true)),
+    ("Weather", "add-legend", "radar-line", "Radar legend", || Layer::new("Legend", 80.0, 940.0, 620.0, 96.0, LayerKind::Legend { palette: "{{radar.palette}}".into(), text_color: "#FFFFFF".into() })),
+    ("Weather", "add-chart", "layout-4-line", "Chart", || Layer::new("Chart", 160.0, 260.0, 1600.0, 620.0, LayerKind::Chart {
+        chart: ChartKind::Line,
+        series: "hourly.temp".into(),
+        series2: String::new(),
+        color: "$primary".into(),
+        color2: "#5EC8FF".into(),
+        text_color: "$text".into(),
+        show_values: true,
+        min: None,
+        max: None,
+        unit: "°".into(),
+        highlight: String::new(),
+        note: String::new(),
+    })),
+    ("Weather", "add-diagram", "lightbulb-line", "Diagram", || Layer::new("Diagram", 80.0, 190.0, 1100.0, 760.0, LayerKind::Diagram { diagram: "supercell".into() })),
+    ("Weather", "add-particles", "snowy-line", "Particles", || Layer::new("Snowfall", 0.0, 0.0, 1920.0, 1080.0, LayerKind::Particles { effect: "snow".into(), density: 3.0, speed: 1.0, color: "#FFFFFF".into() })),
+    ("Media and crawl", "add-image", "image-line", "Image", || Layer::new("Image", 200.0, 200.0, 640.0, 360.0, LayerKind::Image { media: String::new(), fit: ImageFit::Contain })),
+    ("Media and crawl", "add-crawl", "arrow-left-right-line", "Crawl", || Layer::new("Crawl", 0.0, 985.0, 1920.0, 95.0, LayerKind::Ticker { text: "{{alerts.ticker}}".into(), font: "$body".into(), size: 44.0, color: "#FFFFFF".into(), speed: 150.0 })),
+];
 
 /// Remix icon for a template category on the landing page.
 fn category_icon(category: &str) -> &'static str {
@@ -213,6 +279,19 @@ pub struct GraphicsStudio {
     home_format: Option<nav::Format>,
     home_live: Option<bool>,
     home_limit: usize,
+    /// Hand painting on a county map layer: the colour a canvas click gives a county ("" puts it
+    /// back to the data). None: clicks select and move as usual.
+    paint_brush: Option<String>,
+    /// Ribbon tab showing in the editor.
+    rtab: GTab,
+    /// The editing side panel is open (it folds to a thin strip).
+    side_open: bool,
+    /// More themes: beside the graphic (in place of the editing panel), or filling the studio.
+    theme_browser: Entity<ThemeBrowser>,
+    themes_open: bool,
+    themes_big: bool,
+    /// The graphics library is popped out over the canvas.
+    library_open: bool,
     /// Toolbar menu open (Add, Preview, Export, Send).
     open_menu: Option<GMenu>,
     /// When a menu was closed by an outside click (so its own button doesn't reopen it).
@@ -325,6 +404,19 @@ impl GraphicsStudio {
             }
         })];
 
+        let theme_browser = cx.new(|cx| ThemeBrowser::new(app.clone(), cx));
+        subscriptions.push(cx.subscribe(&theme_browser, |this, _, event: &ThemeEvent, cx| match event {
+            ThemeEvent::Pick(id) => {
+                this.set_theme(id, cx);
+                // Back beside the graphic, to see it in the theme.
+                if this.themes_big {
+                    this.show_themes(true, false, cx);
+                }
+            }
+            ThemeEvent::Close => this.show_themes(false, false, cx),
+            ThemeEvent::Resize => this.show_themes(true, !this.themes_big, cx),
+        }));
+
         subscriptions.push(cx.subscribe_in(&folder_input, window, |this, state, e: &InputEvent, _, cx| {
             if matches!(e, InputEvent::Change) && !this.syncing {
                 this.doc.folder = state.read(cx).value().trim().to_string();
@@ -391,6 +483,10 @@ impl GraphicsStudio {
         subscriptions.push(cx.subscribe_in(&lib_filter, window, |this, state, e: &InputEvent, _, cx| {
             if matches!(e, InputEvent::Change) {
                 this.lib_query = state.read(cx).value().trim().to_lowercase();
+                // In the editor, the ribbon's search shows its matches in the library pop-out.
+                if !this.home && !this.lib_query.is_empty() {
+                    this.library_open = true;
+                }
                 cx.notify();
             }
             // Enter in the landing search opens the first matching template.
@@ -467,6 +563,13 @@ impl GraphicsStudio {
             home_format: None,
             home_live: None,
             home_limit: HOME_PAGE,
+            paint_brush: None,
+            rtab: GTab::Home,
+            side_open: true,
+            theme_browser,
+            themes_open: false,
+            themes_big: false,
+            library_open: false,
             open_menu: None,
             menu_closed: None,
             thumbs: Default::default(),
@@ -511,7 +614,7 @@ impl GraphicsStudio {
             .map(|t| t.elapsed().as_secs_f32())
             .unwrap_or(SETTLED);
 
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn(async move { crate::isolation::guard::draw("the Graphics Studio preview", move || {
             // Overlays are previewed over the live map (or a checkerboard).
             let background = if doc.is_overlay() {
                 match map_frame {
@@ -530,13 +633,14 @@ impl GraphicsStudio {
             };
             let pm = render_graphic_mode(&doc, &settings, &data, time, pw, ph, background.as_ref(), mode);
             pixmap_to_image(pm)
-        });
+        }) });
 
         cx.spawn(async move |this, cx| {
             let image = task.await;
             let _ = this.update(cx, |this, cx| {
                 let displayed = this.template_preview.as_ref().unwrap_or(&this.doc);
-                if displayed.id == rendered_id {
+                // A drawing fault keeps the last good preview (the fault is logged once).
+                if let (true, Some(image)) = (displayed.id == rendered_id, image) {
                     this.preview = Some(image);
                 }
                 this.rendering = false;
@@ -603,6 +707,14 @@ impl GraphicsStudio {
     }
 
     fn select(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected != id {
+            // A paint brush belongs to the map it was picked on.
+            self.paint_brush = None;
+        }
+        // Clicking a layer means editing it: its panel comes back in place of the themes.
+        if id.is_some() && self.themes_open {
+            self.show_themes(false, false, cx);
+        }
         self.selected = id;
         self.load_inputs(window, cx);
         cx.notify();
@@ -717,15 +829,19 @@ impl GraphicsStudio {
         let data = state.data.clone();
         cx.background_executor()
             .spawn(async move {
-                let (w, h) = thumb_dims(doc.width, doc.height);
-                let pm = render_graphic(&doc, &settings, &data, SETTLED, w, h, Some(&checkerboard(w, h)).filter(|_| doc.is_overlay()));
-                let path = library::thumb_path(&doc.id);
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                if let Some(png) = crate::ops::pixmap_png(&pm) {
-                    let _ = std::fs::write(path, png);
-                }
+                crate::isolation::guard::draw("a library thumbnail", move || {
+                    // A graphic with states shows its first state, not every state at once.
+                    let doc = doc.default_view().unwrap_or(doc);
+                    let (w, h) = thumb_dims(doc.width, doc.height);
+                    let pm = render_graphic(&doc, &settings, &data, SETTLED, w, h, Some(&checkerboard(w, h)).filter(|_| doc.is_overlay()));
+                    let path = library::thumb_path(&doc.id);
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    if let Some(png) = crate::ops::pixmap_png(&pm) {
+                        let _ = std::fs::write(path, png);
+                    }
+                });
             })
             .detach();
     }
@@ -736,7 +852,7 @@ impl GraphicsStudio {
         let state = self.app.read(cx);
         let settings = state.settings.clone();
         let data = state.data.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn(async move { crate::isolation::guard::draw_result("the export", move || {
             let pm = render_graphic(&doc, &settings, &data, SETTLED, doc.width, doc.height, None);
             let out = match variant {
                 "square" | "vertical" => {
@@ -766,7 +882,7 @@ impl GraphicsStudio {
                 _ => doc.name.clone(),
             };
             library::export_png(&out, &name, None)
-        });
+        }) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -792,7 +908,7 @@ impl GraphicsStudio {
         let state = self.app.read(cx);
         let settings = state.settings.clone();
         let data = state.data.clone();
-        let task = cx.background_executor().spawn(async move {
+        let task = cx.background_executor().spawn(async move { crate::isolation::guard::draw_result("the animation frames", move || {
             let safe: String = doc.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
             let dir = crate::config::LibraryPaths::get()
                 .exports
@@ -806,7 +922,7 @@ impl GraphicsStudio {
                 std::fs::write(dir.join(format!("frame_{f:04}.png")), png)?;
             }
             anyhow::Ok((dir, frames))
-        });
+        }) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -1191,12 +1307,14 @@ impl GraphicsStudio {
         let settings = state.settings.clone();
         let data = state.data.clone();
         let task = cx.background_executor().spawn(async move {
-            let pm = render_graphic(&doc, &settings, &data, SETTLED, doc.width, doc.height, None);
-            if jpeg {
-                library::export_jpeg(&pm, &doc.name, 92)
-            } else {
-                library::export_png(&pm, &doc.name, None)
-            }
+            crate::isolation::guard::draw_result("the export", move || {
+                let pm = render_graphic(&doc, &settings, &data, SETTLED, doc.width, doc.height, None);
+                if jpeg {
+                    library::export_jpeg(&pm, &doc.name, 92)
+                } else {
+                    library::export_png(&pm, &doc.name, None)
+                }
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1219,7 +1337,7 @@ impl GraphicsStudio {
     fn export_browser(&mut self, cx: &mut Context<Self>) {
         let doc=self.doc.clone();let state=self.app.read(cx);
         let settings=state.settings.clone();let data=state.data.clone();
-        let work=cx.background_executor().spawn(async move {crate::gfx::browser::export(&doc,&settings,&data)});
+        let work=cx.background_executor().spawn(async move {crate::isolation::guard::draw_result("the browser graphic",||crate::gfx::browser::export(&doc,&settings,&data))});
         cx.spawn(async move|this,cx|{let result=work.await;let _=this.update(cx,|this,cx|{
             this.app.update(cx,|s,cx|{match result {
                 Ok(path)=>{s.toast(ToastKind::Success,format!("Browser graphic exported to {}. Weather values are captured at export.",path.display()));s.exports=library::list_exports();}
@@ -1237,6 +1355,26 @@ impl GraphicsStudio {
         };
         let (fx, fy) = self.to_doc(frame);
         let (x, y) = (fx as f32, fy as f32);
+
+        // Painting counties on the selected map layer: a click paints the county under it.
+        if let Some(brush) = self.paint_brush.clone() {
+            let target = self.selected.as_ref().and_then(|id| self.doc.layer(id)).and_then(|l| match &l.kind {
+                LayerKind::RiskMap { spec } if x >= l.x && y >= l.y && x <= l.x + l.w && y <= l.y + l.h => {
+                    Some(crate::gfx::riskmap::county_at(spec, l.w, l.h, x - l.x, y - l.y).map(|centre| crate::gfx::riskmap::set_paint(spec, centre, (!brush.is_empty()).then_some(brush.as_str()))))
+                }
+                _ => None,
+            });
+            if let Some(next) = target {
+                if let Some(next) = next {
+                    self.edit_layer(cx, true, |l| {
+                        if let LayerKind::RiskMap { spec } = &mut l.kind {
+                            *spec = next;
+                        }
+                    });
+                }
+                return;
+            }
+        }
 
         // Resize handle of the current selection.
         if let Some(layer) = self.selected.as_ref().and_then(|id| self.doc.layer(id)) {
@@ -1360,6 +1498,14 @@ impl GraphicsStudio {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.themes_open && event.keystroke.key == "escape" {
+            self.show_themes(false, false, cx);
+            return;
+        }
+        // The graphic isn't on screen: its keys (Delete, arrows) must not change it.
+        if self.themes_big {
+            return;
+        }
         if self.template_preview.is_some() {
             if event.keystroke.key == "escape" {
                 self.template_preview = None;
@@ -1578,6 +1724,7 @@ impl GraphicsStudio {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let doc = this.app.read(cx).graphics.iter().find(|d| d.id == open_id).cloned();
                             if let Some(doc) = doc {
+                                this.library_open = false;
                                 this.open(doc, window, cx);
                             }
                         }))
@@ -1616,21 +1763,80 @@ impl GraphicsStudio {
                     .child(div().text_size(px(11.)).text_color(c(MUTED)).child(t.description))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(doc) = templates::build(key) {
+                            this.library_open = false;
                             this.preview_template(doc, cx);
                         }
                     }))
             })
             .collect::<Vec<_>>();
 
+        // Layers (by name or text) in the open graphic that match the ribbon's search box.
+        let layer_items = (if q.is_empty() { None } else { Some(self.doc.layers.iter()) })
+            .into_iter()
+            .flatten()
+            .filter(|l| {
+                l.name.to_lowercase().contains(&q)
+                    || match &l.kind {
+                        LayerKind::Text { text, .. } | LayerKind::Ticker { text, .. } => text.to_lowercase().contains(&q),
+                        _ => false,
+                    }
+            })
+            .take(30)
+            .enumerate()
+            .map(|(i, l)| {
+                let id = l.id.clone();
+                row()
+                    .id(("find-layer", i))
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .bg(c(PANEL_2))
+                    .hover(|s| s.bg(c(RAISED)))
+                    .child(div().text_size(px(10.)).text_color(c(MUTED)).w(px(64.)).child(l.kind.type_label()))
+                    .child(div().flex_1().text_size(px(12.)).text_color(c(TEXT)).truncate().child(l.name.clone()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.library_open = false;
+                        this.side_open = true;
+                        this.select(Some(id.clone()), window, cx);
+                    }))
+            })
+            .collect::<Vec<_>>();
+
+        // Pops out over the canvas (Home > Open graphic, or typing in the search box).
         col()
             .id("gfx-library")
-            .w(px(280.))
+            .w(px(340.))
             .h_full()
             .flex_shrink_0()
             .bg(c(PANEL))
             .border_r_1()
             .border_color(c(BORDER))
+            .shadow_lg()
             .overflow_y_scroll()
+            .child(
+                row()
+                    .justify_between()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(c(BORDER))
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child("Graphics library"))
+                    .child(
+                        div()
+                            .id("gfx-library-close")
+                            .cursor_pointer()
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(c(PANEL_2)))
+                            .child(crate::ui::icons::ri("close-line", 16., MUTED))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.library_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(!layer_items.is_empty(), |d| d.child(section("In this graphic").gap(px(4.)).children(layer_items)))
             .child(
                 section("New")
                     .child(
@@ -1648,7 +1854,8 @@ impl GraphicsStudio {
                             }))),
                     ),
             )
-            .child(section("Workspace").gap(px(5.)).child(Input::new(&self.lib_filter)).children(items))
+            // The search box is in the ribbon (one box for graphics, layers and text).
+            .child(section("Workspace").gap(px(5.)).children(items))
             .child(
                 section("Library tools")
                     .child(
@@ -1723,8 +1930,8 @@ impl GraphicsStudio {
     /// A toolbar menu: the button stays in the bar, the panel floats under it.
     fn menu(&mut self, which: GMenu, icon: &'static str, text: &'static str, width: f32, cx: &mut Context<Self>, content: impl FnOnce(&mut Self, &mut Context<Self>) -> AnyElement) -> Div {
         let open = self.open_menu == Some(which);
-        let trigger = gnav_btn(("gmenu", which as usize), icon, text, open)
-            .child(crate::ui::icons::ri("arrow-down-s-line", 14., MUTED))
+        // A big ribbon button whose label ends in the Remix down arrow (opens a menu).
+        let trigger = crate::ui::map_studio::ribbon::rbig(("gmenu", which as usize), icon, format!("{text} ▾"), open)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.menu_closed.is_some_and(|(m, at)| m == which && at.elapsed() < std::time::Duration::from_millis(300)) {
                     this.menu_closed = None;
@@ -1776,72 +1983,165 @@ impl GraphicsStudio {
         self.changed(cx);
     }
 
-    fn toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Put every graphic in a theme ("" = the station's own colours).
+    fn set_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.app.update(cx, |s, cx| {
+            let mut next = s.settings.clone();
+            next.graphics_theme = id.to_string();
+            s.apply_settings(next);
+            cx.notify();
+        });
+        // The start page's little pictures are drawn in the theme too.
+        self.thumbs.clear();
+        self.thumb_order.clear();
+        self.request_render(cx);
+        cx.notify();
+    }
+
+    fn show_themes(&mut self, open: bool, big: bool, cx: &mut Context<Self>) {
+        self.themes_open = open;
+        self.themes_big = open && big;
+        self.theme_browser.update(cx, |b, cx| b.set_open(open, big, cx));
+        cx.notify();
+    }
+
+    /// The ribbon's quick look buttons: this graphic's look, in the station's own colours.
+    fn quick_look(&mut self, look: &'static str, cx: &mut Context<Self>) {
+        if !self.app.read(cx).settings.graphics_theme.is_empty() {
+            self.set_theme("", cx);
+        }
+        self.set_look(look, cx);
+    }
+
+    /// The theme in use, when one is picked: (id, name).
+    fn theme_now(&self, cx: &App) -> Option<(String, String)> {
+        let id = self.app.read(cx).settings.graphics_theme.clone();
+        if id.is_empty() {
+            return None;
+        }
+        let name = crate::gfx::theme::active().theme.name.clone();
+        Some((id, name))
+    }
+
+    /// The themes panel beside the graphic or the start page.
+    fn themes_side(&self) -> AnyElement {
+        div()
+            .w(px(424.))
+            .h_full()
+            .flex_shrink_0()
+            .border_l_1()
+            .border_color(c(BORDER))
+            .child(self.theme_browser.clone().cached(StyleRefinement::default().size_full()))
+            .into_any_element()
+    }
+
+    // ---- Output actions (shared by the Send menu and the Output tab) ------------------------
+
+    fn add_to_show(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.save(cx);
+        let doc = self.doc.clone();
+        self.app.update(cx, |s, cx| {
+            s.show.scenes.push(Scene::graphic(&doc));
+            s.toast(ToastKind::Success, format!("Added \"{}\" to {}", doc.name, s.show.name));
+            cx.notify();
+        });
+    }
+
+    fn put_on_map(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.save(cx);
+        let id = self.doc.id.clone();
+        self.app.update(cx, |s, cx| {
+            s.set_map_overlay(Some(id));
+            s.toast(ToastKind::Success, "Overlay is on the map");
+            cx.notify();
+        });
+    }
+
+
+    fn publish_all(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        let doc = self.doc.clone();
+        self.app.update(cx, |s, cx| {
+            let targets: Vec<String> = s.settings.publish_targets.iter().map(|t| t.name.clone()).collect();
+            if targets.is_empty() {
+                s.modal = crate::app::Modal::Publishing;
+                s.toast(ToastKind::Info, "Add a publishing target first");
+            } else {
+                match crate::publish::enqueue(&doc, &s.settings, &targets) {
+                    Ok(n) => s.toast(ToastKind::Success, format!("\"{}\" queued for {n} target(s)", doc.name)),
+                    Err(e) => s.toast(ToastKind::Error, e.to_string()),
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    fn toggle_approved(&mut self, cx: &mut Context<Self>) {
+        let who = self.app.read(cx).settings.operator_name.clone();
+        if self.doc.approved_by.is_empty() {
+            self.doc.approved_by = who.clone();
+            crate::broadcast_ops::audit(&format!("APPROVED graphic {}", self.doc.name), &who);
+        } else {
+            self.doc.approved_by.clear();
+        }
+        self.changed(cx);
+    }
+
+    fn take_to_air(&mut self, cx: &mut Context<Self>) {
+        self.save(cx);
+        let doc = self.doc.clone();
+        self.app.update(cx, |s, cx| {
+            s.take_graphic(doc, Transition::Fade);
+            cx.notify();
+        });
+    }
+
+    fn make_portrait(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        let copy = self.doc.to_portrait();
+        let saved = self.app.update(cx, |s, cx| {
+            let saved = s.save_graphic(copy);
+            s.toast(ToastKind::Success, "Vertical (9:16) copy made for phones and social video");
+            cx.notify();
+            saved
+        });
+        if let Some(doc) = saved {
+            self.open(doc, window, cx);
+        }
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        self.playing = if self.playing.is_some() { None } else { Some(Instant::now()) };
+        self.request_render(cx);
+        cx.notify();
+    }
+
+    /// Back to the landing page (all graphics and templates).
+    fn go_home(&mut self, cx: &mut Context<Self>) {
+        self.autosave(cx);
+        self.home = true;
+        self.open_menu = None;
+        self.library_open = false;
+        cx.notify();
+    }
+
+    fn new_blank(&mut self, overlay: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let doc = templates::blank(overlay);
+        self.open(doc, window, cx);
+        self.dirty = true;
+    }
+
+    /// The editor's ribbon (CWXB-240): tabs over grouped buttons, like Map Studio and Winter
+    /// Studio. Green = main action, red = remove / go to air; it wraps when the window is narrow.
+    fn ribbon(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::ui::map_studio::ribbon::{group, rbig, rbig_tone};
         let is_overlay = self.doc.is_overlay();
         let playing = self.playing.is_some();
         let look_now = crate::gfx::look::of(&self.doc);
-        let sep = || div().w(px(1.)).h(px(22.)).bg(c(BORDER));
-
-        let add_menu = self.menu(GMenu::Add, "add-line", "Add", 520., cx, |this, cx| {
-            let add = |id: &'static str, text: &'static str, make: fn() -> Layer, cx: &mut Context<Self>| {
-                button_small(id, text).on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_menu = None;
-                    this.add_layer(make(), window, cx);
-                }))
-            };
-            let components: Vec<_> = std::fs::read_dir(crate::config::LibraryPaths::get().graphics.join("Components")).into_iter().flatten().flatten().take(12).enumerate().map(|(i, e)| {
-                let path = e.path();
-                let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                button_small(("component", i), name).on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_menu = None;
-                    this.insert_component(path.clone(), window, cx);
-                }))
-            }).collect();
-            col().gap(px(8.))
-                .child(muted("Text and shapes"))
-                .child(row().gap(px(6.)).flex_wrap()
-                    .child(add("add-text", "Text", || Layer::text("Text", 200.0, 200.0, 800.0, 120.0, "New text", "$display", 72.0, Weight::Bold, "$text", Align::Left), cx))
-                    .child(add("add-box", "Box", || Layer::rect("Box", 200.0, 200.0, 600.0, 300.0, Fill::solid("$secondary"), 12.0), cx))
-                    .child(add("add-plate", "Angled plate", || Layer::plate("Plate", 200.0, 200.0, 900.0, 110.0, Fill::linear("#FFFFFF", "#E3E9F2", 90.0), 0.18, false), cx))
-                    .child(add("add-ellipse", "Ellipse", || Layer::new("Ellipse", 300.0, 300.0, 300.0, 300.0, LayerKind::Ellipse { fill: Fill::solid("$primary"), stroke: None }), cx))
-                    // Live countdown text: {{until:date}} or {{until:date HH:MM}} (gfx::bind::dynamic).
-                    .child(add("add-countdown", "Countdown", || {
-                        use chrono::Datelike;
-                        let today = chrono::Local::now().date_naive();
-                        let year = if (today.month(), today.day()) > (12, 25) { today.year() + 1 } else { today.year() };
-                        Layer::text("Countdown", 200.0, 200.0, 900.0, 140.0, &format!("{{{{until:{year}-12-25}}}} to Christmas"), "$display", 80.0, Weight::Bold, "$text", Align::Left)
-                    }, cx))
-                    .child(add("add-line", "Line", || Layer::new("Line", 200.0, 500.0, 600.0, 40.0, LayerKind::Line { color: "$primary".into(), width: 8.0, arrow: false }), cx)))
-                .child(muted("Weather"))
-                .child(row().gap(px(6.)).flex_wrap()
-                    .child(add("add-icon", "Weather icon", || Layer::icon("Icon", 300.0, 300.0, 240.0, "{{condition}}", "{{daypart}}"), cx))
-                    .child(add("add-meter", "Risk meter", || Layer::meter("Risk meter", 200.0, 400.0, 1200.0, 110.0, "{{spc.home.level}}", "bar"), cx))
-                    .child(add("add-riskmap", "County risk map", || Layer::risk_map("County risk map", 160.0, 200.0, 1100.0, 760.0, "categorical:1"), cx))
-                    .child(add("add-datebadge", "Date badge", || Layer::date_badge("Date badge", 1560.0, 700.0, 260.0, 320.0, "", true), cx))
-                    .child(add("add-legend", "Radar legend", || Layer::new("Legend", 80.0, 940.0, 620.0, 96.0, LayerKind::Legend { palette: "{{radar.palette}}".into(), text_color: "#FFFFFF".into() }), cx))
-                    .child(add("add-chart", "Chart", || Layer::new("Chart", 160.0, 260.0, 1600.0, 620.0, LayerKind::Chart {
-                        chart: ChartKind::Line,
-                        series: "hourly.temp".into(),
-                        series2: String::new(),
-                        color: "$primary".into(),
-                        color2: "#5EC8FF".into(),
-                        text_color: "$text".into(),
-                        show_values: true,
-                        min: None,
-                        max: None,
-                        unit: "°".into(),
-                        highlight: String::new(),
-                        note: String::new(),
-                    }), cx))
-                    .child(add("add-diagram", "Diagram", || Layer::new("Diagram", 80.0, 190.0, 1100.0, 760.0, LayerKind::Diagram { diagram: "supercell".into() }), cx))
-                    .child(add("add-particles", "Particles", || Layer::new("Snowfall", 0.0, 0.0, 1920.0, 1080.0, LayerKind::Particles { effect: "snow".into(), density: 3.0, speed: 1.0, color: "#FFFFFF".into() }), cx)))
-                .child(muted("Media and crawl"))
-                .child(row().gap(px(6.)).flex_wrap()
-                    .child(add("add-image", "Image", || Layer::new("Image", 200.0, 200.0, 640.0, 360.0, LayerKind::Image { media: String::new(), fit: ImageFit::Contain }), cx))
-                    .child(add("add-crawl", "Crawl", || Layer::new("Crawl", 0.0, 985.0, 1920.0, 95.0, LayerKind::Ticker { text: "{{alerts.ticker}}".into(), font: "$body".into(), size: 44.0, color: "#FFFFFF".into(), speed: 150.0 }), cx)))
-                .when(!components.is_empty(), |d| d.child(muted("Saved components")).child(row().gap(px(6.)).flex_wrap().children(components)))
-                .into_any_element()
-        });
+        let theme_now = self.theme_now(cx);
+        let has_layer = self.selected.as_ref().is_some_and(|id| self.doc.layer(id).is_some());
 
         let preview_menu = self.menu(GMenu::Preview, "contrast-2-line", "Preview", 420., cx, |this, cx| {
             col().gap(px(8.))
@@ -1896,130 +2196,236 @@ impl GraphicsStudio {
                 .child(muted("Data"))
                 .child(item("export-data", "Data as CSV", |this, _, cx| this.export_data(cx), cx))
                 .child(muted("Copies"))
-                .child(item("make-vert", "Make a 9:16 copy for phones", |this, window, cx| {
-                    let copy = this.doc.to_portrait();
-                    let saved = this.app.update(cx, |s, cx| {
-                        let saved = s.save_graphic(copy);
-                        s.toast(ToastKind::Success, "Vertical (9:16) copy made for phones and social video");
-                        cx.notify();
-                        saved
-                    });
-                    if let Some(doc) = saved {
-                        this.open(doc, window, cx);
-                    }
-                }, cx))
+                .child(item("make-vert", "Make a 9:16 copy for phones", |this, window, cx| this.make_portrait(window, cx), cx))
                 .into_any_element()
         });
 
         let approved = !self.doc.approved_by.is_empty();
-        let send_menu = self.menu(GMenu::Send, "send-plane-line", "Send", 360., cx, move |_this, cx| {
+        let send_menu = self.menu(GMenu::Send, "send-plane-line", "More sending", 360., cx, move |_this, cx| {
             col().gap(px(6.))
-                .child(button_small("to-show", "Add to the show").on_click(cx.listener(|this, _, _, cx| {
-                    this.open_menu = None;
-                    this.save(cx);
-                    let doc = this.doc.clone();
-                    this.app.update(cx, |s, cx| {
-                        s.show.scenes.push(Scene::graphic(&doc));
-                        s.toast(ToastKind::Success, format!("Added \"{}\" to {}", doc.name, s.show.name));
-                        cx.notify();
-                    });
-                })))
-                .when(is_overlay, |d| d.child(button_small("as-overlay", "Put on the map").on_click(cx.listener(|this, _, _, cx| {
-                    this.open_menu = None;
-                    this.save(cx);
-                    let id = this.doc.id.clone();
-                    this.app.update(cx, |s, cx| {
-                        s.set_map_overlay(Some(id));
-                        s.toast(ToastKind::Success, "Overlay is on the map");
-                        cx.notify();
-                    });
-                }))))
-                .child(button_small("publish-all", "Publish to web and social").on_click(cx.listener(|this, _, _, cx| {
-                    this.open_menu = None;
-                    let doc = this.doc.clone();
-                    this.app.update(cx, |s, cx| {
-                        let targets: Vec<String> = s.settings.publish_targets.iter().map(|t| t.name.clone()).collect();
-                        if targets.is_empty() {
-                            s.modal = crate::app::Modal::Publishing;
-                            s.toast(ToastKind::Info, "Add a publishing target first");
-                        } else {
-                            match crate::publish::enqueue(&doc, &s.settings, &targets) {
-                                Ok(n) => s.toast(ToastKind::Success, format!("\"{}\" queued for {n} target(s)", doc.name)),
-                                Err(e) => s.toast(ToastKind::Error, e.to_string()),
-                            }
-                        }
-                        cx.notify();
-                    });
-                })))
-                .child(button_small("approve", if approved { "Approved for air ✓ (click to withdraw)" } else { "Approve for air" }).on_click(cx.listener(|this, _, _, cx| {
-                    let who = this.app.read(cx).settings.operator_name.clone();
-                    if this.doc.approved_by.is_empty() {
-                        this.doc.approved_by = who.clone();
-                        crate::broadcast_ops::audit(&format!("APPROVED graphic {}", this.doc.name), &who);
-                    } else {
-                        this.doc.approved_by.clear();
-                    }
-                    this.changed(cx);
-                })))
+                .child(button_small("to-show", "Add to the show").on_click(cx.listener(|this, _, _, cx| this.add_to_show(cx))))
+                .when(is_overlay, |d| d.child(button_small("as-overlay", "Put on the map").on_click(cx.listener(|this, _, _, cx| this.put_on_map(cx)))))
+                .child(button_small("publish-all", "Publish to web and social").on_click(cx.listener(|this, _, _, cx| this.publish_all(cx))))
+                .child(button_small("approve", if approved { "Approved for air (click to withdraw)" } else { "Approve for air" }).on_click(cx.listener(|this, _, _, cx| this.toggle_approved(cx))))
                 .into_any_element()
         });
 
-        let looks = row().h(px(28.)).rounded(px(6.)).border_1().border_color(c(BORDER)).bg(c(BG)).overflow_hidden()
-            .children(crate::gfx::look::LOOKS.iter().enumerate().map(|(i, (key, text))| {
-                let key: &'static str = *key;
-                let active = look_now == key;
-                div().id(("look", i)).h_full().flex().items_center().px(px(10.)).cursor_pointer().text_size(px(12.))
-                    .when(i > 0, |d| d.border_l_1().border_color(c(BORDER)))
-                    .when(active, |d| d.bg(crate::ui::ca(CYAN, 0.16)).text_color(c(CYAN)))
-                    .when(!active, |d| d.text_color(c(TEXT)).hover(|s| s.bg(c(PANEL_2))))
-                    .child(*text)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_look(key, cx)))
-            }).collect::<Vec<_>>());
+        let current = self.rtab;
+        let tabs = GTab::ALL.iter().enumerate().map(|(i, t)| {
+            let t = *t;
+            let on = t == current;
+            div()
+                .id(("gfx-rtab", i))
+                .px(px(14.))
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(13.))
+                .border_b_2()
+                .when(on, |d| d.text_color(c(CYAN)).border_color(c(CYAN)))
+                .when(!on, |d| d.text_color(c(MUTED)).border_color(transparent_black()).hover(|s| s.text_color(c(TEXT))))
+                .child(t.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.rtab = t;
+                    this.open_menu = None;
+                    cx.notify();
+                }))
+        }).collect::<Vec<_>>();
 
-        row()
+        let buttons = || div().flex().gap(px(2.));
+        let layer_state = self.selected.as_ref().and_then(|id| self.doc.layer(id)).map(|l| (l.visible, l.locked, l.anim_in.kind, l.anim_out.kind));
+        let groups: Vec<AnyElement> = match current {
+            GTab::Home => vec![
+                group("Graphic", buttons()
+                    .child(rbig("gfx-open", "gallery-line", "Open graphic", self.library_open).on_click(cx.listener(|this, _, _, cx| {
+                        this.library_open = !this.library_open;
+                        cx.notify();
+                    })))
+                    .child(rbig("gfx-home", "apps-line", "All graphics", false).on_click(cx.listener(|this, _, _, cx| this.go_home(cx))))
+                    .child(rbig("gfx-new-full", "file-add-line", "New full screen", false).on_click(cx.listener(|this, _, window, cx| this.new_blank(false, window, cx))))
+                    .child(rbig("gfx-new-ovl", "stack-line", "New overlay", false).on_click(cx.listener(|this, _, window, cx| this.new_blank(true, window, cx))))).into_any_element(),
+                group("Edit", buttons()
+                    .child(rbig("undo", "arrow-go-back-line", "Undo", false).on_click(cx.listener(|this, _, window, cx| this.undo(window, cx))))
+                    .child(rbig("redo", "repeat-line", "Redo", false).on_click(cx.listener(|this, _, window, cx| this.redo(window, cx))))
+                    .child(rbig_tone("save", "checkbox-blank-circle-line", if self.dirty { "Save changes" } else { "Save" }, crate::ui::GREEN).on_click(cx.listener(|this, _, _, cx| this.save(cx))))).into_any_element(),
+                // Quick: the two looks in the station's colours, and the theme in use. Every theme
+                // as a picture: More themes.
+                group("Style", buttons().children(crate::gfx::look::LOOKS.iter().enumerate().map(|(i, (key, text))| {
+                    let key: &'static str = *key;
+                    rbig(("look", i), "palette-line", *text, theme_now.is_none() && look_now == key).on_click(cx.listener(move |this, _, _, cx| this.quick_look(key, cx)))
+                }).collect::<Vec<_>>())
+                    .children(theme_now.as_ref().map(|(_, name)| rbig("theme-now", "palette-line", format!("{name} theme"), true).on_click(cx.listener(|this, _, _, cx| this.show_themes(true, false, cx)))))
+                    .child(rbig("more-themes", "layout-grid-line", "More themes", self.themes_open).on_click(cx.listener(|this, _, _, cx| this.show_themes(!this.themes_open, false, cx))))).into_any_element(),
+                group("Check", buttons()
+                    .child(rbig("play-anim", if playing { "stop-line" } else { "play-line" }, if playing { "Stop" } else { "Play" }, playing).on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))))
+                    .child(preview_menu)).into_any_element(),
+                group("Output", buttons()
+                    .child(export_menu)
+                    .child(rbig_tone("to-show-home", "slideshow-line", "Add to the show", crate::ui::GREEN).on_click(cx.listener(|this, _, _, cx| this.add_to_show(cx))))
+                    .child(send_menu)
+                    .child(rbig_tone("take", "broadcast-line", "TAKE TO AIR", RED).on_click(cx.listener(|this, _, _, cx| this.take_to_air(cx))))).into_any_element(),
+            ],
+            GTab::Insert => {
+                let mut v: Vec<AnyElement> = Vec::new();
+                for name in ["Text and shapes", "Weather", "Media and crawl"] {
+                    v.push(group(name, buttons().children(INSERTS.iter().filter(|e| e.0 == name).map(|(_, id, icon, text, make)| {
+                        let make = *make;
+                        rbig(*id, *icon, *text, false).on_click(cx.listener(move |this, _, window, cx| this.add_layer(make(), window, cx)))
+                    }).collect::<Vec<_>>())).into_any_element());
+                }
+                let components: Vec<_> = std::fs::read_dir(crate::config::LibraryPaths::get().graphics.join("Components")).into_iter().flatten().flatten().take(12).enumerate().map(|(i, e)| {
+                    let path = e.path();
+                    let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    rbig(("component", i), "stack-line", name, false).on_click(cx.listener(move |this, _, window, cx| this.insert_component(path.clone(), window, cx)))
+                }).collect();
+                v.push(group("Saved components", buttons()
+                    .when(components.is_empty(), |d| d.child(div().w(px(150.)).pt(px(6.)).text_size(px(11.)).text_color(c(MUTED)).child("Select a layer, then Layer > Save as component")))
+                    .children(components)).into_any_element());
+                v
+            }
+            GTab::Layer => {
+                let (visible, locked) = layer_state.map_or((true, false), |s| (s.0, s.1));
+                let off = |d: Stateful<Div>| d.when(!has_layer, |d| d.opacity(0.4));
+                vec![
+                    group("Arrange", buttons()
+                        .child(off(rbig("up", "arrow-up-line", "Bring forward", false)).on_click(cx.listener(|this, _, _, cx| this.move_layer(1, cx))))
+                        .child(off(rbig("down", "arrow-down-line", "Send back", false)).on_click(cx.listener(|this, _, _, cx| this.move_layer(-1, cx))))
+                        .child(off(rbig("dup", "shape-2-line", "Duplicate", false)).on_click(cx.listener(|this, _, window, cx| this.duplicate_layer(window, cx))))
+                        .child(off(rbig_tone("del", "close-line", "Delete layer", RED)).on_click(cx.listener(|this, _, window, cx| this.delete_layer(window, cx))))).into_any_element(),
+                    group("Show", buttons()
+                        .child(off(rbig("visible", "eye-line", if visible { "Visible" } else { "Hidden" }, visible && has_layer)).on_click(cx.listener(|this, _, _, cx| {
+                            this.edit_layer(cx, true, |l| l.visible = !l.visible);
+                        })))
+                        .child(off(rbig("locked", "focus-3-line", if locked { "Locked" } else { "Unlocked" }, locked)).on_click(cx.listener(|this, _, _, cx| {
+                            this.edit_layer(cx, true, |l| l.locked = !l.locked);
+                        })))).into_any_element(),
+                    group("Reuse", buttons()
+                        .child(off(rbig("save-component", "stack-line", "Save as component", false)).on_click(cx.listener(|this, _, _, cx| this.save_component(cx))))).into_any_element(),
+                    group("Select", buttons()
+                        .child(rbig("select-graphic", "settings-3-line", "Graphic settings", !has_layer).on_click(cx.listener(|this, _, window, cx| {
+                            this.side_open = true;
+                            this.select(None, window, cx);
+                        })))
+                        .when(!has_layer, |d| d.child(div().w(px(170.)).pt(px(6.)).text_size(px(11.)).text_color(c(MUTED)).child("Click a layer on the canvas or in the side panel's list to edit it")))).into_any_element(),
+                ]
+            }
+            GTab::Animate => {
+                let (in_kind, out_kind) = layer_state.map_or((None, None), |s| (Some(s.2), Some(s.3)));
+                let off = |d: Stateful<Div>| d.when(!has_layer, |d| d.opacity(0.4));
+                vec![
+                    group("Playback", buttons()
+                        .child(rbig("anim-play", if playing { "stop-line" } else { "play-line" }, if playing { "Stop" } else { "Play" }, playing).on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx))))
+                        .child(rbig("anim-replay", "restart-line", "Replay", false).on_click(cx.listener(|this, _, _, cx| {
+                            this.playing = Some(Instant::now());
+                            this.request_render(cx);
+                            cx.notify();
+                        })))).into_any_element(),
+                    group("Layer animates in", buttons().children(AnimKind::ALL.iter().enumerate().map(|(i, k)| {
+                        let k = *k;
+                        off(rbig(("rb-anim-in", i), "magic-line", k.label(), in_kind == Some(k))).on_click(cx.listener(move |this, _, _, cx| {
+                            if this.selected.is_none() { return; }
+                            this.edit_layer(cx, true, |l| l.anim_in.kind = k);
+                            this.playing = Some(Instant::now());
+                            this.request_render(cx);
+                        }))
+                    }).collect::<Vec<_>>())).into_any_element(),
+                    group("Layer animates out", buttons().children([AnimKind::Fade, AnimKind::SlideLeft, AnimKind::SlideRight, AnimKind::SlideDown, AnimKind::Wipe].into_iter().enumerate().map(|(i, k)| {
+                        off(rbig(("rb-anim-out", i), "magic-line", k.label(), out_kind == Some(k))).on_click(cx.listener(move |this, _, _, cx| {
+                            if this.selected.is_none() { return; }
+                            this.edit_layer(cx, true, |l| l.anim_out.kind = k);
+                        }))
+                    }).collect::<Vec<_>>())).into_any_element(),
+                    group("Timing", buttons()
+                        .child(off(rbig("anim-timing", "time-line", "Delay and length", false)).on_click(cx.listener(|this, _, _, cx| {
+                            // The sliders live in the side panel's Animate in section.
+                            this.side_open = true;
+                            cx.notify();
+                        })))).into_any_element(),
+                ]
+            }
+            GTab::Data => vec![
+                group("Preview with", buttons().children(PreviewData::ALL.iter().enumerate().map(|(i, m)| {
+                    let m = *m;
+                    rbig(("rb-pdata", i), "eye-line", m.label(), self.preview_data == m).on_click(cx.listener(move |this, _, _, cx| {
+                        this.preview_data = m;
+                        this.request_render(cx);
+                        cx.notify();
+                    }))
+                }).collect::<Vec<_>>())).into_any_element(),
+                group("Canvas shape", buttons().children([(None, "16:9 TV"), (Some((1080u32, 1920u32)), "9:16 phone"), (Some((1080, 1080)), "1:1 square"), (Some((1080, 1350)), "4:5 post")].into_iter().enumerate().map(|(i, (bp, text))| {
+                    rbig(("rb-breakpoint", i), if i == 1 { "layout-column-line" } else { "layout-grid-line" }, text, self.breakpoint == bp).on_click(cx.listener(move |this, _, _, cx| {
+                        this.breakpoint = bp;
+                        this.request_render(cx);
+                        cx.notify();
+                    }))
+                }).collect::<Vec<_>>())).into_any_element(),
+                group("Guides", buttons()
+                    .child(rbig("rb-grid", "ruler-line", "Grid and title-safe", self.show_grid).on_click(cx.listener(|this, _, _, cx| {
+                        this.show_grid = !this.show_grid;
+                        cx.notify();
+                    })))).into_any_element(),
+                group("Text", buttons()
+                    .child(rbig("rb-replace", "search-line", "Find and replace", self.replace_open).on_click(cx.listener(|this, _, _, cx| {
+                        this.replace_open = !this.replace_open;
+                        cx.notify();
+                    })))).into_any_element(),
+            ],
+            GTab::Output => {
+                type Act = fn(&mut GraphicsStudio, &mut Window, &mut Context<GraphicsStudio>);
+                let item = |id: &'static str, icon: &'static str, text: &'static str, f: Act, cx: &mut Context<Self>| {
+                    rbig(id, icon, text, false).on_click(cx.listener(move |this, _, window, cx| f(this, window, cx)))
+                };
+                vec![
+                    group("Still", buttons()
+                        .child(item("rb-png", "image-line", "PNG", |this, _, cx| this.export_png(cx), cx))
+                        .child(item("rb-jpg", "image-line", "JPEG", |this, _, cx| this.export_jpeg(cx), cx))
+                        .child(item("rb-sq", "layout-grid-line", "Square (social)", |this, _, cx| this.export_variant("square", cx), cx))
+                        .child(item("rb-vert", "layout-column-line", "Vertical (social)", |this, _, cx| this.export_variant("vertical", cx), cx))).into_any_element(),
+                    group("Motion", buttons()
+                        .child(item("rb-mp4", "film-line", "MP4", |this, _, cx| this.export_video(false, cx), cx))
+                        .child(item("rb-webm", "movie-2-line", "WebM", |this, _, cx| this.export_video(true, cx), cx))
+                        .child(item("rb-seq", "gallery-line", "PNG frames", |this, _, cx| this.export_sequence(cx), cx))
+                        .child(item("rb-browser", "earth-line", "Browser graphic", |this, _, cx| this.export_browser(cx), cx))).into_any_element(),
+                    group("Print and data", buttons()
+                        .child(item("rb-pdf", "list-check", "PDF", |this, _, cx| this.export_pdf(false, cx), cx))
+                        .child(item("rb-pdf-show", "slideshow-line", "PDF of the show", |this, _, cx| this.export_pdf(true, cx), cx))
+                        .child(item("rb-csv", "layout-row-line", "Data as CSV", |this, _, cx| this.export_data(cx), cx))
+                        .child(item("rb-portrait", "layout-column-line", "9:16 copy for phones", |this, window, cx| this.make_portrait(window, cx), cx))).into_any_element(),
+                    group("Send", buttons()
+                        .child(rbig_tone("rb-to-show", "slideshow-line", "Add to the show", crate::ui::GREEN).on_click(cx.listener(|this, _, _, cx| this.add_to_show(cx))))
+                        .when(is_overlay, |d| d.child(rbig("rb-overlay", "map-pin-line", "Put on the map", false).on_click(cx.listener(|this, _, _, cx| this.put_on_map(cx)))))
+                        .child(rbig("rb-publish", "earth-line", "Publish to web and social", false).on_click(cx.listener(|this, _, _, cx| this.publish_all(cx))))
+                        .child(rbig("rb-approve", "list-check", if approved { "Approved for air" } else { "Approve for air" }, approved).on_click(cx.listener(|this, _, _, cx| this.toggle_approved(cx))))).into_any_element(),
+                    group("Air", buttons()
+                        .child(rbig_tone("rb-take", "broadcast-line", "TAKE TO AIR", RED).on_click(cx.listener(|this, _, _, cx| this.take_to_air(cx))))).into_any_element(),
+                ]
+            }
+        };
+
+        div()
+            .flex()
+            .flex_col()
             .w_full()
-            .items_center()
-            .gap(px(6.))
-            .px(px(10.))
-            .py(px(7.))
-            .bg(c(PANEL))
-            .border_b_1()
-            .border_color(c(BORDER))
-            .flex_wrap()
-            .child(gnav_btn("gfx-home", "apps-line", "All graphics", false).on_click(cx.listener(|this, _, _, cx| {
-                this.autosave(cx);
-                this.home = true;
-                this.open_menu = None;
-                cx.notify();
-            })))
-            .child(sep())
-            .child(add_menu)
-            .child(preview_menu)
-            .child(sep())
-            .child(muted("Look"))
-            .child(looks)
-            .child(sep())
-            .child(button_small("undo", "Undo").on_click(cx.listener(|this, _, window, cx| this.undo(window, cx))))
-            .child(button_small("redo", "Redo").on_click(cx.listener(|this, _, window, cx| this.redo(window, cx))))
+            .flex_shrink_0()
+            .child(div().flex().items_end().w_full().px(px(6.)).bg(c(BG)).border_b_1().border_color(c(BORDER)).children(tabs))
+            // Wraps onto a second row when the window is narrow (no scroll arrow, CWXB-251).
             .child(
-                button_small("play-anim", if playing { "Stop animation" } else { "Play animation" }).on_click(cx.listener(|this, _, _, cx| {
-                    this.playing = if this.playing.is_some() { None } else { Some(Instant::now()) };
-                    this.request_render(cx);
-                    cx.notify();
-                })),
+                div()
+                    .id("gfx-ribbon")
+                    .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .w_full()
+                    .pt(px(2.))
+                    .bg(c(PANEL))
+                    .border_b_1()
+                    .border_color(c(BORDER))
+                    .children(groups)
+                    .child(div().flex_1())
+                    // One search box: graphics in the library, and layers or text in this graphic.
+                    .child(div().w(px(260.)).px(px(8.)).pt(px(14.)).child(Input::new(&self.lib_filter))),
             )
-            .child(div().flex_1())
-            .child(button_small("save", if self.dirty { "Save •" } else { "Save" }).on_click(cx.listener(|this, _, _, cx| this.save(cx))))
-            .child(export_menu)
-            .child(send_menu)
-            .child(button_danger("take", "TAKE TO AIR").h(px(26.)).on_click(cx.listener(|this, _, _, cx| {
-                this.save(cx);
-                let doc = this.doc.clone();
-                this.app.update(cx, |s, cx| {
-                    s.take_graphic(doc, Transition::Fade);
-                    cx.notify();
-                });
-            })))
     }
 
     // ---- Landing page ------------------------------------------------------------------------
@@ -2040,15 +2446,20 @@ impl GraphicsStudio {
         let data = state.data.clone();
         let task = cx.background_executor().spawn(async move {
             for doc in todo {
-                let (w, h) = thumb_dims(doc.width, doc.height);
-                let pm = render_graphic(&doc, &settings, &data, SETTLED, w, h, Some(&checkerboard(w, h)).filter(|_| doc.is_overlay()));
-                let path = library::thumb_path(&doc.id);
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                if let Some(png) = crate::ops::pixmap_png(&pm) {
-                    let _ = std::fs::write(path, png);
-                }
+                // One graphic that can't be drawn leaves its thumbnail out; the rest still draw.
+                crate::isolation::guard::draw("a library thumbnail", || {
+                    let viewed = doc.default_view();
+                    let doc = viewed.as_ref().unwrap_or(&doc);
+                    let (w, h) = thumb_dims(doc.width, doc.height);
+                    let pm = render_graphic(&doc, &settings, &data, SETTLED, w, h, Some(&checkerboard(w, h)).filter(|_| doc.is_overlay()));
+                    let path = library::thumb_path(&doc.id);
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    if let Some(png) = crate::ops::pixmap_png(&pm) {
+                        let _ = std::fs::write(path, png);
+                    }
+                });
             }
         });
         cx.spawn(async move |this, cx| {
@@ -2079,12 +2490,13 @@ impl GraphicsStudio {
         // build, so the library opens with its pictures from the second run on.
         let task = cx.background_executor().spawn(async move {
             todo.into_iter()
-                .filter_map(|k| {
+                .filter_map(|k| crate::isolation::guard::draw("a template preview tile", || {
                     let cached = crate::program::preview_cache_path(&look, k);
                     if let Some(pm) = std::fs::read(&cached).ok().and_then(|png| Pixmap::decode_png(&png).ok()) {
                         return Some((format!("{look}:{k}"), pixmap_to_image(pm)));
                     }
                     let doc = templates::build_in(k, &look)?;
+                    let doc = doc.default_view().unwrap_or(doc);
                     // Render at the graphic's own shape (portrait, square or wide); the card letterboxes it.
                     let (w, h) = thumb_dims(doc.width, doc.height);
                     let pm = crate::program::render_preview(&doc, &settings, w, h, Some(&checkerboard(w, h)).filter(|_| doc.is_overlay()));
@@ -2095,7 +2507,7 @@ impl GraphicsStudio {
                         let _ = std::fs::write(&cached, png);
                     }
                     Some((format!("{look}:{k}"), pixmap_to_image(pm)))
-                })
+                }).flatten())
                 .collect::<Vec<_>>()
         });
         cx.spawn(async move |this, cx| {
@@ -2193,10 +2605,10 @@ impl GraphicsStudio {
                 .on_click(cx.listener(move |this, _, window, cx| this.card_action(action, window, cx)))
         };
         let mut items = vec![
-            item(0, "play-list-add-line", format!("Add to show \"{show_name}\""), "show", false).into_any_element(),
+            item(0, "slideshow-line", format!("Add to show \"{show_name}\""), "show", false).into_any_element(),
         ];
         if is_template {
-            items.push(item(1, "folder-add-line", "Add to workspace".into(), "workspace", false).into_any_element());
+            items.push(item(1, "file-add-line", "Add to workspace".into(), "workspace", false).into_any_element());
             items.push(item(2, "eye-line", "Preview".into(), "preview", false).into_any_element());
             items.push(item(3, "pencil-line", "Edit a copy".into(), "edit", false).into_any_element());
             items.push(item(4, "star-line", if fav { "Remove from favourites".into() } else { "Add to favourites".into() }, "favourite", false).into_any_element());
@@ -2424,24 +2836,15 @@ impl GraphicsStudio {
             }))
         }).collect::<Vec<_>>();
 
-        // Quick theme switch (CWXB-236): restyles every graphic; the preview follows at once.
+        // Quick theme switch (CWXB-236): the everyday themes and the one in use; all of them, with
+        // pictures, are in the More themes panel.
         let theme_now = self.app.read(cx).settings.graphics_theme.clone();
-        let theme_chips = std::iter::once((String::new(), "Look only".to_string()))
-            .chain(crate::gfx::theme::all().into_iter().map(|t| (t.id, t.name)))
+        let theme_chips = std::iter::once((String::new(), "Station colors".to_string()))
+            .chain(crate::gfx::theme::builtin().into_iter().take(4).map(|t| (t.id, t.name)))
+            .chain(self.theme_now(cx))
             .enumerate()
-            .map(|(i, (id, name))| {
-                chip(("home-theme", i), name, theme_now == id).on_click(cx.listener(move |this, _, _, cx| {
-                    let id = id.clone();
-                    this.app.update(cx, |s, cx| {
-                        let mut next = s.settings.clone();
-                        next.graphics_theme = id;
-                        s.apply_settings(next);
-                        cx.notify();
-                    });
-                    this.request_render(cx);
-                    cx.notify();
-                }))
-            })
+            .filter(|(i, (id, _))| *i < 5 || !["classic", "modern", "light", "high_contrast"].contains(&id.as_str()))
+            .map(|(i, (id, name))| chip(("home-theme", i), name, theme_now == id).on_click(cx.listener(move |this, _, _, cx| this.set_theme(&id, cx))))
             .collect::<Vec<_>>();
 
         let (profiles, active_brand) = {
@@ -2573,7 +2976,7 @@ impl GraphicsStudio {
                     .child(div().w(px(360.)).child(Input::new(&self.lib_filter)))
                     .child(muted("Enter opens the first match"))
                     .child(div().flex_1())
-                    .child(gnav_btn("home-replace", "find-replace-line", "Find and replace", self.replace_open).on_click(cx.listener(|this, _, _, cx| {
+                    .child(gnav_btn("home-replace", "search-line", "Find and replace", self.replace_open).on_click(cx.listener(|this, _, _, cx| {
                         this.replace_open = !this.replace_open;
                         this.replace_hits = None;
                         cx.notify();
@@ -2613,6 +3016,7 @@ impl GraphicsStudio {
                     .child(div().w(px(16.)))
                     .child(muted("Theme"))
                     .children(theme_chips)
+                    .child(gnav_btn("home-themes", "layout-grid-line", "More themes", self.themes_open).on_click(cx.listener(|this, _, _, cx| this.show_themes(!this.themes_open, false, cx))))
                     .child(div().w(px(16.)))
                     .child(muted("Branding"))
                     .children(brand_chips)
@@ -2670,7 +3074,16 @@ impl GraphicsStudio {
                     .child(div().px(px(10.)).py(px(8.)).text_size(px(15.)).font_weight(FontWeight::BOLD).text_color(c(TEXT)).child("Templates"))
                     .children(side),
             )
-            .child(col().flex_1().min_w_0().h_full().child(top_bar).child(content))
+            .child(
+                col().flex_1().min_w_0().h_full().child(top_bar).map(|d| {
+                    if self.themes_big {
+                        d.child(div().flex_1().w_full().min_h_0().child(self.theme_browser.clone().cached(StyleRefinement::default().size_full())))
+                    } else {
+                        d.child(content)
+                    }
+                }),
+            )
+            .children((self.themes_open && !self.themes_big).then(|| self.themes_side()))
     }
 
     /// Open a landing category (or Favourites / Recently used); clicking the open one closes it.
@@ -2802,11 +3215,13 @@ impl GraphicsStudio {
         }
         let footer = crate::pdf_export::footer(&settings);
         let task = cx.background_executor().spawn(async move {
-            let pages: Vec<crate::pdf_export::Page> = docs
-                .iter()
-                .map(|doc| crate::pdf_export::Page { title: doc.name.clone(), image: render_graphic(doc, &settings, &data, SETTLED, doc.width, doc.height, None) })
-                .collect();
-            crate::pdf_export::export(&pages, &name, &footer)
+            crate::isolation::guard::draw_result("the PDF pages", move || {
+                let pages: Vec<crate::pdf_export::Page> = docs
+                    .iter()
+                    .map(|doc| crate::pdf_export::Page { title: doc.name.clone(), image: render_graphic(doc, &settings, &data, SETTLED, doc.width, doc.height, None) })
+                    .collect();
+                crate::pdf_export::export(&pages, &name, &footer)
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -2861,6 +3276,34 @@ impl GraphicsStudio {
             .collect();
         let layer = self.selected.as_ref().and_then(|id| self.doc.layer(id)).cloned();
 
+        // The heading always says what the panel edits (CWXB-240 audit problem 5).
+        let heading_text = match &layer {
+            Some(l) => format!("Layer: {}", l.name),
+            None => "Graphic".to_string(),
+        };
+        let heading = row()
+            .justify_between()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(9.))
+            .border_b_1()
+            .border_color(c(BORDER))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(heading_text))
+            .when(layer.is_some(), |d| d.child(
+                div().id("gfx-side-graphic").flex_shrink_0().cursor_pointer().text_size(px(11.)).text_color(c(MUTED)).hover(|s| s.text_color(c(TEXT)))
+                    .child("Graphic settings")
+                    .on_click(cx.listener(|this, _, window, cx| this.select(None, window, cx))),
+            ))
+            .child(
+                div().id("gfx-side-hide").flex().items_center().gap(px(2.)).flex_shrink_0().cursor_pointer().text_size(px(11.)).text_color(c(MUTED)).hover(|s| s.text_color(c(TEXT)))
+                    .child("Hide")
+                    .child(crate::ui::icons::ri("arrow-right-s-line", 13., MUTED))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.side_open = false;
+                        cx.notify();
+                    })),
+            );
+
         let panel = col()
             .id("gfx-inspector")
             .w(px(320.))
@@ -2869,9 +3312,30 @@ impl GraphicsStudio {
             .bg(c(PANEL))
             .border_l_1()
             .border_color(c(BORDER))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .child(heading);
 
         let Some(layer) = layer else {
+            // CWXB-249: a chance map's amount and period are set on its map layer; offer that
+            // straight away instead of leaving it to be found in the layer list.
+            let chance = self
+                .doc
+                .layers
+                .iter()
+                .find(|l| matches!(&l.kind, LayerKind::RiskMap { spec } if crate::gfx::chance_map::parse(spec).is_some()))
+                .map(|l| l.id.clone());
+            let panel = match chance {
+                Some(id) => panel.child(
+                    col().p(px(12.)).gap(px(6.)).child(muted("This map shows the chance of more than an amount. Pick snow or ice, the amount (0.1\" and up) and 24, 48 or 72 hours:")).child(
+                        chip("chance-pick", "Choose the amount and period", false).on_click(cx.listener(move |this, _, window, cx| {
+                            this.selected = Some(id.clone());
+                            this.load_inputs(window, cx);
+                            cx.notify();
+                        })),
+                    ),
+                ),
+                None => panel,
+            };
             return panel.child(self.document_panel(cx)).child(self.layers_list(cx));
         };
 
@@ -3197,11 +3661,17 @@ impl GraphicsStudio {
                     let next = ChanceSpec { hours: h, ..now.clone() };
                     chip(("chance-hours", h as usize), format!("{h} hours"), now.hours == h).on_click(cx.listener(move |this, _, _, cx| set(this, cx, next.clone())))
                 });
+                // CWXB-58: the same chance from NOAA's GEFS ensemble (share of 31 runs).
+                let sources = [(false, "NOAA forecasters / Blend"), (true, "GEFS ensemble (31 runs)")].into_iter().enumerate().map(|(i, (ens, label))| {
+                    let next = ChanceSpec { ensemble: ens, ..now.clone() };
+                    chip(("chance-source", i), label, now.ensemble == ens).on_click(cx.listener(move |this, _, _, cx| set(this, cx, next.clone())))
+                });
                 kind_section = kind_section
-                    .child(muted("Chance of more than an amount around home (snow and ice: NOAA WPC; rain: NOAA Blend of Models)."))
+                    .child(muted("Chance of more than an amount around home (snow and ice: NOAA WPC; rain: NOAA Blend of Models; or the share of NOAA's 31 GEFS runs)."))
                     .child(row().flex_wrap().gap(px(4.)).children(kinds.collect::<Vec<_>>()))
                     .child(row().flex_wrap().gap(px(4.)).children(amounts.collect::<Vec<_>>()))
-                    .child(row().flex_wrap().gap(px(4.)).children(periods.collect::<Vec<_>>()));
+                    .child(row().flex_wrap().gap(px(4.)).children(periods.collect::<Vec<_>>()))
+                    .child(row().flex_wrap().gap(px(4.)).children(sources.collect::<Vec<_>>()));
             }
             LayerKind::RiskMap { spec } => {
                 // Pickers write the same "hazard:day" spec that Content takes.
@@ -3213,7 +3683,9 @@ impl GraphicsStudio {
                 let set = move |this: &mut Self, cx: &mut Context<Self>, hazard: String, day: u8| {
                     this.edit_layer(cx, true, |l| {
                         if let LayerKind::RiskMap { spec } = &mut l.kind {
-                            *spec = format!("{hazard}:{day}");
+                            // Keep any hand-painted counties.
+                            let painted = spec.split_once("|paint=").map(|(_, p)| format!("|paint={p}")).unwrap_or_default();
+                            *spec = format!("{hazard}:{day}{painted}");
                         }
                     });
                 };
@@ -3682,6 +4154,58 @@ impl GraphicsStudio {
             })
             .collect::<Vec<_>>();
 
+        // Hand painting on county maps: pick a colour, click counties on the
+        // canvas. Painted counties keep that colour over the model's.
+        let paint_section = match &layer.kind {
+            LayerKind::RiskMap { spec } if crate::gfx::riskmap::paintable(spec) => {
+                let painted = crate::gfx::riskmap::split_paint(spec).1.len();
+                let brush = self.paint_brush.clone();
+                let brushes = crate::gfx::riskmap::paint_palette(spec).into_iter().enumerate().map(|(i, (hex, name))| {
+                    let on = brush.as_deref() == Some(hex);
+                    row()
+                        .id(("paint-brush", i))
+                        .gap(px(6.))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .border_1()
+                        .when(on, |d| d.bg(crate::ui::ca(CYAN, 0.16)).border_color(crate::ui::ca(CYAN, 0.6)))
+                        .when(!on, |d| d.border_color(c(BORDER)).hover(|s| s.bg(c(PANEL_2))))
+                        .child(swatch(("paint-swatch", i), hex, false))
+                        .child(div().text_size(px(12.)).text_color(c(TEXT)).child(name))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.paint_brush = if this.paint_brush.as_deref() == Some(hex) { None } else { Some(hex.to_string()) };
+                            cx.notify();
+                        }))
+                }).collect::<Vec<_>>();
+                let erase_on = brush.as_deref() == Some("");
+                Some(
+                    section("Paint counties")
+                        .child(muted(if brush.is_some() { "Click counties on the canvas to paint them. Click the colour again to stop." } else { "Fix a county the model missed: pick a colour, then click counties on the canvas." }))
+                        .child(row().flex_wrap().gap(px(4.)).children(brushes))
+                        .child(
+                            row()
+                                .gap(px(6.))
+                                .flex_wrap()
+                                .child(chip("paint-erase", "Back to the model", erase_on).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.paint_brush = if erase_on { None } else { Some(String::new()) };
+                                    cx.notify();
+                                })))
+                                .when(painted > 0, |d| d.child(button_small("paint-clear", format!("Clear painting ({painted})")).on_click(cx.listener(|this, _, _, cx| {
+                                    this.paint_brush = None;
+                                    this.edit_layer(cx, true, |l| {
+                                        if let LayerKind::RiskMap { spec } = &mut l.kind {
+                                            *spec = crate::gfx::riskmap::clear_paint(spec);
+                                        }
+                                    });
+                                })))),
+                        ),
+                )
+            }
+            _ => None,
+        };
+
         let (visible, locked, rotation, opacity, delay, duration) = (
             layer.visible,
             layer.locked,
@@ -3698,10 +4222,11 @@ impl GraphicsStudio {
                     .child(
                         row()
                             .gap(px(6.))
-                            .child(button_small("up", "▲ Forward").on_click(cx.listener(|this, _, _, cx| this.move_layer(1, cx))))
-                            .child(button_small("down", "▼ Back").on_click(cx.listener(|this, _, _, cx| this.move_layer(-1, cx))))
-                            .child(button_small("dup", "Duplicate").on_click(cx.listener(|this, _, window, cx| this.duplicate_layer(window, cx))))
-                            .child(button_small("del", "Delete").on_click(cx.listener(|this, _, window, cx| this.delete_layer(window, cx)))),
+                            .flex_wrap()
+                            .child(button_small("side-up", "Bring forward").on_click(cx.listener(|this, _, _, cx| this.move_layer(1, cx))))
+                            .child(button_small("side-down", "Send back").on_click(cx.listener(|this, _, _, cx| this.move_layer(-1, cx))))
+                            .child(button_small("side-dup", "Duplicate").on_click(cx.listener(|this, _, window, cx| this.duplicate_layer(window, cx))))
+                            .child(button_danger("side-del", "Delete").on_click(cx.listener(|this, _, window, cx| this.delete_layer(window, cx)))),
                     )
                     .child(toggle("visible", "Visible", visible).on_click(cx.listener(|this, _, _, cx| {
                         this.edit_layer(cx, true, |l| l.visible = !l.visible);
@@ -3741,6 +4266,7 @@ impl GraphicsStudio {
                     .child(Input::new(&self.hex)),
             )
             .child(kind_section)
+            .children(paint_section)
             .child(layout_section)
             .child(anim_section)
             .child(
@@ -3932,7 +4458,7 @@ impl GraphicsStudio {
                         let doc = this.doc.clone();
                         let state = this.app.read(cx);
                         let (settings, data) = (state.settings.clone(), state.data.clone());
-                        let task = cx.background_executor().spawn(async move { crate::gfx::testing::run(&doc, &settings, &data) });
+                        let task = cx.background_executor().spawn(async move { crate::isolation::guard::draw("the graphic test", || crate::gfx::testing::run(&doc, &settings, &data)).unwrap_or_default() });
                         cx.spawn(async move |this, cx| {
                             let results = task.await;
                             let _ = this.update(cx, |this, cx| {
@@ -4272,12 +4798,7 @@ impl Render for GraphicsStudio {
                 _ => None,
             })
             .unwrap_or_default();
-        let doc_label = format!(
-            "{}{} • {} layers",
-            self.doc.name,
-            if self.dirty { " •" } else { "" },
-            self.doc.layers.len()
-        );
+        let doc_label = format!("{} · {} layers", self.doc.name, self.doc.layers.len());
         let displayed = self.template_preview.as_ref().unwrap_or(&self.doc);
         let doc_label = if browsing { displayed.name.clone() } else { doc_label };
         let overlay = displayed.is_overlay();
@@ -4285,57 +4806,102 @@ impl Render for GraphicsStudio {
         let show_grid = self.show_grid && !browsing;
         let guides = if browsing { Vec::new() } else { self.guides.clone() };
 
-        let library = self.library_panel(cx);
+        let library = (self.library_open && !browsing).then(|| self.library_panel(cx).into_any_element());
         let toolbar = if browsing {
-            row().px(px(12.)).py(px(6.)).gap(px(8.))
-                .child(button_small("add-template-workspace", "Add to Workspace").on_click(cx.listener(|this, _, window, cx| {
-                    if let Some(template) = this.template_preview.clone() {
-                        let saved = this.app.update(cx, |s, cx| {
-                            let saved = s.save_graphic(template);
-                            cx.notify();
-                            saved
-                        });
-                        if let Some(doc) = saved { this.open(doc, window, cx); }
-                    }
-                })))
-                .child(button_danger("template-take", "TAKE TO AIR").h(px(24.)).on_click(cx.listener(|this, _, _, cx| {
-                    // Straight from the template: nothing is added to the workspace.
-                    if let Some(doc) = this.template_preview.clone() {
-                        this.app.update(cx, |s, cx| {
-                            s.take_graphic(doc, Transition::Fade);
-                            cx.notify();
-                        });
-                    }
-                })))
-                .child(button_small("template-to-show", "Add to show").on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(doc) = this.template_preview.clone() {
-                        this.app.update(cx, |s, cx| {
-                            s.show.scenes.push(Scene::graphic(&doc));
-                            s.toast(ToastKind::Success, format!("Added \"{}\" to {}", doc.name, s.show.name));
-                            cx.notify();
-                        });
-                    }
-                })))
-                .child(button_small("close-template-preview", "Back to all graphics").on_click(cx.listener(|this, _, _, cx| {
-                    this.template_preview = None;
-                    this.preview = None;
-                    this.home = true;
-                    this.request_render(cx);
-                    cx.notify();
-                })))
-                .child(button_small("template-classic", "Switch Modern / Classic").on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(doc) = this.template_preview.as_mut() {
-                        let next = if crate::gfx::look::of(doc) == "modern" { "classic" } else { "modern" };
-                        crate::gfx::look::apply(doc, next);
+            use crate::ui::map_studio::ribbon::{group, rbig, rbig_tone};
+            div().id("gfx-template-ribbon").flex().flex_wrap().w_full().pt(px(2.)).bg(c(PANEL)).border_b_1().border_color(c(BORDER))
+                .child(group("Template", div().flex().gap(px(2.))
+                    .child(rbig("tpl-back", "arrow-left-line", "Back to all graphics", false).on_click(cx.listener(|this, _, _, cx| {
+                        this.template_preview = None;
+                        this.preview = None;
+                        this.home = true;
                         this.request_render(cx);
                         cx.notify();
-                    }
-                })))
+                    })))
+                    .child(rbig_tone("tpl-add", "file-add-line", "Add to Workspace", crate::ui::GREEN).on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(template) = this.template_preview.clone() {
+                            let saved = this.app.update(cx, |s, cx| {
+                                let saved = s.save_graphic(template);
+                                cx.notify();
+                                saved
+                            });
+                            if let Some(doc) = saved { this.open(doc, window, cx); }
+                        }
+                    })))
+                    .child(rbig("tpl-look", "palette-line", "Switch Modern / Classic", false).on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(doc) = this.template_preview.as_mut() {
+                            let next = if crate::gfx::look::of(doc) == "modern" { "classic" } else { "modern" };
+                            crate::gfx::look::apply(doc, next);
+                            this.request_render(cx);
+                            cx.notify();
+                        }
+                    })))
+                    .child(rbig("tpl-themes", "layout-grid-line", "More themes", self.themes_open).on_click(cx.listener(|this, _, _, cx| this.show_themes(!this.themes_open, false, cx))))))
+                .child(group("Send",div().flex().gap(px(2.))
+                    .child(rbig("tpl-show", "slideshow-line", "Add to show", false).on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(doc) = this.template_preview.clone() {
+                            this.app.update(cx, |s, cx| {
+                                s.show.scenes.push(Scene::graphic(&doc));
+                                s.toast(ToastKind::Success, format!("Added \"{}\" to {}", doc.name, s.show.name));
+                                cx.notify();
+                            });
+                        }
+                    })))
+                    .child(rbig_tone("tpl-take", "broadcast-line", "TAKE TO AIR", RED).on_click(cx.listener(|this, _, _, cx| {
+                        // Straight from the template: nothing is added to the workspace.
+                        if let Some(doc) = this.template_preview.clone() {
+                            this.app.update(cx, |s, cx| {
+                                s.take_graphic(doc, Transition::Fade);
+                                cx.notify();
+                            });
+                        }
+                    })))))
                 .into_any_element()
         } else {
-            self.toolbar(cx).into_any_element()
+            self.ribbon(cx).into_any_element()
         };
-        let inspector = (!browsing).then(|| self.inspector(cx).into_any_element());
+        if self.themes_big {
+            return col()
+                .size_full()
+                .bg(c(BG))
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::on_key))
+                .child(toolbar)
+                .child(div().flex_1().w_full().min_h_0().child(self.theme_browser.clone().cached(StyleRefinement::default().size_full())))
+                .into_any_element();
+        }
+        // The side panel, or the thin strip it folds to. Themes take its place while they're open.
+        let inspector = (!browsing || self.themes_open).then(|| {
+            if self.themes_open {
+                self.themes_side()
+            } else if self.side_open {
+                self.inspector(cx).into_any_element()
+            } else {
+                col()
+                    .id("gfx-side-strip")
+                    .w(px(30.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .pt(px(10.))
+                    .gap(px(8.))
+                    .bg(c(PANEL))
+                    .border_l_1()
+                    .border_color(c(BORDER))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(PANEL_2)))
+                    .child(crate::ui::icons::ri("arrow-left-s-line", 16., TEXT))
+                    .child(crate::ui::icons::ri("settings-3-line", 15., MUTED))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.side_open = true;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+        });
+        let replace = (self.replace_open && !browsing).then(|| {
+            div().px(px(12.)).py(px(8.)).bg(c(PANEL)).border_b_1().border_color(c(BORDER)).child(self.replace_row(cx)).into_any_element()
+        });
 
         let paint_slot = slot.clone();
         let viewport = canvas(
@@ -4403,43 +4969,61 @@ impl Render for GraphicsStudio {
         )
         .size_full();
 
-        row()
+        // Layout: ribbon on top, the canvas as large as
+        // the window allows, one editing panel on the right, the library as a pop-out, and a
+        // status line at the bottom.
+        let size_text = format!("{} × {}", doc_w as u32, doc_h as u32);
+        let saved_text = if browsing { "" } else if self.dirty { "Unsaved changes" } else { "Saved" };
+        col()
             .size_full()
-            .items_start()
             .bg(c(BG))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .child(library)
+            .child(toolbar)
+            .children(replace)
             .child(
-                col()
+                row()
                     .flex_1()
-                    .h_full()
-                    .min_w_0()
-                    .child(toolbar)
-                    .child(
-                        row()
-                            .px(px(12.))
-                            .py(px(6.))
-                            .gap(px(8.))
-                            .child(label(doc_label))
-                            .when(browsing, |d| d.child(badge("TEMPLATE PREVIEW", CYAN)))
-                            .child(badge(if overlay { "OVERLAY" } else { "FULL SCREEN" }, if overlay { 0xB48CFF } else { CYAN }))
-                            .when(self.playing.is_some(), |d| d.child(badge("PREVIEWING ANIMATION", RED))),
-                    )
+                    .min_h_0()
+                    .w_full()
+                    .items_start()
                     .child(
                         div()
-                            .id("gfx-canvas")
+                            .relative()
                             .flex_1()
-                            .w_full()
-                            .min_h_0()
-                            .p(px(12.))
-                            .child(viewport)
-                            .when(!browsing, |d| d.on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
-                                .on_mouse_move(cx.listener(Self::on_move))
-                                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))),
-                    ),
+                            .h_full()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id("gfx-canvas")
+                                    .size_full()
+                                    .p(px(12.))
+                                    .child(viewport)
+                                    .when(!browsing, |d| d.on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
+                                        .on_mouse_move(cx.listener(Self::on_move))
+                                        .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))),
+                            )
+                            .when_some(library, |d, lib| d.child(div().id("gfx-library-pop").occlude().absolute().top_0().left_0().h_full().child(lib))),
+                    )
+                    .children(inspector),
             )
-            .children(inspector)
+            .child(
+                row()
+                    .w_full()
+                    .flex_shrink_0()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(4.))
+                    .bg(c(PANEL))
+                    .border_t_1()
+                    .border_color(c(BORDER))
+                    .child(div().text_size(px(11.)).text_color(c(MUTED)).child(format!("{doc_label} · {size_text}")))
+                    .when(browsing, |d| d.child(badge("TEMPLATE PREVIEW", CYAN)))
+                    .child(badge(if overlay { "OVERLAY" } else { "FULL SCREEN" }, if overlay { 0xB48CFF } else { CYAN }))
+                    .when(self.playing.is_some(), |d| d.child(badge("PREVIEWING ANIMATION", RED)))
+                    .child(div().flex_1())
+                    .child(div().text_size(px(11.)).text_color(c(if self.dirty && !browsing { crate::ui::AMBER } else { MUTED })).child(saved_text)),
+            )
             .into_any_element()
     }
 }

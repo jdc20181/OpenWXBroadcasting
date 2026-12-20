@@ -44,8 +44,14 @@ and terms, not the OpenWX License. We don't relicense them. Read their licences 
 | Moil | Ruskerdax | [OpenGameArt](https://opengameart.org/content/moil) |
 | Catchy Swing | Doge | [OpenGameArt](https://opengameart.org/content/catchy-swing) |
 | Music Loop Bundle | Abstraction | [abstractionmusic.com](https://abstractionmusic.com) ([licence](../app/assets/music/abstraction/LICENSE.txt), installed with the app) |
+| 49 tracks in `app/assets/music/collection/` | Listed per track in [tracks.json](../app/assets/music/collection/tracks.json) | [Chosic](https://www.chosic.com/) (many first published on [Free Music Archive](https://freemusicarchive.org)) |
 
-Each source marks its recording CC0 ([CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)).
+Each source marks its recording CC0 ([CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/))
+or public domain. A few files in `collection/` still carry an older licence note inside the file
+(John Bartmann's "Public Domain Soundtrack Music: Album One" and Brendan Kinsella's Mozart sonata).
+Their Free Music Archive pages, checked December 18, 2026, list the
+[album](https://freemusicarchive.org/music/John_Bartmann/Public_Domain_Soundtrack_Music_Album_One/) as CC0 and the
+[sonata](https://freemusicarchive.org/music/Brendan_Kinsella/Mozarts_Piano_Sonata_in_B-flat_Major/) as public domain.
 
 ## Weather data
 

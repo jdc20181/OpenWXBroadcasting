@@ -1112,9 +1112,46 @@ fn draw_alert_pointer(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, a
     }
 }
 
+/// `area_rows` for forecast zones, whose names can be wider than a whole row ("Upper Slopes of the
+/// Eastern Washington Cascades Crest"): those break between words. Names that don't fit in
+/// `max_rows` are summed up in one more row, "+N more".
+fn long_area_rows(items: &[String], st: &crate::gfx::text::TextStyle, max_w: f32, max_rows: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    let mut placed = 0;
+    for (i, item) in items.iter().enumerate() {
+        let text = if i + 1 < items.len() { format!("{item},") } else { item.clone() };
+        if let Some(last) = rows.last_mut() {
+            let joined = format!("{last} {text}");
+            if measure(&joined, st) <= max_w {
+                *last = joined;
+                placed += 1;
+                continue;
+            }
+        }
+        let mut lines = wrap(&text, st, max_w);
+        if rows.len() + lines.len() > max_rows {
+            if !rows.is_empty() {
+                break;
+            }
+            // One name longer than the whole box: show what fits.
+            lines.truncate(max_rows);
+        }
+        rows.append(&mut lines);
+        placed += 1;
+    }
+    if placed < items.len() {
+        rows.push(format!("+{} more", items.len() - placed));
+    }
+    rows
+}
+
 /// Lay out `items` ("Gibson, IN", ...) as comma-separated rows that fit `max_w`, whole items only
 /// (a county is never split across rows). Past `max_rows`, the last row ends in "+N more".
+/// Names too long for one row get two more rows and break between words.
 pub fn area_rows(items: &[String], st: &crate::gfx::text::TextStyle, max_w: f32, max_rows: usize) -> Vec<String> {
+    if items.iter().any(|i| measure(i, st) > max_w) {
+        return long_area_rows(items, st, max_w, max_rows + 2);
+    }
     let mut rows: Vec<String> = Vec::new();
     let mut placed = 0;
     for item in items {
@@ -1509,6 +1546,24 @@ mod callout_tests {
         // Short lists fit on one row with no "+N more".
         let few = area_rows(&items[..2], &st, 596.0, 3);
         assert_eq!(few, vec!["Gibson, IN, Pike, IN".to_string()]);
+    }
+
+    #[test]
+    fn long_zone_names_wrap_inside_the_callout() {
+        let brand = crate::config::Settings::default().brand;
+        let st = style(&brand.font_body, Weight::SemiBold, 26.0, Color::WHITE);
+        let zones: Vec<String> = ["Upper Slopes of the Eastern Washington Cascades Crest", "Lower Slopes of the Eastern Washington Cascades Crest"]
+            .iter().map(|s| s.to_string()).collect();
+        let w = 420.0;
+        let rows = area_rows(&zones, &st, w, 2);
+        assert!(rows.iter().all(|r| measure(r, &st) <= w), "{rows:?}");
+        // Both names are there in full.
+        assert_eq!(rows.join(" "), zones.join(", "));
+        // Too many of them: whole names, then how many are left.
+        let many: Vec<String> = (0..9).map(|i| zones[i % 2].clone()).collect();
+        let rows = area_rows(&many, &st, w, 2);
+        assert!(rows.len() <= 5 && rows.iter().all(|r| measure(r, &st) <= w), "{rows:?}");
+        assert!(rows.last().unwrap().starts_with('+'), "{rows:?}");
     }
 }
 

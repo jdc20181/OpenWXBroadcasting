@@ -1,6 +1,6 @@
 [package]
 name = "openwx-broadcaster"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 license-file = "../LICENSE"
 description = "OpenWX Broadcasting - broadcast weather radar, graphics and presentation studio for community weather stations"
@@ -117,7 +117,7 @@ binaries = [
   { path = "openwx-relay", main = false },
   { path = "openwx", main = false },
 ]
-resources = [{ src = "assets/music/abstraction", target = "assets/music/abstraction" }]
+resources = [{ src = "assets/music/abstraction", target = "assets/music/abstraction" }, { src = "assets/music/collection", target = "assets/music/collection" }]
 # Double-clicking a show file opens it in OpenWX Broadcasting.
 file-associations = [{ extensions = ["openwxshow"], name = "OpenWX Show", description = "OpenWX Show", mime-type = "application/x-openwxshow", role = "editor" }]
 
@@ -132,3 +132,7 @@ depends = ["libxkbcommon0", "libwayland-client0", "libvulkan1", "speech-dispatch
 [package.metadata.packager.nsis]
 # Per-user install: no admin prompt. Your library (Documents\OpenWX) is never removed.
 installer-mode = "currentUser"
+# CWXB-243: branded installer pages (welcome/finish side image, page header, icon).
+header-image = "../brand/installer/header.bmp"
+sidebar-image = "../brand/installer/sidebar.bmp"
+installer-icon = "../brand/openwx.ico"

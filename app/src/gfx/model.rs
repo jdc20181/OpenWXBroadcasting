@@ -701,6 +701,22 @@ impl GraphicDoc {
         out
     }
 
+    /// The graphic as it goes out when nobody picked a state (posts, video and image exports,
+    /// thumbnails): its first state only, so layers of other states (a "With photo" table next
+    /// to the plain one) are not drawn on top of each other. None for a graphic without states.
+    /// The result has no states left, so applying it twice changes nothing.
+    pub fn default_view(&self) -> Option<GraphicDoc> {
+        if self.states.is_empty() {
+            return None;
+        }
+        let mut out = self.in_state("", &[]);
+        for l in &mut out.layers {
+            l.states.clear();
+        }
+        out.states.clear();
+        Some(out)
+    }
+
     /// The topmost visible layer with a hotspot under (x, y) in canvas pixels.
     pub fn hotspot_at(&self, x: f32, y: f32, state: &str) -> Option<(String, String)> {
         let shown = self.in_state(state, &[]);
@@ -1135,5 +1151,30 @@ impl AnimPreset {
         std::fs::create_dir_all(presets_dir())?;
         std::fs::write(presets_dir().join(format!("{}.json", self.name.replace(['/', '\\', ':'], "_"))), serde_json::to_string_pretty(self)?)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod default_view_tests {
+    use super::*;
+
+    /// Exports and posts show the first state only, and the view is stable when applied twice.
+    #[test]
+    fn default_view_shows_the_first_state_only() {
+        let mut doc = GraphicDoc::new("states", "Test", Some(Fill::solid("#000000")));
+        doc.states = vec!["Table".into(), "With photo".into()];
+        let mut table = Layer::rect("table", 0.0, 0.0, 10.0, 10.0, Fill::solid("#ffffff"), 0.0);
+        table.states = vec!["Table".into()];
+        let mut photo = Layer::rect("photo", 0.0, 0.0, 10.0, 10.0, Fill::solid("#ffffff"), 0.0);
+        photo.states = vec!["With photo".into()];
+        let always = Layer::rect("always", 0.0, 0.0, 10.0, 10.0, Fill::solid("#ffffff"), 0.0);
+        doc.layers = vec![table, photo, always];
+        let shown = |d: &GraphicDoc| d.layers.iter().filter(|l| l.visible).map(|l| l.name.clone()).collect::<Vec<_>>();
+        let view = doc.default_view().expect("has states");
+        assert_eq!(shown(&view), ["table", "always"]);
+        assert!(view.default_view().is_none(), "no states left");
+        let mut plain = doc.clone();
+        plain.states.clear();
+        assert!(plain.default_view().is_none());
     }
 }

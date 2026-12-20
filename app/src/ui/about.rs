@@ -108,6 +108,9 @@ impl AboutView {
                     .child(credit("OpenH264", "MP4 recording (Cisco OpenH264, BSD)"))
                     .child(credit("Remix Icon", "Interface icons, remixicon.com (Apache License 2.0)"))
                     .child(credit("Meteocons", "Weather icons in the Modern graphics look, by Bas Milius, github.com/basmilius/weather-icons (MIT License)"))
+                    .child(credit("Chosic (chosic.com)", "With special thanks: an amazing, well-organized catalog of CC0 music. Many of the bundled music tracks come from Chosic"))
+                    .child(credit("Abstraction Music (abstractionmusic.com)", "The Music Loop Bundle by Benjamin Burnes / Tallbeard Studios (CC0)"))
+                    .child(credit("CC0 music artists", "John Bartmann, Komiku, Loyalty Freak Music, Monplaisir, RandomMind, HoliznaCC0, HinaCC0, McFunkypants, Musopen and more: every track's artist and source is in Media > Music"))
                     .child(credit("NOAA NCEI", "1991-2020 station climate normals"))
                     .child(credit("NOAA air quality forecast guidance", "PM2.5, ozone and smoke forecasts (NWS map services)"))
                     .child(credit("Open-Meteo", "Ensemble spread, 16-day outlook, model comparison chart, soundings, place search (CC BY 4.0)")),

@@ -27,7 +27,7 @@ use crate::{
     },
     ui::{
         badge, button_primary, button_small, c, ca, chip, col, frame_view::{frame_canvas_with_trace, ImageSlot},
-        hex_color, kv, label, muted, row, section, slider, swatch, toggle, AMBER, BG, BORDER, CYAN, DIM, GREEN,
+        hex_color, kv, label, layer_browser::{LayerBrowser, LayerEvent, Pick}, muted, row, section, slider, swatch, toggle, AMBER, BG, BORDER, CYAN, DIM, GREEN,
         MUTED, PANEL, PANEL_2, RED, TEXT,
     },
 };
@@ -160,6 +160,14 @@ impl Tool {
             Tool::Arrange => "Drag the title, legend, time box, clock, watermark, sponsor badge or other on-air graphic so nothing overlaps. Reset in the On-Air tab.",
         }
     }
+}
+
+/// The Map layers panel: closed, beside the map, or filling Map Studio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Browse {
+    Closed,
+    Side,
+    Full,
 }
 
 /// The main things the map can show (the switch at the top of Map Studio).
@@ -412,6 +420,9 @@ pub struct MapStudio {
     /// Right-hand side panel (conditions, alerts, cells, feeds) shown.
     info_open: bool,
     layers_open: bool,
+    /// Map layers (CWXB-262): every layer as a picture tile, beside the map or filling the tab.
+    layer_browser: Entity<LayerBrowser>,
+    browse: Browse,
     exporting_map: bool,
     open_menu: Option<MapMenu>,
     forecast_picker: Option<ForecastPicker>,
@@ -443,8 +454,6 @@ pub struct MapStudio {
     /// Ribbon tab showing, and whether the ribbon is unfolded.
     ribbon: RibbonTab,
     ribbon_open: bool,
-    /// Horizontal scroll of the ribbon body (narrow windows): drives the ‹ › edge buttons.
-    ribbon_scroll: ScrollHandle,
     /// Window height at the last render: long drop-down menus scroll instead of running off it.
     win_h: f32,
     place_query: String,
@@ -611,6 +620,18 @@ impl MapStudio {
             }),
             cx.observe(&frames, |_, _, cx| cx.notify()),
         ];
+        let layer_browser = cx.new(|cx| LayerBrowser::new(app.clone(), window, cx));
+        subscriptions.push(cx.subscribe(&layer_browser, |this, _, event: &LayerEvent, cx| match *event {
+            LayerEvent::Pick(pick) => {
+                this.run_layer(pick, cx);
+                // From the full page, go back beside the map so the result is on screen.
+                if this.browse == Browse::Full {
+                    this.set_browse(Browse::Side, cx);
+                }
+            }
+            LayerEvent::Close => this.set_browse(Browse::Closed, cx),
+            LayerEvent::Resize => this.set_browse(if this.browse == Browse::Full { Browse::Side } else { Browse::Full }, cx),
+        }));
         subscriptions.push(cx.subscribe_in(&find_input, window, |this, state, event: &InputEvent, window, cx| {
             match event {
                 InputEvent::Change => {
@@ -717,6 +738,8 @@ impl MapStudio {
             cond_input,
             info_open: true,
             layers_open: true,
+            layer_browser,
+            browse: Browse::Closed,
             exporting_map: false,
             open_menu: None,
             forecast_picker: None,
@@ -735,7 +758,6 @@ impl MapStudio {
             menu_closed: None,
             ribbon: RibbonTab::Home,
             ribbon_open: true,
-            ribbon_scroll: ScrollHandle::new(),
             win_h: 900.,
             place_query: String::new(),
             cursor_text: None,
@@ -753,6 +775,7 @@ impl MapStudio {
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if [&self.title_input, &self.place_input, &self.text_input, &self.sponsor_input, &self.find_input].iter()
             .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+            || self.layer_browser.read(cx).typing(window, cx)
         {
             return;
         }
@@ -3880,11 +3903,14 @@ impl MapStudio {
                     Source::Gfs => crate::grid::GridModel::Gfs,
                     Source::Hrrr => crate::grid::GridModel::Hrrr,
                     Source::Nbm => crate::grid::GridModel::Nbm,
+                    Source::Rap => crate::grid::GridModel::Rap,
+                    Source::Rrfs3 => crate::grid::GridModel::Rrfs3,
                 };
                 if switching_model || !product.spans().contains(&map.data.loop_hours) {
                     map.data.loop_hours = match product.source() {
                         Source::Gfs => 72,
-                        Source::Hrrr => 24,
+                        Source::Hrrr | Source::Rrfs3 => 24,
+                        Source::Rap => 21,
                         Source::Nbm => 48,
                     };
                 }
@@ -3902,7 +3928,7 @@ impl MapStudio {
     }
 
     /// The grid field a NOAA product shows the same data as (hidden from the menu with GFS).
-    pub(super) fn noaa_field(product: crate::futurecast::Product) -> Option<DataField> {
+    pub(crate) fn noaa_field(product: crate::futurecast::Product) -> Option<DataField> {
         use crate::futurecast::Product;
         Some(match product {
             Product::Temperature => DataField::Temperature,
@@ -3922,7 +3948,7 @@ impl MapStudio {
     fn noaa_products(group: FieldGroup) -> &'static [crate::futurecast::Product] {
         use crate::futurecast::Product;
         match group {
-            FieldGroup::Precipitation => &[Product::Precipitation, Product::PrecipitationRate, Product::TotalPrecip, Product::GfsReflectivity, Product::HrrrReflectivity],
+            FieldGroup::Precipitation => &[Product::Precipitation, Product::PrecipitationRate, Product::TotalPrecip, Product::GfsReflectivity, Product::HrrrReflectivity, Product::RapReflectivity, Product::RrfsReflectivity],
             FieldGroup::Temperature => &[Product::Temperature, Product::DewPoint, Product::Humidity],
             FieldGroup::Wind => &[Product::Wind, Product::Gust, Product::Pressure],
             FieldGroup::Winter => &[Product::Snowfall, Product::Ice],
@@ -3987,6 +4013,8 @@ impl MapStudio {
                     Source::Gfs => Product::Precipitation,
                     Source::Hrrr => Product::HrrrReflectivity,
                     Source::Nbm => Product::Snowfall,
+                    Source::Rap => Product::RapReflectivity,
+                    Source::Rrfs3 => Product::RrfsReflectivity,
                 };
                 self.select_forecast_product(same_kind.unwrap_or(fallback), cx);
             }
@@ -4055,7 +4083,7 @@ impl MapStudio {
             for (i, option) in Self::noaa_products(group).iter().copied().enumerate().filter(|(_, p)| p.source() == source) {
                 let title = match option {
                     Product::Precipitation => "Rain, mix and snow",
-                    Product::GfsReflectivity | Product::HrrrReflectivity => "Simulated radar",
+                    Product::GfsReflectivity | Product::HrrrReflectivity | Product::RapReflectivity | Product::RrfsReflectivity => "Simulated radar",
                     other => other.label(),
                 };
                 products.push(chip(("fc-noaa", i), format!("{title} · NOAA"), noaa && current_noaa == option)
@@ -4135,7 +4163,7 @@ impl MapStudio {
                 })))
                 .when(live.data.model_pins.iter().any(Option::is_some), |d| d
                     .child(button_small("latest-model-run", "Use latest run").on_click(cx.listener(|this, _, _, cx| {
-                        this.app.update(cx, |s, _| s.update_live(|map| map.data.model_pins = [None; 3]));
+                        this.app.update(cx, |s, _| s.update_live(|map| map.data.model_pins = [None; crate::futurecast::Source::COUNT]));
                     }))))))
             .child(muted("NOAA products come straight from NOAA's model files. The other products are point forecasts on a grid over this view (Open-Meteo); switching model reloads them."))
     }
@@ -4151,12 +4179,8 @@ impl MapStudio {
         for field in DataField::ALL.into_iter().filter(|f| *f != DataField::Futurecast) {
             out.push((field.label().to_string(), format!("Forecast › {}", field.group().label()), format!("{} {}", field.viewer_label(), field.broadcast_title()), FindAction::Field(field)));
         }
-        for product in [Product::Precipitation, Product::PrecipitationRate, Product::TotalPrecip, Product::Temperature, Product::DewPoint, Product::Humidity, Product::Wind, Product::Gust, Product::Pressure, Product::GfsReflectivity, Product::HrrrReflectivity, Product::Snowfall, Product::Ice] {
-            out.push((format!("{} ({})", product.label(), match product.source() {
-                crate::futurecast::Source::Gfs => "GFS",
-                crate::futurecast::Source::Hrrr => "HRRR",
-                crate::futurecast::Source::Nbm => "NBM",
-            }), "Forecast › NOAA".to_string(), format!("{} futurecast noaa simulated radar", product.broadcast_title()), FindAction::Noaa(product)));
+        for product in [Product::Precipitation, Product::PrecipitationRate, Product::TotalPrecip, Product::Temperature, Product::DewPoint, Product::Humidity, Product::Wind, Product::Gust, Product::Pressure, Product::GfsReflectivity, Product::HrrrReflectivity, Product::RapReflectivity, Product::RrfsReflectivity, Product::Snowfall, Product::Ice] {
+            out.push((format!("{} ({})", product.label(), product.source().label()), "Forecast › NOAA".to_string(), format!("{} futurecast noaa simulated radar", product.broadcast_title()), FindAction::Noaa(product)));
         }
         for tool in Tool::DRAW.iter().chain(Tool::WEATHER.iter()).chain(Tool::SEVERE.iter()).chain(Tool::ONAIR.iter()) {
             out.push((tool.label().to_string(), "Draw & raise".to_string(), tool.hint().to_string(), FindAction::Tool(*tool)));
@@ -4176,6 +4200,7 @@ impl MapStudio {
         out.push(("Excessive rainfall outlook (WPC)".into(), "Outlooks".into(), "flood flooding rain excessive ero wpc outlook".into(), FindAction::Outlook(0, "ero")));
         out.push(("Fire weather outlook (SPC)".into(), "Outlooks".into(), "fire weather red flag dry outlook spc".into(), FindAction::Outlook(0, "fire")));
         for (title, extra, key) in [
+            ("Map layers (Ctrl+4)", "data discovery products layers pictures browse catalog all maps", "layers"),
             ("Refresh radar (F5)", "refresh reload radar update stuck blank map", "refresh"),
             ("Clear storm tracks", "storm track cone clear remove delete", "clear_tracks"),
             ("Warning countdowns on / off", "countdown svr tor min minutes warning labels", "countdowns"),
@@ -4208,7 +4233,7 @@ impl MapStudio {
                 Workspace::Graphics => "graphics studio editor templates design lower third",
                 Workspace::Show => "show builder rundown scenes take automated broadcast present",
                 Workspace::Live => "live go live stream streaming multistream destinations youtube facebook twitch kick rtmp output size 4k encoder webcam camera music 24/7 obs",
-                Workspace::Data => "data discovery products layers palettes",
+                Workspace::Desk => "weather desk home start page resume tools",
                 Workspace::Media => "media library images logo photos import exports recordings",
                 Workspace::Map => "",
             }.to_string(), FindAction::Workspace(ws)));
@@ -4218,7 +4243,7 @@ impl MapStudio {
             ("Community: closings and centers", "closings delays warming cooling centers schools", Modal::Community),
             ("Forecast editor", "station forecast edits highs lows override seven day 7-day", Modal::ForecastEditor),
             ("Data sources", "licenses lineage quality compliance credits noaa nws", Modal::DataSources),
-            ("Forecaster desk", "projects notebook decisions bookmarks calculations performance", Modal::Desk),
+            ("Forecaster notebook", "forecaster desk projects notebook decisions bookmarks calculations performance", Modal::Desk),
             ("History and case studies", "historical events past storms anniversary", Modal::History),
             ("Viewer submissions", "photos reports questions poll viewers moderation", Modal::Viewers),
             ("Publishing", "publish website social facebook discord slack schedule upload", Modal::Publishing),
@@ -4316,12 +4341,7 @@ impl MapStudio {
                 self.open_menu = None;
             }
             FindAction::Noaa(product) => {
-                self.forecast_group = match product {
-                    crate::futurecast::Product::Temperature | crate::futurecast::Product::DewPoint | crate::futurecast::Product::Humidity => FieldGroup::Temperature,
-                    crate::futurecast::Product::Wind | crate::futurecast::Product::Gust | crate::futurecast::Product::Pressure => FieldGroup::Wind,
-                    p if p.winter_choices().is_some() => FieldGroup::Winter,
-                    _ => FieldGroup::Precipitation,
-                };
+                self.forecast_group = Self::noaa_group(product);
                 self.select_forecast_product(product, cx);
                 self.open_menu = None;
             }
@@ -4356,6 +4376,7 @@ impl MapStudio {
             FindAction::Command(key) => {
                 self.open_menu = None;
                 match key {
+                    "layers" => self.open_layer_browser(cx),
                     "clear_tracks" => self.clear_storm_tracks(cx),
                     _ => self.app.update(cx, |s, cx| {
                         let home = s.settings.home;
@@ -4401,6 +4422,104 @@ impl MapStudio {
             }
         }
         cx.notify();
+    }
+
+    /// Open the Map layers panel (the button on the ribbon's tab row, Ctrl+4, the Weather Desk).
+    pub fn open_layer_browser(&mut self, cx: &mut Context<Self>) {
+        if self.browse == Browse::Closed {
+            self.set_browse(Browse::Side, cx);
+        }
+    }
+
+    fn set_browse(&mut self, browse: Browse, cx: &mut Context<Self>) {
+        self.browse = browse;
+        self.layer_browser.update(cx, |b, cx| b.set_open(browse != Browse::Closed, browse == Browse::Full, cx));
+        cx.notify();
+    }
+
+    /// A tile in the Map layers panel: exactly what the matching ribbon or menu choice does.
+    fn run_layer(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        let change = |this: &mut Self, f: &dyn Fn(&mut MapScene), cx: &mut Context<Self>| {
+            this.app.update(cx, |s, cx| {
+                s.update_live(f);
+                cx.notify();
+            });
+        };
+        match pick {
+            Pick::Radar => self.set_view_mode(ViewMode::LiveRadar, cx),
+            Pick::FutureRadar => {
+                let on = pick.is_on(&self.app.read(cx).live);
+                self.set_view_mode(ViewMode::LiveRadar, cx);
+                change(self, &|l| { l.radar.include_nowcast = !on; l.radar.mode = RadarMode::Loop; }, cx);
+            }
+            Pick::Site(product) => {
+                self.set_view_mode(ViewMode::SingleSite, cx);
+                change(self, &|l| l.radar.product = product, cx);
+            }
+            Pick::TwoUp => {
+                self.set_view_mode(ViewMode::LiveRadar, cx);
+                change(self, &|l| {
+                    l.layout = PanelLayout::Dual;
+                    edit_panel(l, 1, |p| p.product = PanelProduct::Velocity);
+                }, cx);
+            }
+            Pick::Satellite(channel) => {
+                change(self, &|l| l.satellite.channel = channel, cx);
+                self.set_view_mode(ViewMode::Satellite, cx);
+            }
+            Pick::Totals(window) => change(self, &|l| l.precip_total = if l.precip_total == Some(window) { None } else { Some(window) }, cx),
+            Pick::Field(field) => self.select_data_field(Some(field), cx),
+            Pick::Noaa(product) => {
+                self.forecast_group = Self::noaa_group(product);
+                self.select_forecast_product(product, cx);
+            }
+            Pick::Outlook(day, layer) => self.show_outlook(day, layer, cx),
+            Pick::Chance(spec) => {
+                let on = pick.is_on(&self.app.read(cx).live);
+                change(self, &|l| l.chance = (!on).then(|| spec.to_string()), cx);
+            }
+            Pick::Flag(flag) => {
+                change(self, &|l| flag.toggle(l), cx);
+                let state = self.app.read(cx);
+                let waiting = flag == crate::ui::layer_browser::Flag::StormTracks
+                    && state.live.storm_tracks
+                    && !state.data.analysis.tracks.iter().any(|t| !t.ended && t.points.len() >= 2);
+                if waiting {
+                    self.app.update(cx, |s, _| s.toast(ToastKind::Info, "Storm tracks build up from each radar update: paths appear after a few minutes."));
+                }
+            }
+            Pick::Rings => {
+                let home = self.app.read(cx).settings.home;
+                change(self, &|l| l.range_rings = if l.range_rings.is_some() { None } else { Some(RangeRings { lat: home.lat, lon: home.lon, ..RangeRings::default() }) }, cx);
+            }
+            Pick::StormTrack => self.set_tool(Tool::StormTrack, cx),
+            // Clicking the background that is on goes back to the station's own.
+            Pick::Basemap(basemap) => {
+                let usual = self.app.read(cx).settings.basemap;
+                change(self, &|l| l.basemap = if l.basemap == basemap && usual != basemap { usual } else { basemap }, cx);
+            }
+        }
+        // The settings on the left follow the layer that was picked.
+        self.tab = match pick {
+            Pick::Radar | Pick::FutureRadar | Pick::Site(_) | Pick::Totals(_) => LeftTab::Radar,
+            Pick::Satellite(_) => LeftTab::Satellite,
+            Pick::Field(_) | Pick::Noaa(_) => LeftTab::Data,
+            Pick::Outlook(..) => LeftTab::Severe,
+            Pick::TwoUp => LeftTab::Layout,
+            _ => self.tab,
+        };
+        cx.notify();
+    }
+
+    /// The forecast picker category a NOAA product belongs to.
+    fn noaa_group(product: crate::futurecast::Product) -> FieldGroup {
+        use crate::futurecast::Product;
+        match product {
+            Product::Temperature | Product::DewPoint | Product::Humidity => FieldGroup::Temperature,
+            Product::Wind | Product::Gust | Product::Pressure => FieldGroup::Wind,
+            p if p.winter_choices().is_some() => FieldGroup::Winter,
+            _ => FieldGroup::Precipitation,
+        }
     }
 
     /// Switch the map to the outlook view with a given SPC day and layer ("categorical",
@@ -4673,7 +4792,7 @@ impl MapStudio {
         }
         self.exporting_map = true;
         let compositor = self.app.read(cx).compositor.clone();
-        let task = cx.background_executor().spawn(async move { compositor.export_map_motion(gif) });
+        let task = cx.background_executor().spawn(async move { crate::isolation::guard::draw_result("the map motion export", move || compositor.export_map_motion(gif)) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -5442,7 +5561,9 @@ impl Render for MapStudio {
             None => None,
         };
         let menu_height = (f32::from(window.viewport_size().height) * 0.38).clamp(80., 300.);
-        let show_info = self.info_open && f32::from(window.viewport_size().width) >= 1100.0;
+        // With the Map layers panel open, the conditions panel needs a wide window to stay.
+        let width = f32::from(window.viewport_size().width);
+        let show_info = self.info_open && width >= if self.browse == Browse::Side { 1900.0 } else { 1100.0 };
         let hint = (self.tool != Tool::Pan).then(|| self.tool.hint());
         let timeline = self.timeline(cx);
         let pending_raise = matches!(self.drag, Some(Drag::Raise { tracing: false, .. }));
@@ -5470,6 +5591,21 @@ impl Render for MapStudio {
             })
         });
 
+        if self.browse == Browse::Full {
+            return col()
+                .size_full()
+                .bg(c(BG))
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::on_key))
+                .child(menu_bar)
+                .child(ribbon)
+                .child(div().flex_1().w_full().min_h_0().child(self.layer_browser.clone().cached(StyleRefinement::default().size_full())));
+        }
+        // Cached: it redraws when a layer turns on or off, not with every map frame.
+        let layers = (self.browse == Browse::Side).then(|| {
+            div().w(px(424.)).h_full().flex_shrink_0().border_l_1().border_color(c(BORDER))
+                .child(self.layer_browser.clone().cached(StyleRefinement::default().size_full()))
+        });
         let left = self.layers_open.then(|| self.left_panel(cx));
         let info = show_info.then(|| self.info_panel(cx));
         col()
@@ -5518,6 +5654,7 @@ impl Render for MapStudio {
                     .child(status)
                     .child(timeline),
             )
+            .children(layers)
             .children(info))
     }
 }

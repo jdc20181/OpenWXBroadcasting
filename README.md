@@ -42,14 +42,17 @@ Change anything later in **Settings**.
 
 ## What it does
 
+- **Weather Desk:** the home page. Pick up where you left off, see conditions and alerts, and open
+  any tool from one place.
 - **Map Studio:** live radar, satellite, warnings and watches, SPC severe outlooks, drought,
-  earthquakes, river gauges and NOAA computer models (HRRR and GFS), with storm tracking and
-  your own town labels.
-- **Graphics Studio:** hundreds of ready-made on-air graphics (forecasts, current conditions,
-  records, outlooks, history, explainers, holidays), each in full screen, vertical and square
-  sizes for TV and social media. Your station's name, colours and logo go on every one.
-- **Show Builder:** put maps and graphics in a rundown, add music, run it live or let it play
-  itself, and export it as an MP4 video.
+  earthquakes, river gauges and computer models (GFS, HRRR, RAP, RRFS, NBM, ECMWF and more), with
+  storm tracking and your own town labels. Pick from over 100 maps by picture.
+- **Graphics Studio:** thousands of ready-made on-air graphics (forecasts, current conditions,
+  records, outlooks, history, explainers, holidays), in full screen, vertical and square
+  sizes for TV and social media. Your station's name, colours and logo go on every one, and
+  twelve themes change the look of all of them at once.
+- **Show Builder:** put maps and graphics in a rundown, add music from the built-in library of free
+  tracks, run it live or let it play itself, and export it as an MP4 video.
 - **Severe Weather Mode:** warnings take over the screen the way the NWS issues them, with
   alert tones, a crawl and county lists.
 - **Winter Studio:** snow and ice maps, model comparisons and forecast zones you draw yourself.

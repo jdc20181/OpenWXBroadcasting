@@ -10,12 +10,14 @@ use crate::{
     app::{AppState, ToastKind},
     config::LibraryPaths,
     library::{self, human_size, MediaKind, IMAGE_EXTS},
-    ui::{badge, button_primary, button_small, c, chip, col, heading, label, muted, row, BG, BORDER, CYAN, MUTED, PANEL, PANEL_2, TEXT},
+    ui::{badge, button_primary, button_small, c, ca, chip, col, heading, label, muted, row, BG, BORDER, CYAN, MUTED, PANEL, PANEL_2, TEXT},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Library,
+    /// The music catalog (bundled CC0 tracks) and imported music.
+    Music,
     BrandKit,
     Exports,
 }
@@ -23,6 +25,7 @@ enum Tab {
 pub struct MediaView {
     app: Entity<AppState>,
     tab: Tab,
+    music: Entity<crate::ui::music_browser::MusicBrowser>,
     /// Media file whose license notes are open.
     selected: Option<String>,
     /// Source, license, credit, license end date.
@@ -31,15 +34,24 @@ pub struct MediaView {
 }
 
 impl MediaView {
+    /// CWXB-252: the top bar's Exports button lands here with the list fresh.
+    pub fn show_exports(&mut self, cx: &mut Context<Self>) {
+        self.tab = Tab::Exports;
+        self.app.update(cx, |s, _| s.exports = crate::library::list_exports());
+        cx.notify();
+    }
+
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![cx.observe(&app, |_, _, cx| cx.notify())];
         let meta_inputs = ["Source (where it came from)", "License (e.g. Licensed, CC BY 4.0, Station-owned)", "Credit line to show", "License ends (YYYY-MM-DD, blank = never)"]
             .into_iter()
             .map(|p| cx.new(|cx| InputState::new(window, cx).placeholder(p)))
             .collect();
+        let music = cx.new(|cx| crate::ui::music_browser::MusicBrowser::new(false, window, cx));
         Self {
             app,
             tab: Tab::Library,
+            music,
             selected: None,
             meta_inputs,
             _subscriptions: subscriptions,
@@ -219,6 +231,7 @@ impl Render for MediaView {
         let selected = self.selected.clone();
         let kit = crate::brandkit::list();
         let brand = state.settings.brand.clone();
+        let imported_music: Vec<(String, std::path::PathBuf)> = media.iter().filter(|m| library::is_audio(&m.path)).map(|m| (m.name.clone(), m.path.clone())).collect();
 
         let media_cards = media
             .iter()
@@ -406,6 +419,10 @@ impl Render for MediaView {
                         this.tab = Tab::Library;
                         cx.notify();
                     })))
+                    .child(chip("tab-music", format!("Music ({})", crate::audio_catalog::tracks().len() + imported_music.len()), self.tab == Tab::Music).on_click(cx.listener(|this, _, _, cx| {
+                        this.tab = Tab::Music;
+                        cx.notify();
+                    })))
                     .child(chip("tab-kit", format!("Brand kit ({})", kit.len()), self.tab == Tab::BrandKit).on_click(cx.listener(|this, _, _, cx| {
                         this.tab = Tab::BrandKit;
                         cx.notify();
@@ -478,6 +495,49 @@ impl Render for MediaView {
                             )
                         })
                         .child(row().flex_wrap().gap(px(14.)).children(media_cards)),
+                )
+            })
+            .when(self.tab == Tab::Music, |d| {
+                let playing = crate::audio_catalog::previewing().map(|(id, _)| id);
+                d.child(
+                    col()
+                        .p(px(20.))
+                        .gap(px(12.))
+                        .child(heading("Music"))
+                        .child(muted("The bundled CC0 music catalog: listen, star favorites, and set each track's use and season. Shows and scenes pick from the same catalog."))
+                        .child(self.music.clone())
+                        .child(label(format!("Your imported music ({})", imported_music.len())))
+                        .when(imported_music.is_empty(), |d| d.child(muted("Music you import in Show > Music > Import tracks… appears here.")))
+                        .children(imported_music.iter().enumerate().map(|(i, (name, path))| {
+                            let key = format!("media:{name}");
+                            let on = playing.as_deref() == Some(key.as_str());
+                            let path = path.clone();
+                            row()
+                                .id(("imported-music", i))
+                                .gap(px(10.))
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(6.))
+                                .hover(|s| s.bg(c(PANEL_2)))
+                                .child(
+                                    div()
+                                        .id(("imported-play", i))
+                                        .p(px(5.))
+                                        .rounded(px(14.))
+                                        .cursor_pointer()
+                                        .bg(ca(CYAN, 0.14))
+                                        .child(crate::ui::icons::ri(if on { "stop-line" } else { "play-line" }, 14., CYAN))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            if on {
+                                                crate::audio_catalog::stop_preview();
+                                            } else {
+                                                crate::audio_catalog::preview_path(&key, path.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(c(TEXT)).child(name.replace('_', " ")))
+                        })),
                 )
             })
             .when(self.tab == Tab::BrandKit, |d| d.child(self.brand_kit_panel(&kit, &brand, cx)))

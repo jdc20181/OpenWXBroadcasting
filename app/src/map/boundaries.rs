@@ -187,6 +187,16 @@ pub fn county_at(counties: &[County], lat: f64, lon: f64) -> Option<String> {
         .map(|c| c.name.clone())
 }
 
+/// State FIPS prefix of the state containing a point. None outside the US, or until the county
+/// file has been downloaded.
+pub fn state_at(lat: f64, lon: f64) -> Option<String> {
+    counties_named()?
+        .iter()
+        .filter(|c| lon >= c.bbox.0 && lon <= c.bbox.2 && lat >= c.bbox.1 && lat <= c.bbox.3)
+        .find(|c| c.rings.iter().any(|r| inside(r, lon, lat)))
+        .map(|c| c.state.clone())
+}
+
 fn inside(ring: &[(f64, f64)], x: f64, y: f64) -> bool {
     let mut c = false;
     let n = ring.len();

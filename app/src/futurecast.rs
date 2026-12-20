@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use futures_util::{stream, StreamExt};
 use grib::LatLons;
 
-use crate::{config::GeoView, grid::PrecipKind, net};
+use crate::{config::GeoView, grid::PrecipKind};
 
 pub const MAX_LEAD: u32 = 384;
 pub const SPANS: [u32; 9] = [3, 12, 24, 48, 72, 120, 168, 240, MAX_LEAD];
@@ -13,23 +13,35 @@ const RESOLUTION: f64 = 0.25;
 mod projected;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Source { Gfs, Hrrr, Nbm }
+pub enum Source { Gfs, Hrrr, Nbm, Rap, Rrfs3 }
 
 impl Source {
-    pub const ALL: [Self; 3] = [Self::Gfs, Self::Hrrr, Self::Nbm];
+    /// How many loop sources there are (size of every per-source array).
+    pub const COUNT: usize = 5;
+    pub const ALL: [Self; Self::COUNT] = [Self::Gfs, Self::Hrrr, Self::Nbm, Self::Rap, Self::Rrfs3];
 
     pub fn index(self) -> usize { self as usize }
 
     fn cache_kind(self) -> &'static str {
-        match self { Self::Gfs => "loop-gfs", Self::Hrrr => "loop-hrrr", Self::Nbm => "loop-nbm" }
+        match self { Self::Gfs => "loop-gfs", Self::Hrrr => "loop-hrrr", Self::Nbm => "loop-nbm", Self::Rap => "loop-rap", Self::Rrfs3 => "loop-rrfs3" }
     }
 
     pub fn label(self) -> &'static str {
-        match self { Self::Gfs => "GFS", Self::Hrrr => "HRRR", Self::Nbm => "NBM" }
+        match self { Self::Gfs => "GFS", Self::Hrrr => "HRRR", Self::Nbm => "NBM", Self::Rap => "RAP", Self::Rrfs3 => "RRFS 3 km" }
     }
 
     fn max_lead(self) -> i64 {
-        match self { Self::Gfs => i64::from(MAX_LEAD), Self::Hrrr => 48, Self::Nbm => 264 }
+        match self { Self::Gfs => i64::from(MAX_LEAD), Self::Hrrr => 48, Self::Nbm => 264, Self::Rap => 21, Self::Rrfs3 => 48 }
+    }
+
+    /// RAP and RRFS 3 km loops are read straight from NOAA NOMADS (CWXB-58 step 3): the relay's
+    /// model-frame route only serves GFS, HRRR and NBM.
+    fn direct_model(self) -> Option<crate::grid::GridModel> {
+        match self {
+            Self::Rap => Some(crate::grid::GridModel::Rap),
+            Self::Rrfs3 => Some(crate::grid::GridModel::Rrfs3),
+            _ => None,
+        }
     }
 }
 
@@ -67,6 +79,10 @@ pub enum Product {
     Gust,
     /// GFS mean sea-level pressure.
     Pressure,
+    /// RAP composite reflectivity (simulated radar), NOAA NOMADS hourly runs.
+    RapReflectivity,
+    /// RRFS 3 km composite reflectivity (simulated radar), NOAA NOMADS.
+    RrfsReflectivity,
 }
 
 impl Product {
@@ -74,13 +90,15 @@ impl Product {
     pub const PICKER_GROUPS: [(&'static str, &'static [Self]); 4] = [
         ("Precipitation", &[Self::Precipitation, Self::PrecipitationRate, Self::TotalPrecip]),
         ("Surface", &[Self::Temperature, Self::DewPoint, Self::Humidity, Self::Wind, Self::Gust, Self::Pressure]),
-        ("Simulated radar", &[Self::GfsReflectivity, Self::HrrrReflectivity]),
+        ("Simulated radar", &[Self::GfsReflectivity, Self::HrrrReflectivity, Self::RapReflectivity, Self::RrfsReflectivity]),
         ("Winter", &[Self::Snowfall, Self::Ice]),
     ];
 
     pub fn source(self) -> Source {
         match self {
             Self::HrrrReflectivity => Source::Hrrr,
+            Self::RapReflectivity => Source::Rap,
+            Self::RrfsReflectivity => Source::Rrfs3,
             Self::Snowfall | Self::Ice | Self::SnowfallLow | Self::SnowfallHigh | Self::IceLow | Self::IceHigh | Self::SnowfallChance | Self::IceChance => Source::Nbm,
             _ => Source::Gfs,
         }
@@ -97,7 +115,7 @@ impl Product {
             Self::Gust => "Wind Gust Forecast",
             Self::Pressure => "Pressure Forecast",
             Self::Temperature => "Temperature Outlook",
-            Self::GfsReflectivity | Self::HrrrReflectivity => "Future Radar",
+            Self::GfsReflectivity | Self::HrrrReflectivity | Self::RapReflectivity | Self::RrfsReflectivity => "Future Radar",
             Self::Snowfall => "Snowfall Forecast",
             Self::SnowfallLow => "Low-End Snowfall Forecast",
             Self::SnowfallHigh => "High-End Snowfall Forecast",
@@ -119,7 +137,8 @@ impl Product {
 
     pub fn projected_slot(self) -> Option<usize> {
         match self {
-            Self::HrrrReflectivity => Some(0),
+            // RAP and RRFS loops are their own ModelLoops, so their reflectivity also uses slot 0.
+            Self::HrrrReflectivity | Self::RapReflectivity | Self::RrfsReflectivity => Some(0),
             Self::Snowfall => Some(1),
             Self::Ice => Some(2),
             Self::SnowfallLow => Some(3),
@@ -135,7 +154,8 @@ impl Product {
     pub fn spans(self) -> &'static [u32] {
         match self.source() {
             Source::Gfs => &SPANS,
-            Source::Hrrr => &[3, 6, 12, 24, 48],
+            Source::Hrrr | Source::Rrfs3 => &[3, 6, 12, 24, 48],
+            Source::Rap => &[3, 6, 12, 21],
             Source::Nbm => &[12, 24, 48, 72, 120, 168, 264],
         }
     }
@@ -152,6 +172,8 @@ impl Product {
             Self::Pressure => "Sea-level pressure",
             Self::Temperature => "Temperature",
             Self::GfsReflectivity | Self::HrrrReflectivity => "Simulated radar",
+            Self::RapReflectivity => "Simulated radar (RAP)",
+            Self::RrfsReflectivity => "Simulated radar (RRFS 3 km)",
             Self::Snowfall => "6h snowfall",
             Self::Ice => "6h flat ice",
             Self::SnowfallLow => "6h snowfall P10",
@@ -540,9 +562,15 @@ fn forecast_leads(first: i64, hours: u32) -> Vec<i64> {
     leads
 }
 
+/// Where a loop's files sit in the model cache. Direct NOMADS files (RAP / RRFS 3 km) hold the
+/// whole CONUS field, so one entry serves every view; relay files are cut to the region.
+fn cache_area(source: Source, region: Region) -> crate::model_cache::Box4 {
+    if source.direct_model().is_some() { (0, 0, 0, 0) } else { region.cache_box() }
+}
+
 /// The newest run on disk for a region, if it is recent enough to show while a newer one loads.
 pub fn saved_run(source: Source, region: Region) -> Option<i64> {
-    let run = crate::model_cache::newest_run(source.cache_kind(), region.cache_box())?;
+    let run = crate::model_cache::newest_run(source.cache_kind(), cache_area(source, region))?;
     (0..=36 * 3600).contains(&(chrono::Utc::now().timestamp() - run)).then_some(run)
 }
 
@@ -556,16 +584,17 @@ pub async fn fetch(base: &str, region: Region, hours: u32, source: Source, pin: 
     } else if let Some(pin) = pin {
         ensure!((0..=72 * 3600).contains(&(now - pin.run)), "Pinned NOAA run has expired");
         (pin.run, pin.start)
+    } else if let Some(model) = source.direct_model() {
+        // Newest NOMADS run whose last file of this loop is out.
+        (crate::grid::noaa::loop_run(model, hours.min(source.max_lead() as u32)).await?, now)
     } else {
-        let run = net::get_json(&format!("{base}/model-run")).await?["run"]
-            .as_i64().context("Missing NOAA run")?;
-        ensure!((6 * 3600..=18 * 3600).contains(&(now - run)), "NOAA run is out of date");
-        (run, now)
+        // Worked out here, the same rule as the relay's model-run route (which can time out).
+        (crate::grid::noaa::cycle_run(now), now)
     };
     let first = ((start - run).div_euclid(3600)).max(1);
     let leads = match source {
         Source::Gfs => forecast_leads(first, hours),
-        Source::Hrrr => aligned(first, (first + i64::from(hours)).min(source.max_lead()), if hours > 24 { 2 } else { 1 }).collect(),
+        Source::Hrrr | Source::Rap | Source::Rrfs3 => aligned(first, (first + i64::from(hours)).min(source.max_lead()), if hours > 24 { 2 } else { 1 }).collect(),
         Source::Nbm => (((first + 5) / 6 * 6)..=(first + i64::from(hours)).min(source.max_lead()))
             .step_by(6).collect(),
     };
@@ -578,13 +607,23 @@ pub async fn fetch(base: &str, region: Region, hours: u32, source: Source, pin: 
                 source.label().to_ascii_lowercase(), region.south, region.west, region.north, region.east
             );
             async move {
-                let (kind, area) = (source.cache_kind(), region.cache_box());
+                let (kind, area) = (source.cache_kind(), cache_area(source, region));
                 let bytes = match crate::model_cache::get(kind, area, run, lead) {
                     Some(bytes) => bytes::Bytes::from(bytes),
                     None if saved.is_some() => anyhow::bail!("not saved"),
+                    None if source.direct_model().is_some() => {
+                        let model = source.direct_model().context("direct model")?;
+                        let bytes = crate::grid::noaa::reflectivity_file(model, run, lead, std::time::Duration::from_secs(35)).await?;
+                        crate::model_cache::put(kind, area, run, lead, &bytes);
+                        bytes
+                    }
                     None => {
-                        let response = net::get_logged(&url, std::time::Duration::from_secs(35)).await?;
-                        let bytes = response.bytes().await?;
+                        // NOAA directly first, the relay as the backup.
+                        let label = source.label().to_ascii_lowercase();
+                        let fields = if source == Source::Gfs { "standard" } else { "" };
+                        let direct = crate::grid::noaa::nomads_filter_url(&label, fields, run, lead, region.south, region.west, region.north, region.east);
+                        let relay_path = url.split("/api/weatherbroadcaster/").nth(1).unwrap_or_default().to_string();
+                        let bytes = crate::grid::noaa::nomads_or_relay(direct, &relay_path, std::time::Duration::from_secs(35)).await?;
                         ensure!(bytes.len() <= 8 * 1024 * 1024, "GFS response too large");
                         crate::model_cache::put(kind, area, run, lead, &bytes);
                         bytes
@@ -596,7 +635,11 @@ pub async fn fetch(base: &str, region: Region, hours: u32, source: Source, pin: 
                     Ok(ModelFrame {
                         time, north: 0.0, west: 0.0, width: 0, height: 0,
                         rate: Vec::new(), instantaneous_rate: false, kind: Vec::new(), temperature: None, reflectivity: None, apcp: None, surface: Default::default(),
-                        projected: Some(projected::decode(&bytes, source, lead)?),
+                        projected: Some({
+                            let fields = projected::decode(&bytes, source, lead)?;
+                            // Whole-CONUS RAP / RRFS fields: keep only the loop's region.
+                            if source.direct_model().is_some() { fields.crop(region.south, region.west, region.north, region.east) } else { fields }
+                        }),
                     })
                 }).await?
             }
@@ -692,7 +735,7 @@ mod tests {
             let region = Region::for_view(view).unwrap();
             let time = |saved| {
                 let start = std::time::Instant::now();
-                let model = net::runtime().block_on(fetch(&base, region, 48, source, None, saved));
+                let model = crate::net::runtime().block_on(fetch(&base, region, 48, source, None, saved));
                 (model, start.elapsed().as_secs_f32())
             };
             let (first, t1) = time(None);

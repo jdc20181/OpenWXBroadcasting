@@ -492,26 +492,49 @@ fn decode(bytes: &[u8], points: &[(f64, f64)]) -> Result<HashMap<F, Vec<f32>>> {
 /// (Unix seconds). Used by the "chance of" graphics (WPC winter probabilities, NBM rain
 /// probabilities) on Lambert or lat/lon grids.
 pub fn sample_first_record(bytes: &[u8], points: &[(f64, f64)]) -> Result<(Vec<f32>, i64)> {
+    let (mut records, run) = sample_records(bytes, points, 1)?;
+    Ok((records.swap_remove(0), run))
+}
+
+/// Up to `max` records of a GRIB2 file sampled at `points` (all records share one grid), with the
+/// run's reference time. Used by the GEFS ensemble chance maps (CWXB-58), whose byte range holds
+/// precipitation and its rain / snow / ice shares together.
+pub fn sample_records(bytes: &[u8], points: &[(f64, f64)], max: usize) -> Result<(Vec<Vec<f32>>, i64)> {
     let message = grib::from_reader(std::io::Cursor::new(bytes))?;
-    let (_, field) = message.iter().next().context("GRIB file has no records")?;
+    let mut out = Vec::new();
+    let mut run = 0;
+    let mut sampler: Option<(Vec<usize>, usize, Sampler)> = None;
+    for (_, field) in message.iter().take(max) {
+        let (records, r) = sample_field(field, points, &mut sampler)?;
+        out.push(records);
+        run = r;
+    }
+    ensure!(!out.is_empty(), "GRIB file has no records");
+    Ok((out, run))
+}
+
+fn sample_field<R: grib::Grib2Read>(field: grib::SubMessage<'_, R>, points: &[(f64, f64)], sampler_cache: &mut Option<(Vec<usize>, usize, Sampler)>) -> Result<(Vec<f32>, i64)> {
     let t = field.identification().ref_time_unchecked();
     let run = chrono::NaiveDate::from_ymd_opt(t.year as i32, t.month as u32, t.day as u32)
         .and_then(|d| d.and_hms_opt(t.hour as u32, t.minute as u32, t.second as u32))
         .context("GRIB reference time is invalid")?
         .and_utc()
         .timestamp();
-    let (index, cells_len, sampler) = if let Ok(grib::GridDefinitionTemplateValues::Template30(spec)) = grib::GridDefinitionTemplateValues::try_from(field.grid_def()) {
-        let spec = LambertSpec::new(&spec)?;
-        let index = field.ij()?.map(|(i, j)| j * spec.ni + i).collect::<Vec<_>>();
-        ensure!(index.iter().all(|k| *k < spec.ni * spec.nj), "NOAA grid indices are out of range");
-        (index, spec.ni * spec.nj, Sampler::lambert(&spec, points))
-    } else {
-        let coordinates: Vec<(f64, f64)> = field.latlons()?.map(|(lat, lon)| (lat as f64, (lon as f64 + 180.0).rem_euclid(360.0) - 180.0)).collect();
-        ensure!(!coordinates.is_empty() && coordinates.len() <= 4_000_000, "grid is empty or too large");
-        (((0..coordinates.len()).collect()), coordinates.len(), Sampler::nearest(&coordinates, points))
-    };
+    if sampler_cache.is_none() {
+        *sampler_cache = Some(if let Ok(grib::GridDefinitionTemplateValues::Template30(spec)) = grib::GridDefinitionTemplateValues::try_from(field.grid_def()) {
+            let spec = LambertSpec::new(&spec)?;
+            let index = field.ij()?.map(|(i, j)| j * spec.ni + i).collect::<Vec<_>>();
+            ensure!(index.iter().all(|k| *k < spec.ni * spec.nj), "NOAA grid indices are out of range");
+            (index, spec.ni * spec.nj, Sampler::lambert(&spec, points))
+        } else {
+            let coordinates: Vec<(f64, f64)> = field.latlons()?.map(|(lat, lon)| (lat as f64, (lon as f64 + 180.0).rem_euclid(360.0) - 180.0)).collect();
+            ensure!(!coordinates.is_empty() && coordinates.len() <= 4_000_000, "grid is empty or too large");
+            (((0..coordinates.len()).collect()), coordinates.len(), Sampler::nearest(&coordinates, points))
+        });
+    }
+    let (index, cells_len, sampler) = sampler_cache.as_ref().context("sampler")?;
     let decoder = grib::Grib2SubmessageDecoder::from(field)?;
-    let mut cells = vec![f32::NAN; cells_len];
+    let mut cells = vec![f32::NAN; *cells_len];
     for (k, value) in index.iter().zip(decoder.dispatch()?) {
         cells[*k] = value;
     }
@@ -541,6 +564,12 @@ enum Feed {
     Rrfs,
     /// ECMWF open data (its Amazon mirror): only the map's fields, by byte range.
     Ecmwf,
+    /// NOAA RAP 13 km CONUS files on NOMADS, hourly runs: only the map's fields, by byte range.
+    /// Not through the relay: its runs are 6-hourly and at least 6 hours old, which would leave
+    /// little of a 21-hour RAP run (CWXB-58).
+    Rap,
+    /// NOAA RRFS 3 km CONUS files on NOMADS: only the map's fields, by byte range.
+    Rrfs3,
 }
 
 fn feed(model: GridModel) -> Option<Feed> {
@@ -552,6 +581,8 @@ fn feed(model: GridModel) -> Option<Feed> {
         GridModel::Icon => Feed::Relay("icon"),
         GridModel::Nam => Feed::Rrfs,
         GridModel::Gem => Feed::Gem,
+        GridModel::Rap => Feed::Rap,
+        GridModel::Rrfs3 => Feed::Rrfs3,
         GridModel::Ecmwf => Feed::Ecmwf,
         GridModel::Blend => return None,
     })
@@ -567,7 +598,7 @@ pub fn has_upper_air(model: GridModel) -> bool {
 fn step_at(model: GridModel, lead: i64) -> i64 {
     match model {
         GridModel::Gfs => if lead <= 120 { 1 } else { 3 },
-        GridModel::Hrrr | GridModel::Nam => 1,
+        GridModel::Hrrr | GridModel::Nam | GridModel::Rap | GridModel::Rrfs3 => 1,
         GridModel::Nbm => if lead <= 48 { 1 } else if lead <= 192 { 3 } else { 6 },
         GridModel::Gem => if lead <= 192 { 3 } else { 6 },
         GridModel::Ecmwf => if lead <= 144 { 3 } else { 6 },
@@ -580,7 +611,7 @@ fn step_at(model: GridModel, lead: i64) -> i64 {
 /// North America files (RRFS) keep it short.
 fn hourly_window(model: GridModel) -> i64 {
     match model {
-        GridModel::Nam => 6,
+        GridModel::Nam | GridModel::Rrfs3 => 6,
         GridModel::Icon => 12,
         _ => HOURLY_LEADS,
     }
@@ -590,6 +621,8 @@ fn hourly_window(model: GridModel) -> i64 {
 fn cycle_hours(model: GridModel) -> i64 {
     match model {
         GridModel::Gem | GridModel::Ecmwf | GridModel::Icon => 12,
+        // A new RAP run every hour.
+        GridModel::Rap => 1,
         _ => 6,
     }
 }
@@ -597,7 +630,7 @@ fn cycle_hours(model: GridModel) -> i64 {
 /// Hours after a run's start before its files are usually all out.
 fn publish_delay(model: GridModel) -> i64 {
     match model {
-        GridModel::Nam => 2,
+        GridModel::Nam | GridModel::Rap | GridModel::Rrfs3 => 2,
         GridModel::Gem => 6,
         GridModel::Ecmwf => 8,
         _ => 4,
@@ -623,8 +656,101 @@ async fn latest_run(model: GridModel, feed: Feed, hours: u32, timeout: std::time
     Err(last_error.unwrap_or_else(|| anyhow!("no run")).context(format!("No recent {} run is out yet", model.credit())))
 }
 
+/// Newest RAP / RRFS 3 km run with `hours` of loop out (future radar loops).
+pub async fn loop_run(model: GridModel, hours: u32) -> Result<i64> {
+    let feed = feed(model).filter(|f| matches!(f, Feed::Rap | Feed::Rrfs3)).ok_or_else(|| anyhow!("{} loops aren't read from NOMADS", model.credit()))?;
+    latest_run(model, feed, hours, std::time::Duration::from_secs(20)).await
+}
+
+/// One hour's composite reflectivity (REFC) record of a RAP / RRFS 3 km file, by byte range from
+/// its .idx (whole CONUS; the loop crops it to its region after decoding).
+pub async fn reflectivity_file(model: GridModel, run: i64, lead: i64, timeout: std::time::Duration) -> Result<bytes::Bytes> {
+    let (date, hh) = run_parts(run);
+    let file = match model {
+        GridModel::Rap => rap_url(&date, &hh, lead),
+        GridModel::Rrfs3 => rrfs3_url(&date, &hh, lead),
+        _ => anyhow::bail!("{} loops aren't read from NOMADS", model.credit()),
+    };
+    let index = crate::net::check(crate::net::http().get(format!("{file}.idx")).timeout(timeout).send().await?).await?.text().await?;
+    let lines: Vec<(u64, &str)> = index.lines().filter_map(|l| Some((l.split(':').nth(1)?.parse().ok()?, l))).collect();
+    let (k, (start, _)) = lines
+        .iter()
+        .enumerate()
+        .find(|(_, (_, l))| l.contains(":REFC:entire atmosphere") && !l.contains(" ave ") && !l.contains(" max "))
+        .with_context(|| format!("{} file has no composite reflectivity", model.credit()))?;
+    let range = lines.get(k + 1).map_or(format!("bytes={start}-"), |(next, _)| format!("bytes={start}-{}", next - 1));
+    let response = crate::net::check(crate::net::http().get(&file).header("Range", range).timeout(timeout).send().await?).await?;
+    Ok(response.bytes().await?)
+}
+
 fn run_label(run: i64) -> String {
     chrono::DateTime::from_timestamp(run, 0).map(|t| t.format("%Y-%m-%d %HZ").to_string()).unwrap_or_default()
+}
+
+/// The newest 00/06/12/18 UTC run with every file out: one full cycle back, the same rule the
+/// relay's model-run route uses. Worked out here, so a slow or unreachable relay no longer
+/// stops model maps.
+pub fn cycle_run(now: i64) -> i64 {
+    const CYCLE: i64 = 6 * 3600;
+    (now - CYCLE).div_euclid(CYCLE) * CYCLE
+}
+
+/// NOAA's own NOMADS filter link for a model file cropped to a region: the same link the relay's
+/// model-frame route builds, so the app reads NOAA directly and uses the relay only as a backup.
+/// `fields`: "grid" (map grid), "standard" (futurecast) or "" (reflectivity / precipitation
+/// only). None for sources NOMADS doesn't filter.
+pub fn nomads_filter_url(source: &str, fields: &str, run: i64, lead: i64, south: f64, west: f64, north: f64, east: f64) -> Option<String> {
+    let (date, hh) = run_parts(run);
+    // Whole 5° like the relay, so neighbouring views share files.
+    let s = ((south / 5.0).floor() * 5.0) as i32;
+    let w = ((west / 5.0).floor() * 5.0) as i32;
+    let n = ((north / 5.0).ceil() * 5.0) as i32;
+    let e = ((east / 5.0).ceil() * 5.0) as i32;
+    let grid = fields == "grid";
+    const RAPID_GRID: &str = "lev_2_m_above_ground=on&lev_10_m_above_ground=on&lev_surface=on&lev_mean_sea_level=on&lev_entire_atmosphere=on&var_TMP=on&var_DPT=on&var_RH=on&var_UGRD=on&var_VGRD=on&var_GUST=on&var_MSLMA=on&var_TCDC=on&var_APCP=on&var_CAPE=on&var_CRAIN=on&var_CSNOW=on&var_CFRZR=on&var_CICEP=on";
+    const REFC: &str = "lev_entire_atmosphere=on&var_REFC=on";
+    let (script, dir, file, vars) = match source {
+        "hrrr" => ("hrrr_2d", format!("/hrrr.{date}/conus"), format!("hrrr.t{hh}z.wrfsfcf{lead:02}.grib2"), if grid { RAPID_GRID.to_string() } else { REFC.to_string() }),
+        "rap" => ("rap", format!("/rap.{date}"), format!("rap.t{hh}z.awp130pgrbf{lead:02}.grib2"), if grid { RAPID_GRID.to_string() } else { REFC.to_string() }),
+        "nbm" => ("blend", format!("/blend.{date}/{hh}/core"), format!("blend.t{hh}z.core.f{lead:03}.co.grib2"), {
+            let mut v = "lev_surface=on&var_ASNOW=on&var_FICEAC=on".to_string();
+            if grid {
+                v.push_str("&lev_2_m_above_ground=on&lev_10_m_above_ground=on&var_TMP=on&var_DPT=on&var_RH=on&var_WIND=on&var_WDIR=on&var_GUST=on&var_TCDC=on&var_APCP=on&var_CAPE=on&var_PTYPE=on&var_TSTM=on");
+            }
+            v
+        }),
+        "gfs" => ("gfs_0p25", format!("/gfs.{date}/{hh}/atmos"), format!("gfs.t{hh}z.pgrb2.0p25.f{lead:03}"), {
+            let mut v = "lev_surface=on&var_PRATE=on&var_CRAIN=on&var_CSNOW=on&var_CICEP=on&var_CFRZR=on".to_string();
+            match fields {
+                "standard" => v.push_str("&lev_2_m_above_ground=on&var_TMP=on&var_DPT=on&var_RH=on&lev_entire_atmosphere=on&var_REFC=on&var_APCP=on&lev_10_m_above_ground=on&var_UGRD=on&var_VGRD=on&var_GUST=on&lev_mean_sea_level=on&var_PRMSL=on"),
+                "grid" => v.push_str("&lev_2_m_above_ground=on&lev_10_m_above_ground=on&lev_mean_sea_level=on&lev_entire_atmosphere=on&lev_850_mb=on&lev_700_mb=on&lev_500_mb=on&lev_0C_isotherm=on&lev_0-0.1_m_below_ground=on&var_TMP=on&var_RH=on&var_UGRD=on&var_VGRD=on&var_GUST=on&var_PRMSL=on&var_TCDC=on&var_APCP=on&var_CAPE=on&var_VVEL=on&var_HGT=on&var_TSOIL=on&var_SOILW=on"),
+                _ => {}
+            }
+            v
+        }),
+        _ => return None,
+    };
+    let dir = dir.replace('/', "%2F");
+    Some(format!("https://nomads.ncep.noaa.gov/cgi-bin/filter_{script}.pl?subregion=&leftlon={w}&rightlon={e}&toplat={n}&bottomlat={s}&dir={dir}&file={file}&{vars}"))
+}
+
+/// A cropped model file straight from NOMADS, falling back to the relay's model-frame route
+/// (`relay_path`) when NOMADS fails or the source isn't one NOMADS filters.
+pub async fn nomads_or_relay(direct: Option<String>, relay_path: &str, timeout: std::time::Duration) -> Result<bytes::Bytes> {
+    if let Some(url) = direct {
+        let attempt = async {
+            let response = crate::net::http().get(&url).timeout(timeout).send().await?;
+            let bytes = crate::net::check(response).await?.bytes().await?;
+            // NOMADS answers a missing file with a short HTML page, not GRIB.
+            ensure!(bytes.starts_with(b"GRIB"), "NOMADS sent no GRIB data");
+            anyhow::Ok(bytes)
+        };
+        match attempt.await {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => log::warn!("NOMADS direct read failed ({e:#}); trying the relay"),
+        }
+    }
+    Ok(crate::net::broadcaster_route(relay_path, timeout).await?.bytes().await?)
 }
 
 /// (YYYYMMDD, HH) of a run.
@@ -638,10 +764,20 @@ fn index_url(feed: Feed, run: i64, lead: i64) -> String {
     let (date, hh) = run_parts(run);
     match feed {
         Feed::Rrfs => format!("{}.idx", rrfs_url(&date, &hh, lead)),
+        Feed::Rap => format!("{}.idx", rap_url(&date, &hh, lead)),
+        Feed::Rrfs3 => format!("{}.idx", rrfs3_url(&date, &hh, lead)),
         Feed::Ecmwf => format!("{}.index", ecmwf_base(ECMWF_MIRRORS[0].0, &date, &hh, lead)),
         Feed::Gem => format!("https://nomads.ncep.noaa.gov/pub/data/nccf/com/naefs/prod/cmce.{date}/{hh}/pgrb2ap5/cmc_gec00.t{hh}z.pgrb2a.0p50.f{lead:03}.idx"),
         Feed::Relay(_) => String::new(),
     }
+}
+
+fn rap_url(date: &str, hh: &str, lead: i64) -> String {
+    format!("https://nomads.ncep.noaa.gov/pub/data/nccf/com/rap/prod/rap.{date}/rap.t{hh}z.awp130pgrbf{lead:02}.grib2")
+}
+
+fn rrfs3_url(date: &str, hh: &str, lead: i64) -> String {
+    format!("https://nomads.ncep.noaa.gov/pub/data/nccf/com/rrfs/prod/rrfs.{date}/{hh}/rrfs.t{hh}z.2dfld.3km.f{lead:03}.conus.grib2")
 }
 
 fn rrfs_url(date: &str, hh: &str, lead: i64) -> String {
@@ -744,6 +880,14 @@ const RRFS_FIELDS: &[&str] = &[
     ":HGT:0C isotherm:", ":TSOIL:0-0 m below ground:", ":SOILW:0-0 m below ground:",
 ];
 
+/// The same fields in NOAA RAP files (mean sea level pressure is MSLMA there).
+const RAP_FIELDS: &[&str] = &[
+    ":TMP:2 m above ground:", ":RH:2 m above ground:", ":UGRD:10 m above ground:", ":VGRD:10 m above ground:",
+    ":GUST:surface:", ":MSLMA:mean sea level:", ":TCDC:entire atmosphere",
+    ":APCP:surface:0-", ":CRAIN:surface:", ":CSNOW:surface:", ":CICEP:surface:", ":CFRZR:surface:", ":CAPE:surface:",
+    ":HGT:0C isotherm:",
+];
+
 /// ECMWF open-data surface parameters the grid uses.
 const ECMWF_FIELDS: &[&str] = &["2t", "2d", "10u", "10v", "10fg", "msl", "tcc", "tp", "ptype", "mucape"];
 
@@ -757,6 +901,8 @@ async fn fetch_file(feed: Feed, run: i64, lead: i64, bounds: (f64, f64, f64, f64
         Feed::Gem => ("grid-gem".to_string(), (south.floor() as i32, west.floor() as i32, north.ceil() as i32, east.ceil() as i32)),
         // Whole files: the same for every view.
         Feed::Rrfs => ("grid-rrfs".to_string(), (0, 0, 0, 0)),
+        Feed::Rap => ("grid-rap".to_string(), (0, 0, 0, 0)),
+        Feed::Rrfs3 => ("grid-rrfs3".to_string(), (0, 0, 0, 0)),
         Feed::Ecmwf => ("grid-ecmwf".to_string(), (0, 0, 0, 0)),
     };
     if let Some(bytes) = crate::model_cache::get(&kind, area, run, lead) {
@@ -775,7 +921,8 @@ async fn download_file(feed: Feed, run: i64, lead: i64, (north, south, west, eas
             // The relay snaps the region outward to whole 5° and asks NOMADS for just these fields.
             let region = format!("south={}&west={}&north={}&east={}", south.floor(), west.floor(), north.ceil(), east.ceil());
             let path = format!("model-frame?source={source}&fields=grid&run={run}&lead={lead}&{region}");
-            Ok(crate::net::broadcaster_route(&path, timeout).await?.bytes().await?)
+            // NOAA directly first; the relay is the backup.
+            nomads_or_relay(nomads_filter_url(source, "grid", run, lead, south, west, north, east), &path, timeout).await
         }
         Feed::Gem => {
             // GEM at 0.5° cropped by NOMADS is small: every field on every level, cut to the view.
@@ -786,13 +933,17 @@ async fn download_file(feed: Feed, run: i64, lead: i64, (north, south, west, eas
             let response = crate::net::http().get(&url).timeout(timeout).send().await?;
             Ok(crate::net::check(response).await?.bytes().await?)
         }
-        Feed::Rrfs => {
-            let file = rrfs_url(&date, &hh, lead);
+        Feed::Rrfs | Feed::Rap | Feed::Rrfs3 => {
+            let (file, fields, name) = match feed {
+                Feed::Rap => (rap_url(&date, &hh, lead), RAP_FIELDS, "RAP"),
+                Feed::Rrfs3 => (rrfs3_url(&date, &hh, lead), RRFS_FIELDS, "RRFS 3 km"),
+                _ => (rrfs_url(&date, &hh, lead), RRFS_FIELDS, "RRFS"),
+            };
             let index = crate::net::check(crate::net::http().get(format!("{file}.idx")).timeout(timeout).send().await?).await?.text().await?;
             let lines: Vec<(u64, &str)> = index.lines().filter_map(|l| Some((l.split(':').nth(1)?.parse().ok()?, l))).collect();
             let mut ranges = Vec::new();
             for (k, (start, line)) in lines.iter().enumerate() {
-                let wanted = RRFS_FIELDS.iter().any(|f| line.contains(f));
+                let wanted = fields.iter().any(|f| line.contains(f));
                 // Instantaneous records only, except the run-total precipitation.
                 let instant = line.contains(":APCP:") || line.trim_end_matches(':').ends_with("hour fcst") || line.trim_end_matches(':').ends_with("anl");
                 if wanted && instant {
@@ -800,13 +951,13 @@ async fn download_file(feed: Feed, run: i64, lead: i64, (north, south, west, eas
                     ranges.push((*start, end));
                 }
             }
-            ensure!(!ranges.is_empty(), "RRFS inventory has none of the map's fields");
+            ensure!(!ranges.is_empty(), "{name} inventory has none of the map's fields");
             let spec = ranges.iter().map(|(a, b)| b.map_or(format!("{a}-"), |b| format!("{a}-{b}"))).collect::<Vec<_>>().join(",");
             let response = crate::net::check(crate::net::http().get(&file).header("Range", format!("bytes={spec}")).timeout(timeout * 2).send().await?).await?;
             let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
             let body = response.bytes().await?;
             if content_type.starts_with("multipart/byteranges") {
-                Ok(multipart_body(&content_type, &body).context("RRFS answered an unreadable multi-part file")?.into())
+                Ok(multipart_body(&content_type, &body).with_context(|| format!("{name} answered an unreadable multi-part file"))?.into())
             } else {
                 Ok(body)
             }
@@ -903,6 +1054,8 @@ pub fn from_noaa(model: GridModel, bounds: (f64, f64, f64, f64)) -> bool {
 fn max_lead(model: GridModel) -> i64 {
     match model {
         GridModel::Hrrr => 48,
+        GridModel::Rap => 21,
+        GridModel::Rrfs3 => 48,
         GridModel::Nam => 84,
         GridModel::Nbm => 264,
         GridModel::Ecmwf | GridModel::Gem => 240,
@@ -922,6 +1075,10 @@ pub fn fits(model: GridModel, (north, south, west, east): (f64, f64, f64, f64)) 
         GridModel::Gfs | GridModel::Gem | GridModel::Ecmwf | GridModel::Icon | GridModel::Blend => true,
         GridModel::Hrrr => conus && n - s <= 20.0 && e - w <= 30.0,
         GridModel::Nbm => conus && n - s <= 15.0 && e - w <= 20.0,
+        // RAP's 13 km CONUS grid (awp130).
+        GridModel::Rap => conus,
+        // RRFS 3 km CONUS: state- and region-size views, like HRRR (the files are large).
+        GridModel::Rrfs3 => conus && n - s <= 20.0 && e - w <= 30.0,
         GridModel::Nam => south >= 10.0 && north <= 75.0 && west >= -170.0 && east <= -50.0,
     }
 }
@@ -1072,10 +1229,8 @@ pub async fn fetch_box((north, south, west, east): (f64, f64, f64, f64), nx: usi
     let now = chrono::Utc::now().timestamp();
     let run = match feed {
         Feed::Relay(_) => {
-            let run = crate::net::broadcaster_route("model-run", timeout).await?.json::<serde_json::Value>().await?["run"]
-                .as_i64()
-                .context("The relay sent no NOAA model run")?;
-            ensure!((0..=24 * 3600).contains(&(now - run)), "The latest NOAA run on the relay is out of date");
+            // Worked out here (the relay's model-run route can time out).
+            let run = cycle_run(now);
             // ICON reaches 7 days only from its 00 and 12 UTC runs.
             if model == GridModel::Icon { run - run.rem_euclid(12 * 3600) } else { run }
         }
@@ -1085,6 +1240,28 @@ pub async fn fetch_box((north, south, west, east): (f64, f64, f64, f64), nx: usi
     let first = ((now - run).div_euclid(3600) - 1).max(1);
     let last = last_lead(model, first, hours);
     let leads = leads(model, first, last);
+    // DWD ICON comes only through the relay, which may refuse it. Ask for one file first: a
+    // refused ICON load used to send ~170 requests at once and freeze the app for seconds. The
+    // file is cached, so the full load reuses it.
+    // A refusal is remembered for 30 minutes (launch still asked twice, from the model
+    // comparison and the map), so nothing asks again until the relay may have changed.
+    if matches!(feed, Feed::Relay("icon")) {
+        static REFUSED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        const MSG: &str = "DWD ICON maps aren't served by the relay yet; pick another model";
+        if REFUSED_AT.lock().ok().and_then(|t| *t).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1800)) {
+            return Err(anyhow!(MSG));
+        }
+        if let Some(&lead) = leads.first() {
+            let probe = fetch_file(feed, run, lead, bounds, timeout).await;
+            if e_is_refusal(&probe) {
+                if let Ok(mut t) = REFUSED_AT.lock() {
+                    *t = Some(std::time::Instant::now());
+                }
+                let e = probe.err().unwrap_or_else(|| anyhow!("refused"));
+                return Err(e.context(MSG));
+            }
+        }
+    }
     {
         use std::sync::atomic::Ordering;
         PROGRESS.0.store(0, Ordering::Relaxed);
@@ -1431,6 +1608,26 @@ mod tests {
         let rh = grid.sample(Var::Rh, t, 38.5, -86.5).unwrap();
         assert!((0.0..=100.5).contains(&rh), "{model:?} rh {rh}");
         eprintln!("{model:?}: {} hours, temp {temp:.1}F wind {wind:.1} mph rh {rh:.0}%", grid.hours());
+    }
+
+    /// CWXB-58: RAP read straight from NOMADS (hourly runs), with its winds and MSLMA pressure.
+    #[test]
+    #[ignore = "downloads live RAP files from NOAA"]
+    fn live_rap_grid() {
+        live_check(GridModel::Rap);
+        let grid = crate::net::runtime().block_on(fetch_box((40.0, 37.0, -88.0, -85.0), 6, 4, GridModel::Rap, 12)).unwrap();
+        let p = grid.sample(Var::Pressure, grid.time_index(0.0), 38.5, -86.5).unwrap();
+        assert!((950.0..1060.0).contains(&p), "RAP pressure {p} hPa");
+        // Run no more than 3 hours old (hourly runs; the relay's would be 6+).
+        let age = chrono::Utc::now().timestamp() - grid.times[0];
+        eprintln!("RAP first hour {} h ago, pressure {p:.1} hPa", age / 3600);
+    }
+
+    /// CWXB-58: RRFS 3 km CONUS (in place of the retired NAM 3 km), read by byte range.
+    #[test]
+    #[ignore = "downloads live RRFS 3 km files from NOAA"]
+    fn live_rrfs3_grid() {
+        live_check(GridModel::Rrfs3);
     }
 
     #[test]

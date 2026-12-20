@@ -1,5 +1,5 @@
 //! Sets-local reader for the NOAA RAP regional GRIB2 surface grid. No fallback provider is used.
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
 use grib::{
     GridDefinitionTemplateValues,
@@ -215,14 +215,8 @@ fn sample_cells(grid: &Lambert, values: &[f32], lat: f64, lon: f64) -> Option<f3
 }
 
 pub(super) async fn latest_run() -> Result<i64> {
-    let v: serde_json::Value = crate::net::broadcaster_route("model-run", Duration::from_secs(30))
-        .await?
-        .json()
-        .await?;
-    let run = v
-        .get("run")
-        .and_then(serde_json::Value::as_i64)
-        .context("NOAA relay returned no RAP run timestamp")?;
+    // Worked out here, the same rule as the relay's model-run route (which can time out).
+    let run = crate::grid::noaa::cycle_run(chrono::Utc::now().timestamp());
     ensure!(
         (0..=MAX_RUN_AGE).contains(&(chrono::Utc::now().timestamp() - run)),
         "Latest NOAA RAP run is stale or in the future"
@@ -247,21 +241,10 @@ pub(super) async fn fetch(run: i64, lead: u32, bounds: Bounds, sites: Vec<Site>)
         "model-frame?source=rap&fields=grid&run={run}&lead={lead}&south={}&west={}&north={}&east={}",
         b.south as i32, b.west as i32, b.north as i32, b.east as i32
     );
-    let mut response = crate::net::broadcaster_route(&path, Duration::from_secs(60)).await?;
-    ensure!(
-        !response
-            .content_length()
-            .is_some_and(|n| n > MAX_BYTES as u64),
-        "RAP GRIB response exceeds 8 MiB"
-    );
-    let mut bytes = Vec::new();
-    while let Some(c) = response.chunk().await? {
-        ensure!(
-            bytes.len().saturating_add(c.len()) <= MAX_BYTES,
-            "RAP GRIB response exceeds 8 MiB"
-        );
-        bytes.extend_from_slice(&c);
-    }
+    // NOAA directly first, the relay as the backup.
+    let direct = crate::grid::noaa::nomads_filter_url("rap", "grid", run, i64::from(lead), b.south, b.west, b.north, b.east);
+    let bytes = crate::grid::noaa::nomads_or_relay(direct, &path, Duration::from_secs(60)).await?.to_vec();
+    ensure!(bytes.len() <= MAX_BYTES, "RAP GRIB response exceeds 8 MiB");
     tokio::task::spawn_blocking(move || decode(&bytes, run, lead, &sites)).await?
 }
 

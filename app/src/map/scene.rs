@@ -646,7 +646,10 @@ impl DataField {
 pub struct DataLayer {
     pub field: Option<DataField>,
     pub model_product: crate::futurecast::Product,
-    pub model_pins: [Option<crate::futurecast::RunPin>; 3],
+    /// One pinned run per Futurecast source. Saved scenes may hold fewer or more than there are
+    /// sources now (CWXB-58 adds sources): missing ones load unpinned, extra ones are dropped.
+    #[serde(deserialize_with = "pins_any_length")]
+    pub model_pins: [Option<crate::futurecast::RunPin>; crate::futurecast::Source::COUNT],
     /// Model behind the gridded data maps (Forecast > Model).
     pub grid_model: crate::grid::GridModel,
     pub opacity: f32,
@@ -670,7 +673,7 @@ impl Default for DataLayer {
         Self {
             field: None,
             model_product: crate::futurecast::Product::default(),
-            model_pins: [None; 3],
+            model_pins: [None; crate::futurecast::Source::COUNT],
             grid_model: crate::grid::GridModel::default(),
             opacity: 0.7,
             city_plots: true,
@@ -829,6 +832,7 @@ impl LayerFx {
 pub const OVERLAY_LAYERS: &[(&str, &str, &str)] = &[
     ("spc", "SPC outlook", "Outlooks"),
     ("qpf", "Rainfall forecast", "Outlooks/Hydro"),
+    ("chance", "Chance of snow / ice", "Outlooks/Winter"),
     ("ero", "Flooding rain risk", "Outlooks/Hydro"),
     ("mesoscale", "Mesoscale discussions", "Outlooks"),
     ("boundaries", "Counties and states", "Reference"),
@@ -896,6 +900,7 @@ impl MapScene {
         match key {
             "spc" => self.spc_day.is_some(),
             "qpf" => self.qpf.is_some(),
+            "chance" => self.chance.is_some(),
             "ero" => self.ero_day.is_some(),
             "mesoscale" => self.mesoscale,
             "boundaries" => self.counties || self.states,
@@ -1110,6 +1115,9 @@ pub struct MapScene {
     pub mesoscale: bool,
     /// WPC rainfall forecast to show (Day 1, 3-day, 7-day), if any.
     pub qpf: Option<crate::feeds::QpfPeriod>,
+    /// CWXB-249: chance of more than an amount of snow or ice (WPC), as a `chance:` spec such as
+    /// `chance:snow:.1:24`, if shown. The same data and spec as Graphics Studio's chance maps.
+    pub chance: Option<String>,
     /// WPC Excessive Rainfall Outlook day (1-3), if any.
     pub ero_day: Option<u8>,
     /// River gauges coloured by flood category.
@@ -1540,6 +1548,7 @@ impl MapScene {
             spc_layer: "categorical".into(),
             mesoscale: false,
             qpf: None,
+            chance: None,
             ero_day: None,
             rivers: false,
             centers: false,
@@ -1993,3 +2002,32 @@ pub const PLACES: &[(&str, f64, f64)] = &[
     ("Pittsburgh", 40.4406, -79.9959),
     ("Omaha", 41.2565, -95.9345),
 ];
+
+/// `model_pins` from a saved scene of any length (see DataLayer::model_pins).
+fn pins_any_length<'de, D, const N: usize>(d: D) -> Result<[Option<crate::futurecast::RunPin>; N], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let saved: Vec<Option<crate::futurecast::RunPin>> = Deserialize::deserialize(d)?;
+    let mut pins = [None; N];
+    for (slot, pin) in pins.iter_mut().zip(saved) {
+        *slot = pin;
+    }
+    Ok(pins)
+}
+
+#[cfg(test)]
+mod pins_length_tests {
+    #[test]
+    fn saved_pins_load_at_any_length() {
+        #[derive(serde::Deserialize)]
+        struct S {
+            #[serde(deserialize_with = "super::pins_any_length")]
+            pins: [Option<crate::futurecast::RunPin>; 3],
+        }
+        for json in [r#"{"pins":[null]}"#, r#"{"pins":[null,null,null]}"#, r#"{"pins":[null,null,null,null,null]}"#] {
+            let s: S = serde_json::from_str(json).expect(json);
+            assert!(s.pins.iter().all(Option::is_none), "{json}");
+        }
+    }
+}

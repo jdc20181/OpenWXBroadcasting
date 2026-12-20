@@ -515,18 +515,24 @@ pub fn bind(b: &mut crate::gfx::bind::Bindings, o: &Outages) {
 
 pub type Shared = Arc<Outages>;
 
-/// State FIPS filter for the map, set from Settings by the app.
+/// State FIPS filter for the map: the one in Settings, else the state home is in (empty = all).
 pub fn state_filter() -> String {
-    STATE.read().map(|s| s.clone()).unwrap_or_default()
+    let (fips, home) = STATE.read().map(|s| s.clone()).unwrap_or_default();
+    // "18" is what every copy up to v0.1.7 saved by default, so it is not a choice anyone made.
+    if !fips.is_empty() && fips != "18" {
+        return fips;
+    }
+    home.and_then(|(lat, lon)| crate::map::boundaries::state_at(lat, lon)).unwrap_or_default()
 }
 
-pub fn set_state_filter(fips: &str) {
+pub fn set_state_filter(fips: &str, home: (f64, f64)) {
     if let Ok(mut s) = STATE.write() {
-        *s = fips.to_string();
+        *s = (fips.to_string(), Some(home));
     }
 }
 
-static STATE: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+type StateFilter = (String, Option<(f64, f64)>);
+static STATE: std::sync::RwLock<StateFilter> = std::sync::RwLock::new((String::new(), None));
 
 #[cfg(test)]
 mod oms_tests {

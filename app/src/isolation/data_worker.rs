@@ -101,6 +101,28 @@ fn process_memory_mb(pid: u32) -> u32 {
 /// it (blocking; call from a worker thread). The process runs at below-normal priority; it is
 /// ended when it goes over `time_budget` or `memory_mb` (0 = no memory limit). Returns what it
 /// wrote to `--out`. Shared by the data process (stage 3) and the export process (stage 4).
+/// Helper processes (data, export) this studio started and is waiting on (CWXB-246).
+fn helpers() -> &'static std::sync::Mutex<Vec<u32>> {
+    static H: std::sync::OnceLock<std::sync::Mutex<Vec<u32>>> = std::sync::OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
+static ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn ending() -> bool {
+    ENDING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The app is closing or the user cancelled a video: end every helper process this studio
+/// started, and any started from now on. Only our own children are ended.
+pub fn end_all() {
+    ENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+    let pids = helpers().lock().map(|h| h.clone()).unwrap_or_default();
+    for pid in pids {
+        super::client::end_process(pid);
+    }
+}
+
 pub(crate) fn run_role(exe: &Path, role: &str, job_json: &[u8], label: &str, dir: &Path, time_budget: Duration, memory_mb: u32) -> Result<Vec<u8>> {
     std::fs::create_dir_all(dir)?;
     let id = format!("{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
@@ -119,8 +141,13 @@ pub(crate) fn run_role(exe: &Path, role: &str, job_json: &[u8], label: &str, dir
     let started = Instant::now();
     let mut child = cmd.spawn().with_context(|| format!("start the {role} process"))?;
     let pid = child.id();
+    helpers().lock().map(|mut h| h.push(pid)).ok();
     let mut peak = 0u32;
     let outcome = loop {
+        if ending() {
+            let _ = child.kill();
+            break Err(anyhow!("the app is closing; the {role} process was ended"));
+        }
         if let Some(status) = child.try_wait()? {
             break if status.success() { Ok(()) } else { Err(anyhow!("the {role} process stopped ({status})")) };
         }
@@ -137,6 +164,7 @@ pub(crate) fn run_role(exe: &Path, role: &str, job_json: &[u8], label: &str, dir
         std::thread::sleep(Duration::from_millis(200));
     };
     let _ = child.wait();
+    helpers().lock().map(|mut h| h.retain(|p| *p != pid)).ok();
     let _ = std::fs::remove_file(&job_path);
     let result = outcome.and_then(|()| std::fs::read(&out_path).with_context(|| format!("read the {role} process result")));
     let _ = std::fs::remove_file(&out_path);

@@ -295,7 +295,7 @@ impl Render for PublishingView {
             .child(div().child(Input::new(&self.t_name)))
             .child(div().child(Input::new(&self.t_address)))
             .child(row().gap(px(6.)).child(div().flex_1().child(Input::new(&self.t_header))).child(div().flex_1().child(Input::new(&self.t_purge))))
-            .child(row().gap(px(4.)).children([("folder", "Folder"), ("http", "Upload (CDN / storage)"), ("discord", "Discord"), ("slack", "Slack"), ("dcweather", "DCWeather Facebook")].into_iter().enumerate().map(|(i, (k, t))| {
+            .child(row().gap(px(4.)).children([("folder", "Folder"), ("http", "Upload (CDN / storage)"), ("discord", "Discord"), ("slack", "Slack"), ("dcweather", "DCWeather Facebook")].into_iter().filter(|(k, _)| *k != "dcweather" || settings.site_integration).enumerate().map(|(i, (k, t))| {
                 chip(("t-kind", i), t, self.t_kind == k).on_click(cx.listener(move |this, _, _, cx| {
                     this.t_kind = k;
                     if k == "dcweather" && this.dcw_sponsors.is_empty() {

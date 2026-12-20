@@ -26,6 +26,10 @@ pub enum Bus {
     Show,
     /// NOAA Weather Radio (or any internet radio) stream.
     Radio,
+    /// Listening to a music track in the library (Media > Music, the music panel). Plays on
+    /// the alert/monitor output (the program output when none is set), one track at a time,
+    /// and is never recorded.
+    Preview,
 }
 
 enum AudioInput {
@@ -107,6 +111,10 @@ fn open_net_stream(url: &str) -> NetReader {
 enum Cmd {
     Play { input: AudioInput, bus: Bus, volume: f32, delay_ms: u64, looped: bool },
     Stop(Bus),
+    /// Fade a bus to silence over the given time, then stop it (CWXB-246: show end).
+    FadeOut(Bus, Duration),
+    /// Everything silent: every bus stopped and later plays muted (closing the app).
+    Silence,
     Duck(bool),
     Devices { program: String, alert: String },
     PresentationMix { muted: bool, graphic_gain: f32 },
@@ -154,6 +162,16 @@ pub fn play(path: PathBuf, bus: Bus, volume: f32, delay_ms: u64) {
 pub fn play_loop(path: PathBuf, bus: Bus, volume: f32) {
     note_play(ClipSource::File(path.clone()), bus, volume, 0, true);
     send(Cmd::Play { input: AudioInput::File(path), bus, volume, delay_ms: 0, looped: true });
+}
+
+/// Listen to a music file in the library, replacing whatever was being listened to.
+pub fn preview_file(path: PathBuf, volume: f32) {
+    send(Cmd::Play { input: AudioInput::File(path), bus: Bus::Preview, volume, delay_ms: 0, looped: false });
+}
+
+/// Listen to a track built into the app (any format the decoder reads).
+pub fn preview_bytes(bytes: Arc<[u8]>, volume: f32) {
+    send(Cmd::Play { input: AudioInput::Wav(bytes), bus: Bus::Preview, volume, delay_ms: 0, looped: false });
 }
 
 pub fn play_clip(wav: Arc<[u8]>, delay_ms: u64) {
@@ -208,6 +226,29 @@ pub fn stop(bus: Bus) {
     }
     note_stop(bus);
     send(Cmd::Stop(bus));
+}
+
+/// Fade a bus out over `ms` milliseconds, then stop it (the end of a show, CWXB-246).
+pub fn fade_out(bus: Bus, ms: u64) {
+    note_stop(bus);
+    send(Cmd::FadeOut(bus, Duration::from_millis(ms)));
+}
+
+/// The app is closing: stop every sound now and keep anything played afterwards silent.
+pub fn silence_all() {
+    RADIO_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    for bus in [Bus::Graphic, Bus::Alert, Bus::Cue, Bus::Show, Bus::Radio, Bus::Preview] {
+        note_stop(bus);
+    }
+    send(Cmd::Silence);
+}
+
+/// Gain of a fading sound `elapsed` into a fade of length `len` (1 at the start, 0 at the end).
+pub fn fade_gain(elapsed: Duration, len: Duration) -> f32 {
+    if len.is_zero() {
+        return 0.0;
+    }
+    (1.0 - elapsed.as_secs_f32() / len.as_secs_f32()).clamp(0.0, 1.0)
 }
 
 // ---- Capture: what played while a video was recorded, so it can be mixed into the file ----
@@ -409,12 +450,16 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>) {
     let (mut program_name, mut alert_name) = (String::new(), String::new());
     let mut program = open_stream("");
     let mut alert: Option<Output> = None;
-    let mut sinks: Vec<(Bus, rodio::Player, f32)> = Vec::new();
+    // (bus, player, volume, fade-out started at / lasting)
+    let mut sinks: Vec<(Bus, rodio::Player, f32, Option<(std::time::Instant, Duration)>)> = Vec::new();
+    let mut silenced = false;
     let mut ducked = false;
     let mut presentation_muted = false;
     let mut graphic_gain = 1.0;
     loop {
-        match rx.recv_timeout(Duration::from_millis(500)) {
+        // A fade needs a smooth ramp; otherwise wake twice a second.
+        let wait = if sinks.iter().any(|s| s.3.is_some()) { 20 } else { 500 };
+        match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(Cmd::Devices { program: p, alert: a }) => {
                 if p != program_name {
                     program_name = p;
@@ -426,7 +471,7 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>) {
                 }
             }
             Ok(Cmd::Play { input, bus, volume, delay_ms, looped }) => {
-                let monitor = bus == Bus::Alert || matches!(&input, AudioInput::Stream { on_air: false, .. });
+                let monitor = bus == Bus::Alert || bus == Bus::Preview || matches!(&input, AudioInput::Stream { on_air: false, .. });
                 let stream = if monitor { alert.as_ref().or(program.as_ref()) } else { program.as_ref() };
                 let Some(stream) = stream else { continue };
                 let source: Box<dyn rodio::Source + Send> = match input {
@@ -454,7 +499,7 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>) {
                     }
                 };
                 if bus != Bus::Alert {
-                    sinks.retain(|(b, s, _)| {
+                    sinks.retain(|(b, s, _, _)| {
                         if *b == bus {
                             s.stop();
                         }
@@ -469,9 +514,21 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>) {
                 } else {
                     sink.append(source);
                 }
-                sinks.push((bus, sink, volume.clamp(0.0, 2.0)));
+                sinks.push((bus, sink, volume.clamp(0.0, 2.0), None));
             }
-            Ok(Cmd::Stop(bus)) => sinks.retain(|(b, s, _)| {
+            Ok(Cmd::FadeOut(bus, len)) => {
+                for s in sinks.iter_mut().filter(|s| s.0 == bus && s.3.is_none()) {
+                    s.3 = Some((std::time::Instant::now(), len));
+                }
+            }
+            Ok(Cmd::Silence) => {
+                silenced = true;
+                for s in &sinks {
+                    s.1.stop();
+                }
+                sinks.clear();
+            }
+            Ok(Cmd::Stop(bus)) => sinks.retain(|(b, s, _, _)| {
                 if *b == bus {
                     s.stop();
                 }
@@ -485,11 +542,18 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        sinks.retain(|(_, player, _)| !player.empty());
-        let duck_graphics = ducked || sinks.iter().any(|(bus, _, _)| *bus == Bus::Alert);
+        // Finished sounds and finished fades go.
+        sinks.retain(|(_, player, _, fade)| {
+            let done = fade.is_some_and(|(at, len)| at.elapsed() >= len);
+            if done {
+                player.stop();
+            }
+            !done && !player.empty()
+        });
+        let duck_graphics = ducked || sinks.iter().any(|(bus, _, _, _)| *bus == Bus::Alert);
         // A scene's own soundtrack overrides the show bed while it plays.
-        let scene_audio = sinks.iter().any(|(bus, _, _)| *bus == Bus::Graphic);
-        for (bus, player, base) in &sinks {
+        let scene_audio = sinks.iter().any(|(bus, _, _, fade)| *bus == Bus::Graphic && fade.is_none());
+        for (bus, player, base, fade) in &sinks {
             let volume = match bus {
                 Bus::Graphic | Bus::Cue | Bus::Show if presentation_muted => 0.0,
                 Bus::Show if scene_audio => 0.0,
@@ -497,9 +561,10 @@ fn audio_thread(rx: mpsc::Receiver<Cmd>) {
                 Bus::Show => *base,
                 Bus::Graphic if duck_graphics => base * graphic_gain * 0.25,
                 Bus::Graphic => base * graphic_gain,
-                Bus::Alert | Bus::Cue | Bus::Radio => *base,
+                Bus::Alert | Bus::Cue | Bus::Radio | Bus::Preview => *base,
             };
-            player.set_volume(volume);
+            let gain = fade.map_or(1.0, |(at, len)| fade_gain(at.elapsed(), len));
+            player.set_volume(if silenced { 0.0 } else { volume * gain });
         }
     }
 }
@@ -665,6 +730,27 @@ pub fn wav_bytes(samples: &[i16], channels: u16, rate: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CWXB-246: a show's music ends only when a running show stops.
+    #[test]
+    fn music_ends_only_when_a_running_show_stops() {
+        use crate::app::show_music_should_end;
+        assert!(show_music_should_end(true, false));
+        assert!(!show_music_should_end(true, true));
+        assert!(!show_music_should_end(false, false));
+        assert!(!show_music_should_end(false, true));
+    }
+
+    /// CWXB-246: a show's music fades from full to silence over the fade, then stays silent.
+    #[test]
+    fn fade_runs_from_full_to_silence() {
+        let len = Duration::from_millis(1500);
+        assert_eq!(fade_gain(Duration::ZERO, len), 1.0);
+        assert!((fade_gain(Duration::from_millis(750), len) - 0.5).abs() < 1e-3);
+        assert_eq!(fade_gain(Duration::from_millis(1500), len), 0.0);
+        assert_eq!(fade_gain(Duration::from_secs(9), len), 0.0);
+        assert_eq!(fade_gain(Duration::from_millis(10), Duration::ZERO), 0.0);
+    }
 
     /// Decode every bundled track to the end, the way playback does (from memory), and report
     /// formats. A track that fails part-way or has an odd rate/channel layout is a likely cause

@@ -57,6 +57,53 @@ impl std::fmt::Debug for ProjectedFields {
 }
 
 impl ProjectedFields {
+    /// Keeps only the cells covering a lat/lon box (plus two cells of margin), so a whole-CONUS
+    /// RAP / RRFS 3 km field doesn't sit in memory for every frame of a regional loop.
+    pub fn crop(self, south: f64, west: f64, north: f64, east: f64) -> Self {
+        let g = &self.grid;
+        let (width, height) = (g.width, g.height);
+        let (mut i0, mut j0, mut i1, mut j1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        // Corners and edge midpoints: Lambert edges bow, so the corners alone can miss a strip.
+        for k in 0..=4 {
+            let f = f64::from(k) / 4.0;
+            for (lat, lon) in [(south, west + (east - west) * f), (north, west + (east - west) * f), (south + (north - south) * f, west), (south + (north - south) * f, east)] {
+                if let Ok((x, y)) = g.projection.project(&(lon.to_radians(), lat.to_radians()), false) {
+                    let (i, j) = ((x - g.origin.0) / g.step.0, (y - g.origin.1) / g.step.1);
+                    i0 = i0.min(i);
+                    i1 = i1.max(i);
+                    j0 = j0.min(j);
+                    j1 = j1.max(j);
+                }
+            }
+        }
+        if !(i0.is_finite() && i1.is_finite() && j0.is_finite() && j1.is_finite()) {
+            return self;
+        }
+        let clamp = |v: f64, n: usize| v.clamp(0.0, (n - 1) as f64) as usize;
+        let (a, b) = (clamp(i0.floor() - 2.0, width), clamp(i1.ceil() + 2.0, width));
+        let (c, d) = (clamp(j0.floor() - 2.0, height), clamp(j1.ceil() + 2.0, height));
+        if b <= a || d <= c || (a == 0 && c == 0 && b == width - 1 && d == height - 1) {
+            return self;
+        }
+        let (w, h) = (b - a + 1, d - c + 1);
+        let values = self.values.map(|v| v.map(|cells| {
+            let mut out = Vec::with_capacity(w * h);
+            for j in c..=d {
+                out.extend_from_slice(&cells[j * width + a..=j * width + b]);
+            }
+            out
+        }));
+        let grid = LambertGrid {
+            projection: self.grid.projection,
+            params: self.grid.params,
+            origin: (self.grid.origin.0 + a as f64 * self.grid.step.0, self.grid.origin.1 + c as f64 * self.grid.step.1),
+            step: self.grid.step,
+            width: w,
+            height: h,
+        };
+        Self { grid, values }
+    }
+
     pub fn sample(&self, slot: usize, lat: f64, lon: f64) -> Option<f32> {
         let values = self.values[slot].as_ref()?;
         let (x, y) = self.grid.projection.project(&(lon.to_radians(), lat.to_radians()), false).ok()?;
@@ -92,7 +139,10 @@ pub(super) fn decode(bytes: &[u8], source: Source, lead: i64) -> Result<Projecte
         if field.indicator().discipline != 0 { continue; }
         let def = field.prod_def();
         let slot = match (source, def.parameter_category(), def.parameter_number(), def.prod_tmpl_num()) {
-            (Source::Hrrr, Some(16), Some(196), 0) => 0,
+            // Composite reflectivity (REFC), instantaneous: HRRR via the relay, RAP / RRFS 3 km
+            // straight from NOMADS. HRRR and RAP use NCEP's local number 196; RRFS uses the WMO
+            // standard 16.5 (checked against a real RRFS file, Dec 15).
+            (Source::Hrrr | Source::Rap | Source::Rrfs3, Some(16), Some(196 | 5), 0) => 0,
             (Source::Nbm, Some(1), Some(number @ (29 | 228)), 8)
                 if def.forecast_time() == Some(grib::ForecastTime::from_numbers(1, (lead - 6) as u32)) =>
             {
@@ -168,7 +218,7 @@ pub(super) fn decode(bytes: &[u8], source: Source, lead: i64) -> Result<Projecte
     }
     let grid = grid.context("Requested NOAA regional fields are unavailable")?;
     ensure!(match source {
-        Source::Hrrr => values[0].is_some(),
+        Source::Hrrr | Source::Rap | Source::Rrfs3 => values[0].is_some(),
         Source::Nbm => values[1].is_some() && values[2].is_some(),
         Source::Gfs => false,
     }, "NOAA regional response is missing a requested field");

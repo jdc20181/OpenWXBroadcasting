@@ -270,10 +270,11 @@ fn calendar_handles_today_leap_year_and_rollover() {
         reference::holidays(date(2026, 12, 26))[0],
         ("New Year's Day", date(2027, 1, 1))
     );
-    assert_eq!(
-        reference::holidays(date(2028, 2, 29))[0],
-        ("Memorial Day", date(2028, 5, 29))
-    );
+    // Season starts count down too (CWXB-40); their local date depends on the time zone.
+    let leap = reference::holidays(date(2028, 2, 29));
+    assert_eq!(leap[0].0, "First day of spring");
+    assert_eq!(leap[1], ("Memorial Day", date(2028, 5, 29)));
+    assert!(reference::holidays(date(2026, 12, 16)).iter().any(|(n, _)| *n == "First day of winter"));
     assert_eq!(reference::remaining(0), "Today");
     assert_eq!(reference::remaining(1), "1 day");
     assert_eq!(reference::remaining(7), "1 week");

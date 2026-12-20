@@ -119,6 +119,103 @@ fn area_in_view(vp: &Viewport, rings: &[Vec<(f64, f64)>]) -> bool {
 }
 
 /// A calm pill in the middle of the map for an outlook with nothing in view.
+/// CWXB-249: the chance of more than an amount of snow or ice (NOAA WPC), shaded in 10% steps
+/// over the map, with a legend, town percentages and the valid / issued times. The field covers
+/// the region around the map's centre (snapped to whole degrees, so small pans reuse it); it loads
+/// in the background in whichever process draws the map (studio or on-air).
+pub fn draw_chance(pm: &mut Pixmap, glyphs: &mut GlyphCache, vp: &Viewport, spec_text: &str, brand: &Brand) {
+    use crate::gfx::chance_map::{band, lookup, parse, percent_label, Lookup};
+    let Some(spec) = parse(spec_text) else { return };
+    let centre = (vp.view.lat.round(), vp.view.lon.round());
+    let Some(bbox) = crate::gfx::riskmap::region_bbox(centre) else { return };
+    let field = match lookup(&spec, bbox) {
+        Lookup::Ready(f) => f,
+        Lookup::Loading => {
+            draw_empty_note(pm, glyphs, brand, &format!("Loading {} from {}", spec.title(), spec.source()));
+            return;
+        }
+        Lookup::Failed(e) => {
+            draw_empty_note(pm, glyphs, brand, &format!("{} isn't available right now ({e})", spec.title()));
+            return;
+        }
+    };
+    let colors = spec.kind.colors();
+    let (w, h) = (pm.width() as f32, pm.height() as f32);
+    // Shade in small cells: the source is 2.5 km, finer cells add nothing on a broadcast map.
+    let cell = 6.0f32;
+    let mut any = false;
+    let mut y = 0.0;
+    while y < h {
+        let mut x = 0.0;
+        while x < w {
+            let (lat, lon) = vp.to_geo((x + cell / 2.0) as f64, (y + cell / 2.0) as f64);
+            if let Some(i) = field.at(lon, lat).and_then(band) {
+                any = true;
+                if let Some(r) = Rect::from_xywh(x, y, cell, cell) {
+                    pm.fill_rect(r, &paint(with_alpha(parse_color(colors[i], brand), 0.62)), Transform::identity(), None);
+                }
+            }
+            x += cell;
+        }
+        y += cell;
+    }
+    let scale = (h / 1080.0).max(0.5);
+    // Town percentages: the biggest places in view.
+    let (n, wst) = vp.to_geo(0.0, 0.0);
+    let (s, est) = vp.to_geo(w as f64, h as f64);
+    let mut towns = crate::places::in_box(s, n, wst, est);
+    towns.sort_by(|a, b| b.population.cmp(&a.population));
+    let town_style = style(&brand.font_body, Weight::Bold, 22.0 * scale, Color::WHITE);
+    // Biggest first; a label that would overlap one already placed is skipped.
+    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for t in towns.iter().take(60) {
+        if placed.len() >= 12 {
+            break;
+        }
+        let Some(v) = field.at(t.lon, t.lat) else { continue };
+        let (x, y) = vp.to_screen(t.lat, t.lon);
+        let text = format!("{} {}", t.name, percent_label(v));
+        let tw = measure(&text, &town_style) + 16.0 * scale;
+        let (bx, by, bw, bh) = (x - tw / 2.0, y - 34.0 * scale, tw, 30.0 * scale);
+        if bx < 0.0 || by < 0.0 || bx + bw > w || by + bh > h {
+            continue;
+        }
+        let gap = 6.0 * scale;
+        if placed.iter().any(|(px, py, pw, ph)| bx < px + pw + gap && px < &(bx + bw + gap) && by < py + ph + gap && py < &(by + bh + gap)) {
+            continue;
+        }
+        placed.push((bx, by, bw, bh));
+        if let Some(r) = Rect::from_xywh(bx, by, bw, bh) {
+            pm.fill_rect(r, &paint(Color::from_rgba8(8, 16, 30, 200)), Transform::identity(), None);
+        }
+        draw_line(pm, glyphs, &text, bx + 8.0 * scale, y - 12.0 * scale, &town_style, 1.0, None);
+    }
+    // Legend: title, the nine 10% steps, valid and issued times, source.
+    let (lx, ly, lw) = (24.0 * scale, h - 236.0 * scale, 460.0 * scale);
+    if let Some(r) = Rect::from_xywh(lx, ly, lw, 212.0 * scale) {
+        pm.fill_rect(r, &paint(panel_color(brand, 0.86)), Transform::identity(), None);
+    }
+    let title = style(&brand.font_display, Weight::Black, 28.0 * scale, Color::WHITE);
+    draw_line(pm, glyphs, &format!("{} • next {} h", spec.title(), spec.hours), lx + 14.0 * scale, ly + 36.0 * scale, &title, 1.0, None);
+    let small = style(&brand.font_body, Weight::SemiBold, 18.0 * scale, Color::from_rgba8(200, 214, 232, 255));
+    let sw = (lw - 28.0 * scale) / 9.0;
+    for (i, c) in colors.iter().enumerate() {
+        let x = lx + 14.0 * scale + i as f32 * sw;
+        if let Some(r) = Rect::from_xywh(x, ly + 52.0 * scale, sw - 4.0 * scale, 26.0 * scale) {
+            pm.fill_rect(r, &paint(parse_color(c, brand)), Transform::identity(), None);
+        }
+        let label = if i == 8 { "90%+".to_string() } else { format!("{}%", (i + 1) * 10) };
+        let label_w = measure(&label, &small);
+        draw_line(pm, glyphs, &label, x + (sw - 4.0 * scale - label_w) / 2.0, ly + 100.0 * scale, &small, 1.0, None);
+    }
+    let fmt = |t: i64| chrono::DateTime::from_timestamp(t, 0).map(|t| t.with_timezone(&chrono::Local).format("%a %-I %p").to_string()).unwrap_or_default();
+    draw_line(pm, glyphs, &format!("Valid {} to {}", fmt(field.start), fmt(field.end)), lx + 14.0 * scale, ly + 136.0 * scale, &small, 1.0, None);
+    draw_line(pm, glyphs, &format!("Issued {} • {}", fmt(field.run), spec.source()), lx + 14.0 * scale, ly + 164.0 * scale, &small, 1.0, None);
+    if !any {
+        draw_line(pm, glyphs, "Under 10% everywhere in view", lx + 14.0 * scale, ly + 192.0 * scale, &small, 1.0, None);
+    }
+}
+
 fn draw_empty_note(pm: &mut Pixmap, glyphs: &mut GlyphCache, brand: &Brand, note: &str) {
     let (w, h) = (pm.width() as f32, pm.height() as f32);
     let st = style(&brand.font_body, Weight::SemiBold, 30.0, parse_color("$text", brand));
@@ -1515,6 +1612,11 @@ fn draw_overlay(
                 draw_spc(pm, vp, &data.qpf[i]);
             }
         }
+        "chance" => {
+            if let Some(spec) = scene.chance.as_deref() {
+                draw_chance(pm, glyphs, vp, spec, brand);
+            }
+        }
         "ero" => {
             if let Some(day) = scene.ero_day {
                 let areas = &data.ero[(day.clamp(1, 3) - 1) as usize];
@@ -1675,7 +1777,7 @@ pub(crate) fn radar_kicker(forecast: bool) -> &'static str {
 pub(crate) fn futurecast_kicker(product: crate::futurecast::Product) -> String {
     use crate::futurecast::Product;
     match product {
-        Product::GfsReflectivity | Product::HrrrReflectivity => format!("{} FUTURE RADAR", product.source().label().to_uppercase()),
+        Product::GfsReflectivity | Product::HrrrReflectivity | Product::RapReflectivity | Product::RrfsReflectivity => format!("{} FUTURE RADAR", product.source().label().to_uppercase()),
         Product::Precipitation | Product::PrecipitationRate => format!("{} FUTURECAST", product.source().label()),
         // Every model frame says it's a forecast, so viewers never read it as current.
         p => format!("{} FORECAST · {}", p.source().label(), p.label().to_uppercase()),
@@ -1750,7 +1852,7 @@ pub fn draw_onair(
             use crate::futurecast::Product;
             use super::scene::DataField;
             match (field, scene.data.model_product) {
-                (DataField::Futurecast, product @ (Product::GfsReflectivity | Product::HrrrReflectivity | Product::PrecipitationRate)) => {
+                (DataField::Futurecast, product @ (Product::GfsReflectivity | Product::HrrrReflectivity | Product::RapReflectivity | Product::RrfsReflectivity | Product::PrecipitationRate)) => {
                     super::layers::draw_model_scale_legend(pm, glyphs, brand, legend_off, product);
                 }
                 (DataField::Futurecast, product @ (Product::SnowfallChance | Product::IceChance)) => {

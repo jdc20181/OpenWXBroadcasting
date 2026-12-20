@@ -25,6 +25,29 @@ use crate::program::RecordFrame;
 const IDLE_EXIT: Duration = Duration::from_secs(60);
 const RECORDING_HOLD: Duration = Duration::from_secs(60);
 
+/// Without the studio, the on-air process ends itself once nothing is streaming or recording
+/// for a minute (CWXB-246). An open Program window no longer keeps it running: with no studio
+/// to feed it, it would stay in Task Manager for good. Holding a live stream or a recording
+/// after a studio crash is unchanged.
+fn idle_exit(streaming: bool, recording: bool, studio_gone_for: Duration) -> bool {
+    !streaming && !recording && studio_gone_for >= IDLE_EXIT
+}
+
+#[cfg(test)]
+mod idle_exit_tests {
+    use super::*;
+
+    #[test]
+    fn ends_itself_without_the_studio_only_when_idle() {
+        let minute = Duration::from_secs(60);
+        assert!(idle_exit(false, false, minute));
+        assert!(!idle_exit(false, false, Duration::from_secs(59)));
+        // A live stream or a recording is held after a studio crash.
+        assert!(!idle_exit(true, false, minute * 10));
+        assert!(!idle_exit(false, true, minute * 10));
+    }
+}
+
 struct Rec {
     tx: Option<SyncSender<RecordFrame>>,
     handle: Option<std::thread::JoinHandle<Result<PathBuf>>>,
@@ -155,7 +178,7 @@ pub fn run() -> Result<()> {
             if ended {
                 o.stop_stream();
             }
-            if o.stream.is_none() && o.rec.is_none() && !super::output_window::is_open() && since.elapsed() >= IDLE_EXIT {
+            if idle_exit(o.stream.is_some(), o.rec.is_some(), since.elapsed()) {
                 break;
             }
         }

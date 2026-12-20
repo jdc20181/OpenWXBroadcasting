@@ -225,7 +225,7 @@ fn fields(topic: Topic, s: Option<&Series>) -> Vec<(String, String)> {
     let Some(s) = s.filter(|s| s.ytd.len() >= 10 && s.asof.is_some() && s.normals.len() == 12) else {
         for k in [
             "this", "thisyear", "avg", "diff", "rank", "record", "recordyear", "recordtotal", "pace", "pacerank",
-            "rest", "status", "statusline", "recordline", "period", "asof",
+            "rest", "status", "statusline", "recordline", "recordbox", "period", "asof",
         ] {
             put(k, missing.clone());
         }
@@ -280,6 +280,8 @@ fn fields(topic: Topic, s: Option<&Series>) -> Vec<(String, String)> {
         .unwrap_or_default();
     put("record", show(topic, record.1));
     put("recordyear", year_label(topic, record.0));
+    // The record box: "12 (2011)"; with no data it says "not available" once, not twice.
+    put("recordbox", format!("{} ({})", show(topic, record.1), year_label(topic, record.0)));
     put("recordline", format!("Record by {asof_text}: {} in {}", show(topic, record.1), year_label(topic, record.0)));
     let total_record = s
         .totals
@@ -889,7 +891,7 @@ pub(super) fn build(key: &str) -> Option<GraphicDoc> {
             let y = row3(&mut d, top, [
                 ("THIS YEAR SO FAR", t("this")),
                 ("AVERAGE BY THIS DATE", t("avg")),
-                ("RECORD BY THIS DATE", format!("{} ({})", t("record"), t("recordyear"))),
+                ("RECORD BY THIS DATE", t("recordbox")),
             ]);
             chart(&mut d, (b.x, y, b.w, legend_y - y - 8.), ChartKind::Line, t("ytd.series"), t("ytd.series2"), "#FFCC66", "$primary", false, String::new());
             legends(&mut d, &t("legend"), &t("legend2"));
@@ -921,7 +923,7 @@ pub(super) fn build(key: &str) -> Option<GraphicDoc> {
             label(&mut d, "Rank", (b.x + 24., hy + hh * 0.55 + 70., b.w - 48., 50.), &t("ranktext"), small, "$muted", Align::Center);
             row3(&mut d, hy + hh + 24., [
                 ("THIS YEAR SO FAR", t("this")),
-                ("RECORD BY THIS DATE", format!("{} ({})", t("record"), t("recordyear"))),
+                ("RECORD BY THIS DATE", t("recordbox")),
                 ("DIFFERENCE FROM AVERAGE", t("diff")),
             ]);
         }
@@ -1050,6 +1052,7 @@ mod tests {
         assert_eq!(f["status"], "RECORD PACE");
         assert_eq!(f["record"], "20");
         assert_eq!(f["recordyear"], "2019");
+        assert_eq!(f["recordbox"], "20 (2019)");
         // Average YTD 10.5, average total 20.5: an average rest of year adds 10.
         assert_eq!(f["pace"], "35");
         assert_eq!(f["analog0.year"], "2019");
@@ -1060,6 +1063,8 @@ mod tests {
         let missing: BTreeMap<String, String> = fields(Topic::Rain, None).into_iter().collect();
         assert_eq!(missing["this"], super::super::reference::MISSING);
         assert_eq!(missing["ytd.series"], "");
+        // No data: the record box says "not available" once, not "x (x)".
+        assert_eq!(missing["recordbox"], super::super::reference::MISSING);
     }
 
     #[test]

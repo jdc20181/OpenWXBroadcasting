@@ -175,7 +175,7 @@ impl ProgramWire {
 pub struct DataManifest {
     pub light: u64,
     pub grid: u64,
-    pub models: [u64; 3],
+    pub models: [u64; crate::futurecast::Source::COUNT],
     pub history: u64,
 }
 
@@ -242,7 +242,7 @@ pub struct DataWriter {
     next_id: u64,
     light_id: u64,
     grid: Part<crate::grid::WxGrid>,
-    models: [Part<crate::futurecast::ModelLoop>; 3],
+    models: [Part<crate::futurecast::ModelLoop>; crate::futurecast::Source::COUNT],
     history: Part<crate::history::Event>,
     pub manifest: DataManifest,
 }
@@ -264,14 +264,14 @@ impl DataWriter {
         std::fs::create_dir_all(&self.dir)?;
         let dir = self.dir.clone();
         let grid = self.grid.sync(&dir, "grid", data.grid.as_ref(), &mut self.next_id)?;
-        let mut models = [0u64; 3];
+        let mut models = [0u64; crate::futurecast::Source::COUNT];
         for (i, part) in self.models.iter_mut().enumerate() {
             models[i] = part.sync(&dir, "model", data.models[i].as_ref(), &mut self.next_id)?;
         }
         let history = self.history.sync(&dir, "history", data.history_event.as_ref(), &mut self.next_id)?;
         let mut light = data.as_ref().clone();
         light.grid = None;
-        light.models = [None, None, None];
+        light.models = Default::default();
         light.history_event = None;
         self.next_id += 1;
         let id = self.next_id;
@@ -290,7 +290,7 @@ impl DataWriter {
 pub struct DataReader {
     dir: PathBuf,
     grid: Option<(u64, Arc<crate::grid::WxGrid>)>,
-    models: [Option<(u64, Arc<crate::futurecast::ModelLoop>)>; 3],
+    models: [Option<(u64, Arc<crate::futurecast::ModelLoop>)>; crate::futurecast::Source::COUNT],
     history: Option<(u64, Arc<crate::history::Event>)>,
 }
 
@@ -318,7 +318,7 @@ impl DataReader {
         let dir = self.dir.clone();
         let mut snap: WxSnapshot = read_part(&dir, "light", m.light)?;
         snap.grid = keep(&dir, &mut self.grid, "grid", m.grid)?;
-        for i in 0..3 {
+        for i in 0..crate::futurecast::Source::COUNT {
             snap.models[i] = keep(&dir, &mut self.models[i], "model", m.models[i])?;
         }
         snap.history_event = keep(&dir, &mut self.history, "history", m.history)?;

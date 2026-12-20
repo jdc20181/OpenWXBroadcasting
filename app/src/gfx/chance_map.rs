@@ -81,9 +81,17 @@ pub struct ChanceSpec {
     pub threshold: String,
     /// 24, 48 or 72.
     pub hours: u32,
+    /// From NOAA's GEFS ensemble (31 runs of the GFS; the share of runs that reach the amount)
+    /// instead of WPC / NBM (CWXB-58). Spec text ends in ":gefs".
+    pub ensemble: bool,
 }
 
 impl ChanceSpec {
+    /// Who publishes this chance, for the source tag.
+    pub fn source(&self) -> &'static str {
+        if self.ensemble { "NOAA GEFS ensemble (31 runs)" } else { self.kind.source() }
+    }
+
     pub fn inches(&self) -> f32 {
         self.threshold.parse().unwrap_or(0.0)
     }
@@ -101,7 +109,8 @@ impl ChanceSpec {
     }
 
     pub fn to_spec(&self) -> String {
-        format!("chance:{}:{}:{}", self.kind.key(), self.threshold, self.hours)
+        let tail = if self.ensemble { ":gefs" } else { "" };
+        format!("chance:{}:{}:{}{tail}", self.kind.key(), self.threshold, self.hours)
     }
 }
 
@@ -127,7 +136,8 @@ pub fn parse(spec: &str) -> Option<ChanceSpec> {
         37..=60 => 48,
         _ => 72,
     };
-    Some(ChanceSpec { kind, threshold, hours })
+    let ensemble = parts.next().is_some_and(|m| m.eq_ignore_ascii_case("gefs"));
+    Some(ChanceSpec { kind, threshold, hours, ensemble })
 }
 
 /// The 10%-step band (0 = 10-19% … 8 = 90%+), None under 10%.
@@ -347,7 +357,15 @@ pub(crate) async fn get(url: &str, range: Option<String>) -> Result<bytes::Bytes
     Ok(body)
 }
 
+/// A small text file (a GRIB `.idx`).
+pub(crate) async fn get_text(url: &str) -> Result<String> {
+    Ok(String::from_utf8_lossy(&get(url, None).await?).into_owned())
+}
+
 async fn fetch_field(spec: &ChanceSpec, bbox: (f64, f64, f64, f64)) -> Result<Field> {
+    if spec.ensemble {
+        return fetch_gefs(spec, bbox).await;
+    }
     let (nx, ny, points) = Field::nodes(bbox);
     let hours = i64::from(spec.hours);
     let bytes = match spec.kind {
@@ -384,6 +402,129 @@ async fn fetch_field(spec: &ChanceSpec, bbox: (f64, f64, f64, f64)) -> Result<Fi
     Ok(Field { bbox, nx, ny, values, run, start: end - hours * 3600, end })
 }
 
+/// GEFS members: the control run and 30 perturbed runs.
+pub const GEFS_MEMBERS: usize = 31;
+
+fn gefs_member(m: usize) -> String {
+    if m == 0 { "gec00".into() } else { format!("gep{m:02}") }
+}
+
+/// The byte range in a GEFS member `.idx` from the 6-hour APCP record through the precipitation
+/// type shares that follow it (CSNOW, CICEP, CFRZR), and the record names in order.
+pub fn gefs_range(index: &str) -> Option<((u64, Option<u64>), Vec<String>)> {
+    let lines: Vec<(u64, String)> = index.lines().filter_map(|l| {
+        let mut p = l.split(':');
+        let _ = p.next();
+        let start = p.next()?.parse().ok()?;
+        let _ = p.next();
+        Some((start, p.next()?.to_string()))
+    }).collect();
+    let first = lines.iter().position(|(_, name)| name == "APCP")?;
+    let mut last = first;
+    while lines.get(last + 1).is_some_and(|(_, n)| matches!(n.as_str(), "CRAIN" | "CSNOW" | "CICEP" | "CFRZR")) {
+        last += 1;
+    }
+    let names = lines[first..=last].iter().map(|(_, n)| n.clone()).collect();
+    Some(((lines[first].0, lines.get(last + 1).map(|(s, _)| s - 1)), names))
+}
+
+/// One member's amount (inches) for a 6-hour bucket: liquid for rain, liquid that fell as freezing
+/// rain for ice, and 10:1 snow from the liquid that fell as snow.
+pub fn gefs_bucket(kind: Kind, names: &[String], records: &[Vec<f32>], node: usize) -> f32 {
+    let get = |name: &str| names.iter().position(|n| n == name).and_then(|i| records.get(i)).and_then(|r| r.get(node)).copied();
+    let Some(liquid) = get("APCP").filter(|v| v.is_finite()) else { return f32::NAN };
+    let inches = liquid.max(0.0) / 25.4;
+    let share = |name: &str| get(name).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
+    match kind {
+        Kind::Rain => inches,
+        Kind::Ice => inches * share("CFRZR"),
+        Kind::Snow => inches * share("CSNOW") * 10.0,
+    }
+}
+
+/// The share of GEFS runs (percent) that reach the amount over the window, from NOAA's open-data
+/// copy of GEFS (0.5°, every 6 hours, no hit limit). 31 members × one 6-hour file each step.
+async fn fetch_gefs(spec: &ChanceSpec, bbox: (f64, f64, f64, f64)) -> Result<Field> {
+    use futures_util::{stream, StreamExt};
+    let (nx, ny, points) = Field::nodes(bbox);
+    let hours = i64::from(spec.hours);
+    let base = "https://noaa-gefs-pds.s3.amazonaws.com";
+    let url = |date: &str, hh: &str, m: usize, lead: i64| format!("{base}/gefs.{date}/{hh}/atmos/pgrb2ap5/{}.t{hh}z.pgrb2a.0p50.f{lead:03}", gefs_member(m));
+    // The newest run (about 5 hours to publish) whose last file is out.
+    let now = chrono::Utc::now().timestamp();
+    let mut cycle = (now - 5 * 3600) - (now - 5 * 3600).rem_euclid(6 * 3600);
+    let mut found = None;
+    for _ in 0..4 {
+        let t = chrono::DateTime::from_timestamp(cycle, 0).context("time")?;
+        let (date, hh) = (t.format("%Y%m%d").to_string(), t.format("%H").to_string());
+        if get(&format!("{}.idx", url(&date, &hh, GEFS_MEMBERS - 1, hours)), None).await.is_ok() {
+            found = Some((date, hh));
+            break;
+        }
+        cycle -= 6 * 3600;
+    }
+    let (date, hh) = found.context("no GEFS run found")?;
+    let leads: Vec<i64> = (1..=hours / 6).map(|k| k * 6).collect();
+    let jobs: Vec<(usize, i64)> = (0..GEFS_MEMBERS).flat_map(|m| leads.iter().map(move |&l| (m, l))).collect();
+    let points = Arc::new(points);
+    let kind = spec.kind;
+    let results: Vec<Result<(usize, Vec<f32>)>> = stream::iter(jobs)
+        .map(|(m, lead)| {
+            let file = url(&date, &hh, m, lead);
+            let points = points.clone();
+            async move {
+                // A dropped connection now and then: try each file up to three times.
+                let mut last = None;
+                let mut got = None;
+                for wait in [0u64, 2, 5] {
+                    if wait > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                    }
+                    let attempt = async {
+                        let index = get(&format!("{file}.idx"), None).await?;
+                        let ((a, b), names) = gefs_range(&String::from_utf8_lossy(&index)).context("GEFS file has no precipitation")?;
+                        let range = b.map_or(format!("bytes={a}-"), |b| format!("bytes={a}-{b}"));
+                        anyhow::Ok((get(&file, Some(range)).await?, names))
+                    };
+                    match attempt.await {
+                        Ok(v) => { got = Some(v); break; }
+                        Err(e) => last = Some(e),
+                    }
+                }
+                let Some((bytes, names)) = got else { return Err(last.unwrap_or_else(|| anyhow!("GEFS file not loaded"))) };
+                let amounts = tokio::task::spawn_blocking(move || -> Result<Vec<f32>> {
+                    let (records, _) = crate::grid::sample_records(&bytes, &points, names.len())?;
+                    Ok((0..points.len()).map(|node| gefs_bucket(kind, &names, &records, node)).collect())
+                }).await??;
+                Ok((m, amounts))
+            }
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    let nodes = nx * ny;
+    let mut totals = vec![vec![0.0f32; nodes]; GEFS_MEMBERS];
+    let mut seen = vec![0usize; GEFS_MEMBERS];
+    // A run with a missing file is left out (it would count as dry); enough runs must remain.
+    for r in results {
+        let Ok((m, amounts)) = r else { continue };
+        seen[m] += 1;
+        for (t, a) in totals[m].iter_mut().zip(amounts) {
+            *t += a;
+        }
+    }
+    let complete: Vec<usize> = (0..GEFS_MEMBERS).filter(|&m| seen[m] == leads.len()).collect();
+    ensure!(complete.len() >= 20, "Only {} of 31 GEFS runs loaded", complete.len());
+    let want = spec.inches() - 1e-4;
+    let values = (0..nodes).map(|node| {
+        let vals: Vec<f32> = complete.iter().map(|&m| totals[m][node]).filter(|v| v.is_finite()).collect();
+        if vals.len() < complete.len() / 2 { return f32::NAN; }
+        100.0 * vals.iter().filter(|&&v| v >= want).count() as f32 / vals.len() as f32
+    }).collect();
+    let run = chrono::NaiveDateTime::parse_from_str(&format!("{date}{hh}0000"), "%Y%m%d%H%M%S").context("run time")?.and_utc().timestamp();
+    Ok(Field { bbox, nx, ny, values, run, start: run, end: run + hours * 3600 })
+}
+
 /// Bindings for a document with a chance map: `chance.title`, `.what`, `.window`, `.date`,
 /// `.source`, `.home`, `.issued`.
 pub fn bindings(spec_text: &str, settings: &crate::config::Settings) -> Vec<(String, String)> {
@@ -392,7 +533,7 @@ pub fn bindings(spec_text: &str, settings: &crate::config::Settings) -> Vec<(Str
     let mut out = vec![
         ("chance.title".to_string(), spec.title()),
         ("chance.what".to_string(), format!("{}+ of {}", spec.amount(), spec.kind.label().to_lowercase())),
-        ("chance.source".to_string(), format!("Source: {}", spec.kind.source())),
+        ("chance.source".to_string(), format!("Source: {}", spec.source())),
         ("chance.window".to_string(), format!("Next {} hours", spec.hours)),
         ("chance.date".to_string(), String::new()),
         ("chance.home".to_string(), "--".to_string()),
@@ -420,6 +561,32 @@ pub fn bindings(spec_text: &str, settings: &crate::config::Settings) -> Vec<(Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CWXB-249: Map Studio's chance layer shades the map from the same stored field the graphics
+    /// use, in the 10% step colours. `CWX_LIVE_PNG_DIR` keeps the picture for review.
+    #[test]
+    fn map_studio_chance_layer_shades_the_map() {
+        let spec = parse("chance:snow:.1:24").unwrap();
+        let view = crate::config::GeoView { lat: 38.4, lon: -86.9, zoom: 7.0 };
+        let bbox = crate::gfx::riskmap::region_bbox((view.lat.round(), view.lon.round())).unwrap();
+        let (nx, ny, points) = Field::nodes(bbox);
+        // 0% in the north-west rising to 95% in the south-east.
+        let values = points.iter().map(|(lat, lon)| (((lon - bbox.0) / (bbox.2 - bbox.0) + (bbox.3 - lat) / (bbox.3 - bbox.1)) * 47.5) as f32).collect();
+        let now = chrono::Utc::now().timestamp();
+        insert(&spec, bbox, Field { bbox, nx, ny, values, run: now - 3600, start: now, end: now + 86400 });
+        let mut pm = tiny_skia::Pixmap::new(1280, 720).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(30, 40, 55, 255));
+        let vp = crate::map::geo::Viewport::new(view, 1280, 720);
+        let mut glyphs = crate::gfx::text::GlyphCache::default();
+        crate::map::overlays::draw_chance(&mut pm, &mut glyphs, &vp, &spec.to_spec(), &crate::config::Brand::default());
+        // South-east of home is high chance: shaded in one of the snow step colours.
+        let px = pm.pixel(1100, 300).unwrap();
+        assert!(px.blue() > px.red(), "shaded blue/purple for snow: {px:?}");
+        if let Some(dir) = std::env::var_os("CWX_LIVE_PNG_DIR").map(std::path::PathBuf::from) {
+            std::fs::create_dir_all(&dir).unwrap();
+            pm.save_png(dir.join("map-studio-chance-of-snow.png")).unwrap();
+        }
+    }
 
     #[test]
     fn specs_snap_to_published_amounts() {
@@ -534,6 +701,40 @@ mod tests {
                 Ok(f) => println!("{s}: home {:?}, max {:.0}, run {}, nodes {}x{}", f.at(home.1, home.0), f.values.iter().copied().filter(|v| v.is_finite()).fold(0.0, f32::max), f.run, f.nx, f.ny),
                 Err(e) => println!("{s}: {e:#}"),
             }
+        }
+    }
+
+    #[test]
+    fn gefs_spec_round_trips_and_reads_its_records() {
+        let spec = parse("chance:rain:1:48:gefs").unwrap();
+        assert!(spec.ensemble && spec.hours == 48 && spec.kind == Kind::Rain);
+        assert_eq!(parse(&spec.to_spec()), Some(spec.clone()));
+        assert!(!parse("chance:snow:2:72").unwrap().ensemble);
+        assert!(spec.source().contains("GEFS"));
+        let idx = "68:13000000:d=2026121500:TMP:2 m above ground:24 hour fcst:ENS=+1\n69:13116236:d=2026121500:APCP:surface:18-24 hour acc fcst:ENS=+1\n70:13207112:d=2026121500:CSNOW:surface:18-24 hour ave fcst:ENS=+1\n71:13219455:d=2026121500:CICEP:surface:18-24 hour ave fcst:ENS=+1\n72:13219754:d=2026121500:CFRZR:surface:18-24 hour ave fcst:ENS=+1\n73:13220000:d=2026121500:CRAIN:surface:18-24 hour ave fcst:ENS=+1\n74:13300000:d=2026121500:CAPE:surface:24 hour fcst:ENS=+1\n";
+        let ((a, b), names) = gefs_range(idx).unwrap();
+        assert_eq!((a, b), (13116236, Some(13299999)));
+        assert_eq!(names, ["APCP", "CSNOW", "CICEP", "CFRZR", "CRAIN"]);
+        // 25.4 mm with half of it as snow: 1" of rain, 5" of snow, no ice.
+        let records = vec![vec![25.4], vec![0.5], vec![0.0], vec![0.0], vec![0.5]];
+        assert!((gefs_bucket(Kind::Rain, &names, &records, 0) - 1.0).abs() < 1e-4);
+        assert!((gefs_bucket(Kind::Snow, &names, &records, 0) - 5.0).abs() < 1e-4);
+        assert_eq!(gefs_bucket(Kind::Ice, &names, &records, 0), 0.0);
+    }
+
+    /// Live check (run with --ignored; network): GEFS ensemble chances for the default home.
+    #[test]
+    #[ignore]
+    fn live_gefs_chance_fields() {
+        let home = (38.39, -86.93);
+        let bbox = (home.1 - 1.6, home.0 - 1.25, home.1 + 1.6, home.0 + 1.25);
+        for s in ["chance:rain:.1:72:gefs", "chance:snow:1:72:gefs"] {
+            let spec = parse(s).unwrap();
+            let t = std::time::Instant::now();
+            let f = crate::net::runtime().block_on(fetch_field(&spec, bbox)).unwrap();
+            let finite = f.values.iter().filter(|v| v.is_finite()).count();
+            println!("{s}: home {:?}, max {:.0}, run {}, {finite}/{} nodes, {:.1} s", f.at(home.1, home.0), f.values.iter().copied().filter(|v| v.is_finite()).fold(0.0, f32::max), f.run, f.values.len(), t.elapsed().as_secs_f32());
+            assert!(finite > f.values.len() / 2);
         }
     }
 }

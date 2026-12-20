@@ -12664,6 +12664,7 @@ pub const TEMPLATES: &[TemplateInfo] = &[
     TemplateInfo { key: "set_promo__live_now", name: "Live Now Promo / 16:9", category: "Viewer and social", description: "LIVE NOW badge with the top alert at home (or today's forecast) as the headline, and your YouTube live link." },
     TemplateInfo { key: "set_promo__live_now_square", name: "Live Now Promo / Square", category: "Viewer and social", description: "LIVE NOW badge with the top alert at home (or today's forecast) as the headline, and your YouTube live link." },
     TemplateInfo { key: "set_promo__live_now_portrait", name: "Live Now Promo / Portrait", category: "Viewer and social", description: "LIVE NOW badge with the top alert at home (or today's forecast) as the headline, and your YouTube live link." },
+    TemplateInfo { key: "set_promo__watching_bug", name: "Watching Now Bug", category: "Viewer and social", description: "Small LIVE bug with the YouTube watching-now count, top right over the program. Hides itself when you are not live on YouTube (set the live link in Settings)." },
     TemplateInfo { key: "set_promo__youtube_thumbnail", name: "YouTube Thumbnail", category: "Viewer and social", description: "Huge headline (top alert at home, or today's forecast), the station name and current conditions, sized for a YouTube thumbnail." },
     TemplateInfo { key: "set_headlines", name: "Today's Headlines / 16:9", category: "Station, branding and show", description: "Top alert at home (or none in effect), then today, tonight and the next period from the NWS forecast." },
     TemplateInfo { key: "set_headlines__square", name: "Today's Headlines / Square", category: "Station, branding and show", description: "Top alert at home (or none in effect), then today, tonight and the next period from the NWS forecast." },
@@ -12784,6 +12785,7 @@ pub fn bind(b: &mut Bindings, data: &WxSnapshot, settings: &Settings) {
     farm_cards::bind(b, data, settings);
     event_forecasts::bind(b, data, settings);
     social_promo::bind(b, data, settings);
+    crate::live_viewers::bind(b);
     show_open::bind(b, data, settings);
     run_trend::bind(b, data, settings);
     mesoscale::bind(b, settings);

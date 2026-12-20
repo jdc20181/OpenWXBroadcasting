@@ -13,6 +13,9 @@ use crate::broadcast_ops as bo;
 pub struct Ops2 {
     pub status: bo::WarningStatus,
     status_synced: Instant,
+    /// The 10-second warning-status sync reads and writes a file that may sit in a shared or
+    /// cloud folder, so it runs on a worker. (saving now, merged result to pick up).
+    status_back: std::sync::Arc<std::sync::Mutex<(bool, Option<bo::WarningStatus>)>>,
     escalated_at: Instant,
     cap_at: Option<Instant>,
     cap_loading: bool,
@@ -44,6 +47,7 @@ impl Ops2 {
         Self {
             status: Default::default(),
             status_synced: now,
+            status_back: Default::default(),
             escalated_at: now,
             cap_at: None,
             cap_loading: false,
@@ -88,29 +92,59 @@ fn cache_path() -> std::path::PathBuf {
 
 impl AppState {
     pub fn ops2_tick(&mut self, cx: &mut Context<Self>) {
+        // Nothing below reads or writes files on the UI thread, and each part is timed on its
+        // own so a slow one is named in the log.
         if !self.ops2.started_listeners {
+            let _s = crate::perf::step("tick: ops2 start");
             self.ops2.started_listeners = true;
-            self.ops2.status = bo::load_status(&self.settings.sync_folder);
             self.start_control_listeners();
             let days = self.settings.retention_days;
             crate::jobs::submit(crate::jobs::Priority::Low, "retention", move || {
                 bo::apply_retention(days);
             });
+            // The first sync (now on a worker) loads what this and other workstations saved.
+            self.ops2.status_synced = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
         }
         if !self.ops2.restored_cache {
             self.ops2.restored_cache = true;
-            self.restore_data_cache();
+            self.restore_data_cache(cx);
         }
-        if self.ops2.status_synced.elapsed() >= Duration::from_secs(10) {
-            self.ops2.status_synced = Instant::now();
-            let folder = self.settings.sync_folder.clone();
-            bo::save_status(&folder, &mut self.ops2.status);
+        {
+            let _s = crate::perf::step("tick: warning status sync");
+            if let Ok(mut back) = self.ops2.status_back.lock() {
+                if let Some(merged) = back.1.take() {
+                    bo::merge_status(&mut self.ops2.status, merged);
+                }
+            }
+            if self.ops2.status_synced.elapsed() >= Duration::from_secs(10) {
+                let idle = self.ops2.status_back.lock().map(|b| !b.0).unwrap_or(false);
+                if idle {
+                    self.ops2.status_synced = Instant::now();
+                    let folder = self.settings.sync_folder.clone();
+                    let mut snapshot = self.ops2.status.clone();
+                    let back = self.ops2.status_back.clone();
+                    if let Ok(mut b) = back.lock() {
+                        b.0 = true;
+                    }
+                    crate::jobs::submit(crate::jobs::Priority::Low, "warning status sync", move || {
+                        bo::save_status(&folder, &mut snapshot);
+                        if let Ok(mut b) = back.lock() {
+                            *b = (false, Some(snapshot));
+                        }
+                    });
+                }
+            }
         }
-        self.escalate_unacknowledged();
-        self.maybe_fetch_cap(cx);
-        self.run_schedule();
-        self.poll_obs_health(cx);
-        self.watch_output();
+        { let _s = crate::perf::step("tick: escalate_unacknowledged"); self.escalate_unacknowledged(); }
+        { let _s = crate::perf::step("tick: maybe_fetch_cap"); self.maybe_fetch_cap(cx); }
+        { let _s = crate::perf::step("tick: run_schedule"); self.run_schedule(); }
+        { let _s = crate::perf::step("tick: poll_obs_health"); self.poll_obs_health(cx); }
+        // "Watching now" counter (Go Live to YouTube with a live link set).
+        {
+            let youtube = self.golive.as_ref().is_some_and(|g| g.youtube_live());
+            crate::live_viewers::tick(&self.settings, youtube);
+        }
+        { let _s = crate::perf::step("tick: watch_output"); self.watch_output(); }
         if self.ops2.snapshot_saved.elapsed() >= Duration::from_secs(300) {
             self.ops2.snapshot_saved = Instant::now();
             self.save_data_cache();
@@ -485,18 +519,32 @@ impl AppState {
         }
     }
 
-    fn restore_data_cache(&mut self) {
+    /// Read and parse the last saved forecast on a worker (it ran on the UI thread at launch),
+    /// then show it only if fresh data hasn't arrived in the meantime.
+    fn restore_data_cache(&mut self, cx: &mut Context<Self>) {
         if self.data.overview.is_some() {
             return;
         }
-        let Some(cache) = std::fs::read_to_string(cache_path()).ok().and_then(|t| serde_json::from_str::<DataCache>(&t).ok()) else { return };
-        if let Some(ov) = cache.overview {
-            let mut data = (*self.data).clone();
-            data.overview = Some(ov);
-            self.data = std::sync::Arc::new(data);
-            let snapshot = self.data.clone();
-            self.compositor.update(|p| p.data = snapshot);
-            log::info!("showing the last saved forecast until fresh data arrives");
-        }
+        let task = cx.background_executor().spawn(async move {
+            std::fs::read_to_string(cache_path()).ok().and_then(|t| serde_json::from_str::<DataCache>(&t).ok())
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(cache) = task.await else { return };
+            let _ = this.update(cx, |s, cx| {
+                if s.data.overview.is_some() {
+                    return;
+                }
+                if let Some(ov) = cache.overview {
+                    let mut data = (*s.data).clone();
+                    data.overview = Some(ov);
+                    s.data = std::sync::Arc::new(data);
+                    let snapshot = s.data.clone();
+                    s.compositor.update(|p| p.data = snapshot);
+                    log::info!("showing the last saved forecast until fresh data arrives");
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 }

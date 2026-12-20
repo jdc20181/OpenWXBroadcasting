@@ -41,6 +41,11 @@ fn image_sources(home: crate::config::GeoView) -> Vec<(String, String, &'static 
         ("live-wpc-fronts-1".to_string(), "https://www.wpc.ncep.noaa.gov/basicwx/92fndfd.gif".to_string(), "NOAA WPC forecast fronts and weather, Day 1"),
         ("live-wpc-fronts-2".to_string(), "https://www.wpc.ncep.noaa.gov/basicwx/94fndfd.gif".to_string(), "NOAA WPC forecast fronts and weather, Day 2"),
         ("live-wpc-fronts-3".to_string(), "https://www.wpc.ncep.noaa.gov/basicwx/98fndfd.gif".to_string(), "NOAA WPC forecast fronts and weather, Day 3"),
+        // CWXB-62: WPC medium-range fronts, Days 4-7.
+        ("live-wpc-fronts-4".to_string(), "https://www.wpc.ncep.noaa.gov/medr/9khwbg_conus.gif".to_string(), "NOAA WPC forecast fronts and pressures, Day 4"),
+        ("live-wpc-fronts-5".to_string(), "https://www.wpc.ncep.noaa.gov/medr/9lhwbg_conus.gif".to_string(), "NOAA WPC forecast fronts and pressures, Day 5"),
+        ("live-wpc-fronts-6".to_string(), "https://www.wpc.ncep.noaa.gov/medr/9mhwbg_conus.gif".to_string(), "NOAA WPC forecast fronts and pressures, Day 6"),
+        ("live-wpc-fronts-7".to_string(), "https://www.wpc.ncep.noaa.gov/medr/9nhwbg_conus.gif".to_string(), "NOAA WPC forecast fronts and pressures, Day 7"),
         ("live-nhc-atlantic".to_string(), "https://www.nhc.noaa.gov/xgtwo/two_atl_7d0.png".to_string(), "NOAA National Hurricane Center 7-day outlook, Atlantic"),
         ("live-nhc-pacific".to_string(), "https://www.nhc.noaa.gov/xgtwo/two_pac_7d0.png".to_string(), "NOAA National Hurricane Center 7-day outlook, eastern Pacific"),
     ];
@@ -97,6 +102,10 @@ fn imagery_media(s: Spec, home: crate::config::GeoView) -> Option<(String, &'sta
         ("Surface forecast fronts", "Day 1") => "live-wpc-fronts-1",
         ("Surface forecast fronts", "Day 2") => "live-wpc-fronts-2",
         ("Surface forecast fronts", "Day 3") => "live-wpc-fronts-3",
+        ("Surface forecast fronts", "Day 4") => "live-wpc-fronts-4",
+        ("Surface forecast fronts", "Day 5") => "live-wpc-fronts-5",
+        ("Surface forecast fronts", "Day 6") => "live-wpc-fronts-6",
+        ("Surface forecast fronts", "Day 7") => "live-wpc-fronts-7",
         ("Tropical outlook", _) => if s.scope == "Eastern Pacific" { "live-nhc-pacific" } else { "live-nhc-atlantic" },
         _ => return None,
     };
@@ -104,7 +113,37 @@ fn imagery_media(s: Spec, home: crate::config::GeoView) -> Option<(String, &'sta
     Some((name.to_string(), credit))
 }
 
+/// CWXB-62: a fronts map over several days ("Days 4-5", "Days 1-7") is one frame per day.
+fn front_days(s: Spec) -> Option<std::ops::RangeInclusive<u8>> {
+    if base_title(s.title) != "Surface forecast fronts" {
+        return None;
+    }
+    let (a, b) = s.period.strip_prefix("Days ")?.split_once('-')?;
+    let (a, b): (u8, u8) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+    (1 <= a && a < b && b <= 7).then_some(a..=b)
+}
+
 fn imagery(s: Spec, c: &LiveCtx) -> Option<Input> {
+    if let Some(days) = front_days(s) {
+        let sources = image_sources(c.settings.home);
+        let mut frames = Vec::new();
+        let mut first_at = None;
+        for d in days {
+            let name = format!("live-wpc-fronts-{d}");
+            let (Some(at), Some(_)) = (live_image_time(&name), live_image(&name)) else { continue };
+            first_at.get_or_insert(at);
+            let credit = sources.iter().find(|v| v.0 == name).map(|v| v.2).unwrap_or("NOAA Weather Prediction Center");
+            let mut f = frame(&format!("Fronts: Day {d}"), &format!("Day {d} • image from {}", when(local(at))), "Latest image • Downloaded every 10 minutes", "");
+            f.media = name;
+            f.credit = credit.to_string();
+            frames.push(f);
+        }
+        if frames.len() < 2 {
+            return None;
+        }
+        let valid = format!("{} • {} days", s.period, frames.len());
+        return input(s, "NOAA Weather Prediction Center", valid, frames);
+    }
     let (name, credit) = imagery_media(s, c.settings.home)?;
     let at = live_image_time(&name)?;
     live_image(&name)?;

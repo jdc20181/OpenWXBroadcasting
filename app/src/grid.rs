@@ -12,8 +12,8 @@ use anyhow::Result;
 use crate::{map::scene::DataField, net};
 
 #[path = "grid_noaa.rs"]
-mod noaa;
-pub use noaa::{fetch_box, fits as noaa_fits, progress as noaa_progress, sample_first_record};
+pub(crate) mod noaa;
+pub use noaa::{fetch_box, fits as noaa_fits, progress as noaa_progress, sample_first_record, sample_records};
 
 /// Grid resolution over the view. Keep the number of requested locations at 60.
 pub const NX: usize = 10;
@@ -83,13 +83,17 @@ pub enum GridModel {
     Ecmwf,
     Icon,
     Gem,
+    /// NOAA Rapid Refresh (13 km, hourly runs to 21 hours), read from NOMADS (CWXB-58).
+    Rap,
+    /// NOAA RRFS 3 km over the continental U.S., in place of the retired NAM 3 km (CWXB-58).
+    Rrfs3,
 }
 
 impl GridModel {
     /// Every model the map offers. Each is read from its maker's own files: NOAA for GFS, RRFS,
     /// HRRR and NBM, NOAA's copy of Environment Canada's GEM, ECMWF's open data and DWD's ICON
     /// (through the relay). Never Open-Meteo.
-    pub const ALL: [GridModel; 8] = [Self::Gfs, Self::Nam, Self::Hrrr, Self::Nbm, Self::Ecmwf, Self::Icon, Self::Gem, Self::Blend];
+    pub const ALL: [GridModel; 10] = [Self::Gfs, Self::Nam, Self::Rrfs3, Self::Hrrr, Self::Rap, Self::Nbm, Self::Ecmwf, Self::Icon, Self::Gem, Self::Blend];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -103,6 +107,8 @@ impl GridModel {
             Self::Ecmwf => "ECMWF",
             Self::Icon => "ICON",
             Self::Gem => "GEM (Canadian)",
+            Self::Rap => "RAP",
+            Self::Rrfs3 => "RRFS 3 km",
         }
     }
 
@@ -118,6 +124,8 @@ impl GridModel {
             Self::Ecmwf => "European global, 7 days · ECMWF",
             Self::Icon => "German global, 7 days · DWD",
             Self::Gem => "Canadian global, 7 days · NOAA",
+            Self::Rap => "13 km, 21 hours, new run every hour · NOAA",
+            Self::Rrfs3 => "3 km, 48 hours, replaced the NAM 3 km · NOAA",
         }
     }
 
@@ -131,6 +139,8 @@ impl GridModel {
             Self::Ecmwf => "European Centre's global model (IFS, 0.25°), read from ECMWF's open data",
             Self::Icon => "German Weather Service global model (ICON), read from DWD's open data through the relay",
             Self::Gem => "Environment Canada's global model (GEM, 0.5°), read from NOAA's copy",
+            Self::Rap => "NOAA Rapid Refresh, 13 km over the continental U.S., 21 hours, a new run every hour, read directly from NOAA",
+            Self::Rrfs3 => "NOAA Rapid Refresh Forecast System at 3 km over the continental U.S., read directly from NOAA (the first 48 hours; the files are large). It replaced the NAM 3 km",
         }
     }
 
@@ -150,6 +160,8 @@ impl GridModel {
             Self::Ecmwf => "ECMWF IFS (ECMWF open data)",
             Self::Icon => "DWD ICON (DWD open data)",
             Self::Gem => "Environment Canada GEM (via NOAA)",
+            Self::Rap => "NOAA RAP",
+            Self::Rrfs3 => "NOAA RRFS 3 km",
         }
     }
 
@@ -157,6 +169,8 @@ impl GridModel {
     pub fn max_hours(self) -> u32 {
         match self {
             Self::Hrrr => 48,
+            Self::Rap => 21,
+            Self::Rrfs3 => 48,
             Self::Nam => 84,
             Self::Icon => 180,
             Self::Ecmwf | Self::Gem => 240,
@@ -171,6 +185,8 @@ impl GridModel {
             Self::Gfs => Some(crate::futurecast::Source::Gfs),
             Self::Hrrr => Some(crate::futurecast::Source::Hrrr),
             Self::Nbm => Some(crate::futurecast::Source::Nbm),
+            Self::Rap => Some(crate::futurecast::Source::Rap),
+            Self::Rrfs3 => Some(crate::futurecast::Source::Rrfs3),
             _ => None,
         }
     }

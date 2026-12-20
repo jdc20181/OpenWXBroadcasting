@@ -190,6 +190,81 @@ mod live_tests {
         assert!(ok * 2 >= all);
     }
 
+    /// CWXB-248: every snow / winter catalog entry, grouped by why it would say "Data not available
+    /// yet": no feed wired (no family), a period the feed can't fill, or live with the fixture
+    /// data. `cargo test snow_winter_coverage -- --ignored --nocapture`.
+    /// CWXB-248: with two models on hand, the snow range table, the best / worst case map and the
+    /// model comparison fill, and the snow-and-ice map and a forecast "Storm total" fill from the grid.
+    #[test]
+    fn multi_model_snow_and_storm_totals_fill() {
+        let c = fixture();
+        let start = c.now.timestamp() / 3600 * 3600 - 3600;
+        let mut other = crate::grid::WxGrid::synthetic((55., 20., -130., -60.), 71, 36, (0..200).map(|h| start + h * 3600).collect(), |v, h, lat, _lon| match v {
+            0 | 1 => 70. - lat as f32,
+            14 => h as f32 * 0.1,
+            _ => 0.,
+        });
+        other.model = crate::grid::GridModel::Nbm;
+        other.fetched_at = chrono::Utc::now().timestamp();
+        super::super::catalog_model_graphics::insert_test_grid(other);
+        let pick = |title: &str, kind: Kind, scope: &str| SPECS.iter().find(|s| s.title.starts_with(title) && s.kind == kind && s.scope == scope && s.period == "Next 24 hours").copied();
+        let range = pick("Snow range (low / likely / high)", Kind::Table, "County").expect("snow range entry");
+        let p = produce(range, 0, &c).expect("snow range fills with two models");
+        assert!(checked(range, &serde_json::to_string(&p).unwrap()).is_some());
+        let row = &p.frames[0].rows[0];
+        let (low, high): (f32, f32) = (row[1].parse().unwrap(), row[3].parse().unwrap());
+        assert!(low < high, "low {low} under high {high}");
+        for title in ["Best / likely / worst case snow", "Model snow comparison"] {
+            let s = SPECS.iter().find(|s| s.title.starts_with(title) && s.kind == Kind::Map && s.period == "Next 24 hours").copied().expect(title);
+            let p = produce(s, 0, &c).unwrap_or_else(|| panic!("{title} fills"));
+            assert!(checked(s, &serde_json::to_string(&p).unwrap()).is_some(), "{title} passes its contract");
+        }
+        let snow_ice = SPECS.iter().find(|s| s.kind == Kind::SnowIceMap && s.period == "Next 24 hours").copied().unwrap();
+        let p = produce(snow_ice, 0, &c).expect("snow and ice map fills");
+        assert!(checked(snow_ice, &serde_json::to_string(&p).unwrap()).is_some(), "snow and ice map passes its contract");
+        let storm = SPECS.iter().find(|s| base_title(s.title) == "Snow totals forecast map" && s.period == "Storm total").copied().unwrap();
+        let p = produce(storm, 0, &c).expect("storm total fills");
+        assert!(p.frames[0].valid.contains("Storm total (next 72 hours)"));
+        // Review pictures when asked (CWX_LIVE_PNG_DIR), drawn with this test's data.
+        if let Some(dir) = std::env::var_os("CWX_LIVE_PNG_DIR").map(std::path::PathBuf::from) {
+            std::fs::create_dir_all(&dir).unwrap();
+            let _ = live_remember(&c.data, &c.settings);
+            for s in [range, snow_ice, storm, SPECS.iter().find(|s| s.title.starts_with("Best / likely / worst case snow") && s.kind == Kind::Map && s.period == "Next 24 hours" && s.format == Format::Wide).copied().unwrap()] {
+                let doc = crate::gfx::templates::build_in(s.key, "modern").unwrap();
+                let pm = crate::program::render_graphic_mode(&doc, &c.settings, &c.data, 3., doc.width / 2, doc.height / 2, None, crate::gfx::check::PreviewData::Live);
+                pm.save_png(dir.join(format!("{}-{}.png", s.id, base_title(s.title).replace(['/', ' ', '(', ')'], "_")))).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "report only"]
+    fn snow_winter_coverage() {
+        let wintry = |t: &str| {
+            let t = t.to_lowercase();
+            ["snow", "winter", "ice ", "icy", "freez", "sleet", "blizzard", "wind chill", "frost"].iter().any(|w| t.contains(w))
+        };
+        let c = fixture();
+        let mut groups: std::collections::BTreeMap<(u8, String), usize> = std::collections::BTreeMap::new();
+        for &s in SPECS.iter().filter(|s| wintry(s.title)) {
+            // family() is None both when no feed is wired and when the feed can't fill the period.
+            let state = match family(s) {
+                None => 0u8,
+                Some(_) => if produce(s, 0, &c).is_some() { 3 } else { 2 },
+            };
+            *groups.entry((state, format!("{} | {} | {}", base_title(s.title), s.scope, s.period))).or_default() += 1;
+        }
+        let names = ["NO FEED (or period the feed can't fill)", "-", "FEED BUT EMPTY WITH FIXTURE", "LIVE"];
+        for (state, name) in names.iter().enumerate() {
+            let rows: Vec<_> = groups.iter().filter(|((s, _), _)| *s as usize == state).collect();
+            let total: usize = rows.iter().map(|(_, n)| **n).sum();
+            eprintln!("== {name}: {} groups, {total} entries", rows.len());
+            for ((_, k), n) in rows {
+                eprintln!("{n:>4}  {k}");
+            }
+        }
+    }
+
     /// The biggest groups of catalog entries that still have no live family, to pick the next
     /// feed to wire: `cargo test --bin openwx-broadcaster unfilled_groups -- --ignored --nocapture`.
     #[test]

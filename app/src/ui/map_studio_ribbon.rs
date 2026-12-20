@@ -95,34 +95,32 @@ pub(crate) fn rbig(id: impl Into<ElementId>, icon: &'static str, text: impl Into
         .items_center()
         .justify_start()
         .gap(px(3.))
-        // Grows a little for long words ("Ground Temperatur|e" wrapped onto a hidden line).
-        .min_w(px(64.))
-        .max_w(px(88.))
-        .px(px(3.))
-        .h(px(58.))
+        // One line, as wide as its label. Two-line labels in a fixed box were cut off at the
+        // side ("Switch Modern / Classi") or ran into the group name ("Clear drawings").
+        .min_w(px(46.))
+        .px(px(6.))
+        .h(px(44.))
         .pt(px(5.))
         .flex_shrink_0()
         .rounded(px(5.))
         .cursor_pointer()
+        .whitespace_nowrap()
         .text_size(px(11.))
         .line_height(px(13.))
-        .text_center()
         .text_color(c(color))
         .when(active, |d| d.bg(ca(CYAN, 0.16)).border_1().border_color(ca(CYAN, 0.55)))
         .when(!active, |d| d.border_1().border_color(transparent_black()).hover(|s| s.bg(c(PANEL_2))))
-        .child(ri(icon, 20., color))
-        // Two lines at most ("Dubois County Weather" wrapped onto the group caption). A label
-        // ending in " ▾" opens a menu: the Remix down arrow follows it (Remix icons only).
+        .child(ri(icon, 16., color))
+        // A label ending in " ▾" opens a menu: the Remix down arrow follows it (Remix icons only).
         .child({
             let (label, menu) = menu_label(text.into());
             div()
-                .w_full()
                 .flex()
                 .justify_center()
-                .items_start()
+                .items_center()
                 .gap(px(1.))
-                .child(div().min_w_0().line_clamp(2).child(label))
-                .when(menu, |d| d.child(div().flex_shrink_0().pt(px(1.)).child(ri("arrow-down-s-line", 11., color))))
+                .child(label)
+                .when(menu, |d| d.child(div().flex_shrink_0().child(ri("arrow-down-s-line", 11., color))))
         })
 }
 
@@ -138,25 +136,24 @@ pub(crate) fn rbig_tone(id: impl Into<ElementId>, icon: &'static str, text: impl
         .items_center()
         .justify_start()
         .gap(px(3.))
-        .min_w(px(64.))
-        .max_w(px(88.))
-        .px(px(3.))
-        .h(px(58.))
+        .min_w(px(46.))
+        .px(px(8.))
+        .h(px(44.))
         .pt(px(5.))
         .flex_shrink_0()
         .rounded(px(5.))
         .cursor_pointer()
+        .whitespace_nowrap()
         .text_size(px(11.))
         .line_height(px(13.))
-        .text_center()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(c(tone))
         .bg(ca(tone, 0.14))
         .border_1()
         .border_color(ca(tone, 0.5))
         .hover(move |s| s.bg(ca(tone, 0.26)))
-        .child(ri(icon, 20., tone))
-        .child(div().w_full().flex().justify_center().child(div().min_w_0().line_clamp(2).child(text.into())))
+        .child(ri(icon, 16., tone))
+        .child(text.into())
 }
 
 /// A button label ending in " ▾" (opens a menu): the label without it, and whether it had it.
@@ -174,7 +171,7 @@ pub(crate) fn rcheck(id: impl Into<ElementId>, text: impl Into<SharedString>, on
         .flex()
         .items_center()
         .gap(px(6.))
-        .h(px(19.))
+        .h(px(17.))
         .px(px(4.))
         .rounded(px(3.))
         .cursor_pointer()
@@ -238,7 +235,7 @@ pub(crate) fn rsmall(id: impl Into<ElementId>, icon: &'static str, text: impl In
         .flex()
         .items_center()
         .gap(px(6.))
-        .h(px(19.))
+        .h(px(17.))
         .px(px(4.))
         .rounded(px(3.))
         .cursor_pointer()
@@ -258,9 +255,10 @@ pub(crate) fn group(name: &'static str, body: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_col()
-        .h_full()
+        // Three small rows (17 px) plus the caption fit exactly.
+        .h(px(72.))
         .flex_shrink_0()
-        .px(px(8.))
+        .px(px(6.))
         .border_r_1()
         .border_color(c(BORDER))
         .child(div().flex().flex_1().items_start().gap(px(2.)).child(body))
@@ -699,6 +697,8 @@ impl MapStudio {
     /// Layers menu: everything that can sit on the map, with checkmarks.
     fn layer_items(&self, l: &MapScene) -> Vec<MItem> {
         let mut v = vec![
+            act("Browse every layer with pictures…", "Ctrl+4", |this, cx| this.open_layer_browser(cx)),
+            MItem::Sep,
             check("Radar", l.radar.enabled, live(|m| m.radar.enabled = !m.radar.enabled)),
             check("Satellite", l.satellite.enabled, live(|m| m.satellite.enabled = !m.satellite.enabled)),
             MItem::Sep,
@@ -793,62 +793,16 @@ impl MapStudio {
                 RibbonTab::OnAir => self.ribbon_onair(cx),
                 RibbonTab::Compare => self.ribbon_compare(cx),
             };
-            // Narrow windows: the groups scroll sideways (mouse wheel works too), and a ‹ / ›
-            // button on the cut-off edge shows that more is there and pages to it.
-            let handle = self.ribbon_scroll.clone();
-            let x = -f32::from(handle.offset().x);
-            let max = f32::from(handle.max_offset().x);
-            let edge = |id: &'static str, right: bool, step: f32| {
-                let h = handle.clone();
-                div()
-                    .id(id)
-                    // Block the click from reaching the ribbon button underneath.
-                    .occlude()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .when(right, |d| d.right_0().border_l_1())
-                    .when(!right, |d| d.left_0().border_r_1())
-                    .w(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .bg(c(PANEL_2))
-                    .border_color(c(BORDER))
-                    .text_size(px(16.))
-                    .text_color(c(TEXT))
-                    .hover(|s| s.bg(c(BORDER)))
-                    .child(ri(if right { "arrow-right-s-line" } else { "arrow-left-s-line" }, 16., TEXT))
-                    .tooltip(move |_, cx| cx.new(|_| crate::ui::graphics_studio::TooltipText((if right { "More buttons" } else { "Back to the first buttons" }).into())).into())
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let max = f32::from(h.max_offset().x);
-                        let next = (-f32::from(h.offset().x) + step).clamp(0., max);
-                        h.set_offset(point(px(-next), px(0.)));
-                        cx.notify();
-                    }))
-            };
             Some(
                 div()
                     .relative()
                     .w_full()
-                    .h(px(84.))
                     .bg(c(PANEL))
                     .border_b_1()
                     .border_color(c(BORDER))
-                    .child(
-                        div()
-                            .id("ribbon-body")
-                            .flex()
-                            .size_full()
-                            .pt(px(3.))
-                            .overflow_x_scroll()
-                            .track_scroll(&self.ribbon_scroll)
-                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
-                            .children(groups),
-                    )
-                    .when(x > 1., |d| d.child(edge("ribbon-left", false, -360.)))
-                    .when(max > 1. && x < max - 1., |d| d.child(edge("ribbon-right", true, 360.)))
+                    // CWXB-251: narrow windows wrap the groups onto another row (like Word or
+                    // Visual Studio) instead of hiding them behind a sideways scroll arrow.
+                    .child(div().id("ribbon-body").flex().flex_wrap().w_full().pt(px(2.)).children(groups))
                     .into_any_element(),
             )
         } else {
@@ -860,7 +814,22 @@ impl MapStudio {
             .flex_col()
             .w_full()
             .flex_shrink_0()
-            .child(div().flex().items_end().w_full().px(px(6.)).bg(c(BG)).border_b_1().border_color(c(BORDER)).children(tabs))
+            .child(div().flex().items_end().w_full().px(px(6.)).bg(c(BG)).border_b_1().border_color(c(BORDER)).children(tabs)
+                .child(div().flex_1())
+                // The visual way to a layer, on every ribbon tab (CWXB-262).
+                .child({
+                    let on = self.browse != Browse::Closed;
+                    div().id("ribbon-layers").flex().flex_shrink_0().items_center().gap(px(6.)).h(px(24.)).mb(px(3.)).mr(px(4.)).px(px(12.)).rounded(px(5.)).cursor_pointer()
+                        .text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).border_1().border_color(ca(CYAN, 0.8))
+                        .when(on, |d| d.bg(ca(CYAN, 0.2)).text_color(c(CYAN)))
+                        .when(!on, |d| d.bg(c(CYAN)).text_color(c(0xFFFFFF)).hover(|s| s.bg(ca(CYAN, 0.85))))
+                        .child(ri("stack-line", 14., if on { CYAN } else { 0xFFFFFF }))
+                        .child("Map layers")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let next = if this.browse == Browse::Closed { Browse::Side } else { Browse::Closed };
+                            this.set_browse(next, cx);
+                        }))
+                }))
             .children(body)
     }
 
@@ -1135,7 +1104,7 @@ impl MapStudio {
                     for option in Self::noaa_products(group).iter().copied().filter(|p| p.source() == source) {
                         let title = match option {
                             Product::Precipitation => "Rain, mix and snow".to_string(),
-                            Product::GfsReflectivity | Product::HrrrReflectivity => "Simulated radar".to_string(),
+                            Product::GfsReflectivity | Product::HrrrReflectivity | Product::RapReflectivity | Product::RrfsReflectivity => "Simulated radar".to_string(),
                             other => other.label().to_string(),
                         };
                         // "· NOAA" only matters when other items in the list come from elsewhere.
@@ -1206,7 +1175,7 @@ impl MapStudio {
             ];
             if pinned {
                 v.push(MItem::Sep);
-                v.push(act("Use the latest model run", "", live(|m| m.data.model_pins = [None; 3])));
+                v.push(act("Use the latest model run", "", live(|m| m.data.model_pins = [None; crate::futurecast::Source::COUNT])));
             }
             v
         }));
@@ -1241,11 +1210,45 @@ impl MapStudio {
             });
             cx.notify();
         }));
+        // CWXB-249: chance of more than an amount of snow or ice (NOAA WPC, the same data as the
+        // Graphics Studio chance maps), shaded over the map with a legend and town percentages.
+        let chance_now = l.chance.as_deref().and_then(crate::gfx::chance_map::parse);
+        let chance_text = chance_now.as_ref().map(|c| format!("{} {}h ▾", c.title(), c.hours)).unwrap_or_else(|| "Chance of snow ▾".into());
+        let chance = self.with_menu("rb-chance", rbig("rb-chance-btn", "snowy-line", chance_text, chance_now.is_some()), false, cx, |this, cx| {
+            use crate::gfx::chance_map::{parse, ChanceSpec, Kind};
+            let now = this.app.read(cx).live.chance.as_deref().and_then(parse);
+            let hours = now.as_ref().map_or(24, |c| c.hours);
+            let set = |spec: Option<String>| move |this: &mut Self, cx: &mut Context<Self>| this.app.update(cx, |s, cx| { s.update_live(|m| m.chance = spec.clone()); cx.notify(); });
+            let ensemble = now.as_ref().is_some_and(|c| c.ensemble);
+            let mut v = vec![check("Off", now.is_none(), set(None)), MItem::Sep];
+            // CWXB-58: the same chances from NOAA's GEFS ensemble (31 runs), which also has rain.
+            let kinds: &[Kind] = if ensemble { &Kind::ALL } else { &[Kind::Snow, Kind::Ice] };
+            for &kind in kinds {
+                let items = kind.thresholds().iter().map(|t| {
+                    let spec = ChanceSpec { kind, threshold: t.to_string(), hours, ensemble };
+                    let on = now.as_ref() == Some(&spec);
+                    check(format!("{}+", spec.amount()), on, set(Some(spec.to_spec())))
+                }).collect();
+                v.push(sub(format!("{} amount", kind.label()), items));
+            }
+            v.push(MItem::Sep);
+            for h in [24u32, 48, 72] {
+                let spec = now.clone().map(|c| ChanceSpec { hours: h, ..c }).unwrap_or(ChanceSpec { kind: Kind::Snow, threshold: ".1".into(), hours: h, ensemble: false });
+                v.push(check(format!("Next {h} hours"), now.as_ref().is_some_and(|c| c.hours == h), set(Some(spec.to_spec()))));
+            }
+            v.push(MItem::Sep);
+            let base = now.clone().unwrap_or(ChanceSpec { kind: Kind::Snow, threshold: ".1".into(), hours, ensemble: false });
+            let wpc = ChanceSpec { ensemble: false, kind: if base.kind == Kind::Rain { Kind::Snow } else { base.kind }, ..base.clone() };
+            v.push(check("From NOAA WPC forecasters", now.is_some() && !ensemble, set(parse(&wpc.to_spec()).map(|c| c.to_spec()))));
+            v.push(check("From NOAA GEFS ensemble (31 runs)", ensemble, set(Some(ChanceSpec { ensemble: true, ..base }.to_spec()))));
+            v
+        });
         let mut out = vec![
             group("Model", off).into_any_element(),
             group("Map", self.mode_buttons(Self::view_mode(&l), l.radar.enabled, cx)).into_any_element(),
             group("Model and product", pick).into_any_element(),
             group("Time", time).into_any_element(),
+            group("Chance", chance).into_any_element(),
         ];
         if let Some(c2) = compare {
             out.push(group("Compare", c2).into_any_element());

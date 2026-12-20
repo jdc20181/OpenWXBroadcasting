@@ -19,6 +19,8 @@ mod stream_out;
 mod video_encode;
 mod crawl_sponsor;
 mod conditions_box;
+mod live_viewers;
+mod help;
 mod audio;
 mod backend;
 mod audio_catalog;
@@ -196,9 +198,26 @@ fn main() {
                 window.set_window_title("OpenWX Broadcasting");
                 cx.new(|cx| ui::shell::MainView::new(state, frames, window, cx))
             }));
-            if let Err(e) = opened {
-                log::error!("could not open the main window: {e:?}");
-                cx.quit();
+            match opened {
+                Ok((handle, _)) => {
+                    // CWXB-246: the main window gone means the app ends, even if something still
+                    // holds its view (which used to leave the app running, with its music, and
+                    // no window).
+                    let main = handle.window_id();
+                    cx.on_window_closed(move |cx, id| {
+                        if id == main {
+                            app::app_entity(cx).update(cx, |s, _| s.shutdown_everything());
+                            ops::mark_clean_exit();
+                            isolation::guard::clean_close();
+                            cx.quit();
+                        }
+                    })
+                    .detach();
+                }
+                Err(e) => {
+                    log::error!("could not open the main window: {e:?}");
+                    cx.quit();
+                }
             }
             cx.activate(true);
         });

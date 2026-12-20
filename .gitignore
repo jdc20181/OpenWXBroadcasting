@@ -3,7 +3,7 @@
 
 # ---- Build output (Rust, packaging) ----
 /target/
-/target-*/
+**/target-*/
 **/target/
 /dist/
 /installer/out/
@@ -36,7 +36,7 @@ latest*.json
 /app/assets/music/abstraction/*
 !/app/assets/music/abstraction/catalog.json
 !/app/assets/music/abstraction/LICENSE.txt
-# The five starter beds (CC0, Git LFS via .gitattributes) are the only committed tracks.
+# Committed tracks (Git LFS via .gitattributes): the five starter beds and collection/*.mp3.
 /app/assets/music/*.ogg
 /app/assets/music/*.wav
 /app/assets/music/*.flac
@@ -65,6 +65,9 @@ contact-sheets/
 screenshots/
 audit-output/
 *.contact.png
+
+# ---- Internal design notes and mock-ups ----
+/docs/proposals/
 
 # ---- Personal settings, keys and secrets ----
 settings.json

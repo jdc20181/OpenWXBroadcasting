@@ -510,6 +510,9 @@ pub struct Settings {
     pub alert_cutin_seconds: u32,
     /// The quick-take strip under the title bar (map to air and recent graphics on every tab).
     pub quick_bar: bool,
+    /// Open on the start screen (fresh live radar, with the last session offered) instead of
+    /// restoring the last session silently. After a crash it always shows.
+    pub start_screen: bool,
     /// Background music on the Go Live stream only (never the speakers). Off by default.
     pub golive_music: bool,
     pub golive_music_volume: f32,
@@ -714,7 +717,7 @@ pub struct Settings {
     pub public_graphics: Vec<String>,
     /// Utility outage maps (Kubra StormCenter addresses or JSON feeds).
     pub outage_sources: Vec<crate::outages::Source>,
-    /// State FIPS code for the county outage map ("18" = Indiana, empty = all).
+    /// State FIPS code for the county outage map (empty = the state home is in).
     pub outage_state: String,
     /// Look new graphics are built in: "modern" (default) or "classic".
     pub graphics_look: String,
@@ -985,6 +988,7 @@ impl Default for Settings {
             alert_cutin: true,
             alert_cutin_seconds: 15,
             quick_bar: true,
+            start_screen: true,
             golive_music: false,
             golive_music_volume: 0.5,
             golive_music_folder: String::new(),
@@ -1064,7 +1068,7 @@ impl Default for Settings {
             public_cache_secs: 120,
             public_graphics: Vec::new(),
             outage_sources: Vec::new(),
-            outage_state: "18".into(),
+            outage_state: String::new(),
             graphics_look: "modern".into(),
             graphics_theme: String::new(),
             theme_fonts: false,
@@ -1132,39 +1136,45 @@ fn settings_path() -> PathBuf {
     config_dir().join("settings.json")
 }
 
+/// Where caches live (map tiles, model files, boundaries, logs, staged updates): the system cache
+/// folder, except when the app is installed on another drive than that folder. Then they go in a
+/// `Cache` folder beside the app, so an app installed on a second drive keeps its gigabytes of
+/// tiles and model files there too. Portable copies keep theirs in their `Data` folder.
+pub fn cache_root() -> PathBuf {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        if let Some(root) = portable_root() {
+            return root.join("Cache");
+        }
+        let system = dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_NAME);
+        let beside_app = std::env::current_exe().ok().and_then(|exe| {
+            let dir = exe.parent()?.to_path_buf();
+            let drive = |p: &std::path::Path| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase());
+            // Only a different drive (Windows); elsewhere there is no drive prefix to compare.
+            (drive(&dir) != drive(&system) && matches!(dir.components().next(), Some(std::path::Component::Prefix(_)))).then(|| dir.join("Cache"))
+        });
+        match beside_app {
+            Some(dir) if std::fs::create_dir_all(&dir).is_ok() => dir,
+            _ => system,
+        }
+    })
+    .clone()
+}
+
 /// Disk cache for map tiles (HTTP cache, honours Cache-Control).
 pub fn tile_cache_dir() -> PathBuf {
-    if let Some(root) = portable_root() {
-        return root.join("Cache").join("tiles");
-    }
-    dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(APP_NAME)
-        .join("tiles")
+    cache_root().join("tiles")
 }
 
 /// Application log (the app has no console window).
 pub fn log_path() -> PathBuf {
     // A portable copy (a dev build) keeps its own log so it never mixes into the installed app's.
-    if let Some(root) = portable_root() {
-        return root.join("Cache").join("logs").join("openwx-broadcaster.log");
-    }
-    dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(APP_NAME)
-        .join("logs")
-        .join("openwx-broadcaster.log")
+    cache_root().join("logs").join("openwx-broadcaster.log")
 }
 
 /// Where downloaded updates are staged.
 pub fn update_dir() -> PathBuf {
-    if let Some(root) = portable_root() {
-        return root.join("Cache").join("updates");
-    }
-    dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(APP_NAME)
-        .join("updates")
+    cache_root().join("updates")
 }
 
 impl Settings {

@@ -1,5 +1,105 @@
 # Changelog
 
+## v0.1.8 build 121820261 · December 18, 2026 · alpha
+
+This is a big one: a new home page, every map and graphics theme shown as a picture, a music
+library, and a lot fewer pauses. The download is larger than before because the music now comes
+with it.
+
+### New
+
+**Getting around**
+
+- **Weather Desk, the new home page:** OpenWX opens here instead of on the map. Pick up where you
+  left off, jump to live radar, map layers, graphics or a show, and open every tool from one place.
+  Severe and Winter are tabs inside it. After a crash, your last session comes back by itself after
+  a minute.
+- **Built-in help:** press F1 (or Help in the status bar) for a short how-to page about the tab
+  you're on. You can search every page.
+- **Exports button:** your exports and recordings are one click away in the top bar.
+
+**Maps**
+
+- **Pick a map by its picture:** the new Map layers panel in Map Studio shows over 100 maps as
+  pictures, grouped by radar, severe, winter and more. Search, star your favorites, or expand it to
+  see them all. It replaces the Data Discovery tab and has maps that tab never had.
+- **Chance of snow or ice:** shade the map by the chance of 0.1" or more (up to 24") over the next
+  24, 48 or 72 hours, with percentages for your towns. Chance maps for rain, snow and ice can use
+  NOAA's forecasters or a set of 31 NOAA computer forecasts.
+- **Two more forecast models:** RAP, updated every hour, and RRFS 3 km, NOAA's newest
+  high-detail model. Both have their own future radar.
+- **Weather fronts for days 4 to 7**, from NOAA's Weather Prediction Center.
+
+**Graphics**
+
+- **More themes:** a new panel in Graphics Studio shows every theme as a picture. Click one and all
+  your graphics change to it. Six new themes join the list: Glass, Minimal, Spring, Summer, Fall
+  and Tropical.
+- **A new toolbar in Graphics Studio:** Home, Insert, Layer, Animate, Data and Output tabs with big
+  labeled buttons, like Map Studio. Your graphic gets more room, too: there is one editing panel on
+  the right, and it folds away.
+- **Fill in counties by hand:** on county maps such as snow arrival and risk maps, pick a color and
+  click a county to change it. Your changes are saved with the graphic.
+- **3D storms and 3D objects:** new animated diagrams show a small cloud growing into a
+  thunderstorm, a supercell, rain and snow clouds, and a flood rising around houses, cars and trees.
+  You can also bring your own 3D model (.glb file).
+- **Compare forecasts side by side:** new graphics show next week's highs and rain from the
+  American, European and German models, and how much 31 NOAA forecasts agree with each other.
+
+**Shows and streaming**
+
+- **Music library:** the new Music tab in Media has 54 free tracks, 49 of them new. Each one shows
+  its title, artist, genre, mood and length. Listen from the list, star your favorites, and filter
+  by use, genre or season. Many come from chosic.com (thank you!).
+- **Choose music without losing your place:** the music list for shows and scenes now opens on the
+  right instead of pushing the preview down.
+- **YouTube title and description:** the Show tab writes them for today's show, ready to paste, and
+  opens the YouTube upload page.
+- **"Watching now" counter:** while you stream to YouTube with your live link set, a small LIVE
+  badge shows how many people are watching. It hides itself when you're not live.
+
+### Improved
+
+- **Faster graphics:** full-screen graphics draw two to three times faster, so playback is smoother.
+  Weather icons look a little sharper.
+- **Fewer freezes and pauses:** saving, exporting and cleanup now happen in the background. OpenWX
+  stays responsive right after it opens and while you edit in Winter Studio.
+- **Many more snow graphics fill in:** snow maps for every model, snow and ice together, storm
+  totals, snow ranges, and best and worst case snow. If no snow is expected, the graphic says so.
+- **A roomier Winter Studio:** options open in a panel on the right that folds away, so the map
+  keeps its full size. Each labeled zone you draw gets its own line in the legend.
+- **Toolbars fit smaller windows:** buttons move onto a second row instead of hiding, and their
+  labels are no longer cut off.
+- **Holiday Countdown** includes the first day of each season.
+- **The Windows installer** has OpenWX artwork.
+
+### Fixed
+
+- **Warning boxes on the map** keep long area names inside the box.
+- **Snow arrival maps** no longer leave gaps in counties surrounded by snow.
+- **Forecast maps load more reliably:** OpenWX now gets NOAA's model files straight from NOAA first.
+- **Choosing the German ICON model** no longer freezes the app when it isn't available. You get a
+  short message instead.
+- **One bad picture no longer closes the app:** it shows "couldn't draw" and OpenWX stays open.
+- **If OpenWX closes twice right after opening the same tab,** it starts on Weather Desk next time
+  and tells you which tab it was.
+- **Music stops when the show ends,** fading out with the last scene.
+- **Closing OpenWX really closes it:** no music or hidden program keeps running. If a video is still
+  being made, it asks whether to finish it first.
+- **Downloads stay on the drive you installed to,** so a second drive is used instead of filling up
+  your main one.
+- **Winter maps and the power outage map use your own state.** They used to start on Indiana no
+  matter where you are. Maps you have already worked on stay as they are.
+- **Publishing only lists places you can use.** A choice meant for one website no longer shows.
+- **Winter Studio:** messages show on every tab, the model beside the map loads by itself, and
+  clearing your painting can be undone.
+- **The Winter theme** colors its panels too. They used to stay navy.
+- **Graphics with more than one view,** such as Top Tornado Years, no longer draw both views on top
+  of each other in posts and videos.
+- **Tornadoes Year to Date** no longer says "Data not available yet" twice.
+- **Icons in Graphics Studio** no longer fail to load.
+- **Backend improvements.**
+
 ## v0.1.7 build 121320261 · December 13, 2026 · alpha
 
 ### New

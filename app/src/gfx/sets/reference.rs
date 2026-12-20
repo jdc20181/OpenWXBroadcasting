@@ -652,11 +652,62 @@ pub(super) fn holidays(today: NaiveDate) -> Vec<(&'static str, NaiveDate)> {
             "Memorial Day",
             may - chrono::Duration::days(may.weekday().num_days_from_monday() as i64),
         ));
+        // CWXB-40: the owner's reference counts down to the first day of winter too.
+        for (i, name) in [
+            "First day of spring",
+            "First day of summer",
+            "First day of fall",
+            "First day of winter",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(date) = season_start(year, i) {
+                dates.push((name, date));
+            }
+        }
     }
     dates.retain(|(_, date)| *date >= today);
     dates.sort_by_key(|(_, date)| *date);
     dates.truncate(5);
     dates
+}
+
+/// Local date of a season's start (0 March equinox, 1 June solstice, 2 September equinox,
+/// 3 December solstice) from Meeus's mean equinox/solstice series (Astronomical Algorithms,
+/// table 27.b, years 2000-3000); good to within about an hour, so the date is right except when
+/// the moment falls right at midnight.
+pub(super) fn season_start(year: i32, season: usize) -> Option<NaiveDate> {
+    Some(season_moment(year, season)?.with_timezone(&Local).date_naive())
+}
+
+/// The moment (UTC) of a season's start; see [`season_start`].
+pub(super) fn season_moment(year: i32, season: usize) -> Option<chrono::DateTime<chrono::Utc>> {
+    let y = (year as f64 - 2000.0) / 1000.0;
+    let c: [[f64; 5]; 4] = [
+        [2451623.80984, 365242.37404, 0.05169, -0.00411, -0.00057],
+        [2451716.56767, 365241.62603, 0.00325, 0.00888, -0.00030],
+        [2451810.21715, 365242.01767, -0.11575, 0.00337, 0.00078],
+        [2451900.05952, 365242.74049, -0.06223, -0.00823, 0.00032],
+    ];
+    let k = c.get(season)?;
+    let jde = k[0] + k[1] * y + k[2] * y * y + k[3] * y.powi(3) + k[4] * y.powi(4);
+    let secs = ((jde - 2440587.5) * 86400.0).round() as i64;
+    chrono::DateTime::from_timestamp(secs, 0)
+}
+
+#[cfg(test)]
+mod season_tests {
+    /// 2026: March 20 14:46, June 21 08:24, September 23 00:05, December 21 20:50 (UTC).
+    #[test]
+    fn season_starts_2026() {
+        let day = |s| super::season_moment(2026, s).unwrap().format("%m-%d %H").to_string();
+        assert_eq!(day(0)[..5], *"03-20");
+        assert_eq!(day(1)[..5], *"06-21");
+        assert_eq!(day(2)[..5], *"09-23");
+        assert_eq!(day(3)[..5], *"12-21");
+        assert!(super::season_moment(2026, 4).is_none());
+    }
 }
 
 pub(super) fn remaining(days: i64) -> String {

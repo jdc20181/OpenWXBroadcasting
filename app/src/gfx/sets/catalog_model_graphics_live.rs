@@ -11,14 +11,100 @@ struct ModelLive {
     now: i64,
 }
 
-fn model_live() -> &'static std::sync::RwLock<Option<std::sync::Arc<ModelLive>>> {
-    static S: std::sync::OnceLock<std::sync::RwLock<Option<std::sync::Arc<ModelLive>>>> = std::sync::OnceLock::new();
-    S.get_or_init(|| std::sync::RwLock::new(None))
+/// One live context per catalog model name (CWXB-248: every model's maps fill, not only the
+/// model Map Studio has loaded).
+fn model_live() -> &'static std::sync::RwLock<std::collections::HashMap<&'static str, std::sync::Arc<ModelLive>>> {
+    static S: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<&'static str, std::sync::Arc<ModelLive>>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
 }
-type ModelMemo = (u64, std::collections::HashMap<(&'static str, usize), Option<String>>);
+static MODEL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Payloads built per (entry, frame), with the generation they were built for.
+type ModelMemo = std::collections::HashMap<(&'static str, usize), (u64, Option<String>)>;
 fn model_memo() -> &'static std::sync::Mutex<ModelMemo> {
     static M: std::sync::OnceLock<std::sync::Mutex<ModelMemo>> = std::sync::OnceLock::new();
-    M.get_or_init(|| std::sync::Mutex::new((0, std::collections::HashMap::new())))
+    M.get_or_init(Default::default)
+}
+
+/// Grids of models other than the one Map Studio has loaded, fetched for these graphics.
+fn extra_grids() -> &'static std::sync::RwLock<std::collections::HashMap<crate::grid::GridModel, std::sync::Arc<crate::grid::WxGrid>>> {
+    static G: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<crate::grid::GridModel, std::sync::Arc<crate::grid::WxGrid>>>> = std::sync::OnceLock::new();
+    G.get_or_init(Default::default)
+}
+
+/// The settings of the last bind (home point, process isolation) for background fetches.
+fn last_settings() -> &'static std::sync::RwLock<Option<Settings>> {
+    static L: std::sync::OnceLock<std::sync::RwLock<Option<Settings>>> = std::sync::OnceLock::new();
+    L.get_or_init(Default::default)
+}
+
+/// Every model grid on hand: the one Map Studio loaded plus grids fetched for the catalog maps,
+/// one per model, fresh ones only (CWXB-248 multi-model snow graphics).
+pub(super) fn model_grids(loaded: Option<&std::sync::Arc<crate::grid::WxGrid>>) -> Vec<std::sync::Arc<crate::grid::WxGrid>> {
+    let now = chrono::Utc::now().timestamp();
+    let mut out: Vec<std::sync::Arc<crate::grid::WxGrid>> = loaded.cloned().into_iter().collect();
+    if let Ok(extra) = extra_grids().read() {
+        for g in extra.values() {
+            if now - g.fetched_at < 3 * EXTRA_GRID_MAX_AGE && !out.iter().any(|x| x.model == g.model) {
+                out.push(g.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Tests: put a grid in the fetched-grid store, as a background fetch would.
+#[cfg(test)]
+pub(super) fn insert_test_grid(g: crate::grid::WxGrid) {
+    if let Ok(mut grids) = extra_grids().write() {
+        grids.insert(g.model, std::sync::Arc::new(g));
+    }
+}
+
+/// Ask for the grids the multi-model snow graphics compare (each at most once per 30 minutes).
+pub(super) fn request_snow_models() {
+    for name in ["GFS", "NBM", "ECMWF IFS", "Canadian GDPS", "HRRR"] {
+        request_model_grid(name);
+    }
+}
+
+/// The grid model behind a catalog model name.
+fn grid_model_for(name: &str) -> Option<crate::grid::GridModel> {
+    use crate::grid::GridModel as G;
+    [G::Gfs, G::Hrrr, G::Nam, G::Nbm, G::Ecmwf, G::Gem, G::Rap, G::Rrfs3].into_iter().find(|m| live_model_name(*m) == Some(name))
+}
+
+/// How long a fetched grid is used before it is fetched again (model runs are hourly to 6-hourly).
+const EXTRA_GRID_MAX_AGE: i64 = 60 * 60;
+
+/// A graphic for `model` was drawn without data: fetch that model's grid for the home area in the
+/// background (NOAA open data through the data process; at most once per 30 minutes per model).
+fn request_model_grid(name: &str) {
+    let Some(model) = grid_model_for(name) else { return };
+    let Some(settings) = last_settings().read().ok().and_then(|s| s.clone()) else { return };
+    static ASKED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<crate::grid::GridModel, std::time::Instant>>> = std::sync::OnceLock::new();
+    {
+        let Ok(mut asked) = ASKED.get_or_init(Default::default).lock() else { return };
+        if asked.get(&model).is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30 * 60)) {
+            return;
+        }
+        asked.insert(model, std::time::Instant::now());
+    }
+    crate::net::runtime().spawn(async move {
+        let view = settings.home;
+        // With upper-air data where the model has it, so Kuchera snowfall can be filled too.
+        let extended = crate::grid::effective_model(model, view, true) == model;
+        match crate::isolation::data_worker::grid(settings.process_isolation, view, extended, false, model, false).await {
+            // Only that model's own data: a fallback to another model would carry the wrong name.
+            Ok(g) if g.model == model => {
+                log::info!("model graphics: {} grid loaded for the catalog maps", model.label());
+                if let Ok(mut grids) = extra_grids().write() {
+                    grids.insert(model, std::sync::Arc::new(g));
+                }
+            }
+            Ok(g) => log::info!("model graphics: {} isn't available here (got {})", model.label(), g.model.label()),
+            Err(e) => log::warn!("model graphics: {} grid: {e:#}", model.label()),
+        }
+    });
 }
 
 /// The catalog's model name for the grid's model, when the catalog has entries for it.
@@ -31,6 +117,9 @@ fn live_model_name(m: crate::grid::GridModel) -> Option<&'static str> {
         G::Nbm => "NBM",
         G::Ecmwf => "ECMWF IFS",
         G::Gem => "Canadian GDPS",
+        G::Rap => "RAP",
+        // NOAA retired the NAM 3 km; RRFS 3 km fills its entries (the source line says RRFS).
+        G::Rrfs3 => "NAM 3 km",
         _ => return None,
     })
 }
@@ -49,6 +138,10 @@ fn live_var(metric: &str) -> Option<(crate::grid::Var, bool)> {
         "CAPE" => (Var::Cape, false),
         "Total precipitation" => (Var::RainAcc, true),
         "Snowfall 10:1" | "Snowfall" => (Var::SnowAcc, true),
+        // CWXB-248: the grid's own Kuchera accumulation (only from a grid with upper-air data).
+        "Snowfall Kuchera" => (Var::KucheraAcc, true),
+        // Liquid that falls as freezing rain or mix (grid precipitation type), summed hour by hour.
+        "Freezing rain accumulation" | "Ice accumulation" => (Var::Precip, true),
         _ => return None,
     })
 }
@@ -64,17 +157,43 @@ fn live_supported(s: Spec) -> bool {
 
 /// Keep the grid for drawing and put a live marker on every entry it can fill.
 pub(super) fn live_bind(b: &mut Bindings, data: &crate::data::WxSnapshot, settings: &Settings) {
-    let Some(grid) = data.grid.clone() else { return };
-    let Some(model) = live_model_name(grid.model) else { return };
+    if let Ok(mut l) = last_settings().write() {
+        if l.as_ref() != Some(settings) {
+            *l = Some(settings.clone());
+        }
+    }
     let now = chrono::Utc::now().timestamp();
+    // The loaded grid first, then grids fetched for these graphics (fresh ones only).
+    let mut grids: Vec<std::sync::Arc<crate::grid::WxGrid>> = data.grid.clone().into_iter().collect();
+    if let Ok(extra) = extra_grids().read() {
+        for g in extra.values() {
+            if now - g.fetched_at >= 3 * EXTRA_GRID_MAX_AGE || !g.covers(settings.home) {
+                continue;
+            }
+            // A fetched grid with upper-air data replaces a loaded one without it (Kuchera).
+            match grids.iter().position(|x| x.model == g.model) {
+                Some(i) if g.extended && !grids[i].extended => grids[i] = g.clone(),
+                Some(_) => {}
+                None => grids.push(g.clone()),
+            }
+        }
+    }
+    for grid in grids {
+        live_bind_model(b, grid, settings, now);
+    }
+}
+
+fn live_bind_model(b: &mut Bindings, grid: std::sync::Arc<crate::grid::WxGrid>, settings: &Settings, now: i64) {
+    let Some(model) = live_model_name(grid.model) else { return };
     let ctx = {
-        let current = model_live().read().ok().and_then(|s| s.clone());
+        let current = model_live().read().ok().and_then(|s| s.get(model).cloned());
         match current {
             Some(c) if std::sync::Arc::ptr_eq(&c.grid, &grid) && c.settings == *settings && c.now / 600 == now / 600 => c,
-            other => {
-                let c = std::sync::Arc::new(ModelLive { grid: grid.clone(), settings: settings.clone(), gen: other.map(|c| c.gen + 1).unwrap_or(1), now });
+            _ => {
+                let gen = MODEL_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let c = std::sync::Arc::new(ModelLive { grid: grid.clone(), settings: settings.clone(), gen, now });
                 if let Ok(mut s) = model_live().write() {
-                    *s = Some(c.clone());
+                    s.insert(model, c.clone());
                 }
                 c
             }
@@ -95,7 +214,7 @@ pub(super) fn live_bind(b: &mut Bindings, data: &crate::data::WxSnapshot, settin
             b.set(&format!("{p}.payload"), &format!("live:{}:0", ctx.gen));
         }
         b.set(&format!("{p}.subtitle"), &format!("{} • {} • Grid from {run}", s.scope, s.view));
-        b.set(&format!("{p}.source"), &format!("Source: NOAA {model} model (via NOAA open data) • County centres"));
+        b.set(&format!("{p}.source"), &format!("Source: {} model • County centres", grid.model.credit()));
         b.set(&format!("{p}.note"), "Model guidance, not an official forecast • Each county coloured by the model value at its centre");
     }
 }
@@ -140,6 +259,11 @@ fn live_tf(g: &crate::grid::WxGrid, t: i64) -> Option<f32> {
 fn live_produce(s: Spec, frame: usize, c: &ModelLive) -> Option<String> {
     let g = &c.grid;
     let (var, accumulate) = live_var(s.metric)?;
+    // Kuchera needs the upper-air temperatures; without them it would just be 10:1.
+    if var == crate::grid::Var::KucheraAcc && !g.extended {
+        return None;
+    }
+    let ice = matches!(s.metric, "Freezing rain accumulation" | "Ice accumulation");
     let mut p = empty_input(s, &c.settings, frame);
     let all = crate::map::boundaries::counties_named()?;
     let counties = board::selected(&all, &p.scene.scope);
@@ -165,6 +289,18 @@ fn live_produce(s: Spec, frame: usize, c: &ModelLive) -> Option<String> {
         let valid = start + lead * 3600;
         let tf = live_tf(g, valid)?;
         let value = |lat: f64, lon: f64| -> Option<f32> {
+            if ice {
+                // Hourly liquid falling as freezing rain / mix, from now to the valid time.
+                let mut sum = 0.0f32;
+                let mut h = t_now;
+                while h < tf {
+                    if let Some((rate, crate::grid::PrecipKind::Mix)) = g.precip(h, lat, lon) {
+                        sum += rate;
+                    }
+                    h += 1.0;
+                }
+                return sum.is_finite().then_some(sum);
+            }
             let v = g.sample(var, tf, lat, lon)?;
             let v = if accumulate { (v - g.sample(var, t_now, lat, lon)?).max(0.) } else { v };
             v.is_finite().then_some(v)
@@ -200,21 +336,20 @@ fn live_produce(s: Spec, frame: usize, c: &ModelLive) -> Option<String> {
 /// The payload behind a `live:` marker (built once per generation).
 fn live_payload(s: Spec, raw: &str) -> Option<String> {
     let frame: usize = raw.strip_prefix("live:")?.split(':').nth(1).and_then(|f| f.parse().ok()).unwrap_or(0);
-    let ctx = model_live().read().ok()?.clone()?;
+    let ctx = model_live().read().ok()?.get(s.model)?.clone();
     if let Ok(memo) = model_memo().lock() {
-        if memo.0 == ctx.gen {
-            if let Some(v) = memo.1.get(&(s.key, frame)) {
+        if let Some((gen, v)) = memo.get(&(s.key, frame)) {
+            if *gen == ctx.gen {
                 return v.clone();
             }
         }
     }
     let made = live_produce(s, frame, &ctx);
     if let Ok(mut memo) = model_memo().lock() {
-        if memo.0 != ctx.gen {
-            memo.0 = ctx.gen;
-            memo.1.clear();
-        }
-        memo.1.insert((s.key, frame), made.clone());
+        // Keep the memo small: entries of older generations go.
+        let current: std::collections::HashSet<u64> = model_live().read().map(|m| m.values().map(|c| c.gen).collect()).unwrap_or_default();
+        memo.retain(|_, (gen, _)| current.contains(gen));
+        memo.insert((s.key, frame), (ctx.gen, made.clone()));
     }
     made
 }

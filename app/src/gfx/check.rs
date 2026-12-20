@@ -41,6 +41,9 @@ impl PreviewData {
 }
 
 const SAMPLE: &[(&str, &str)] = &[
+    // CWXB-134: the Watching Now bug hides without a count; previews show a sample one.
+    ("live.watching", "1,234"),
+    ("live.watching_text", "1,234 watching"),
     ("temp", "72°"),
     ("next.hi", "74°"),
     ("next.lo", "55°"),

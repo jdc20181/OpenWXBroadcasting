@@ -1043,7 +1043,7 @@ pub struct WxSnapshot {
     pub roads: Vec<RoadEvent>,
     /// Gridded model data for data layers / Futurecast.
     pub grid: Option<std::sync::Arc<crate::grid::WxGrid>>,
-    pub models: [Option<std::sync::Arc<crate::futurecast::ModelLoop>>; 3],
+    pub models: [Option<std::sync::Arc<crate::futurecast::ModelLoop>>; crate::futurecast::Source::COUNT],
     pub updated_at: Option<chrono::DateTime<chrono::Local>>,
     /// River gauges near home (NWPS), worst first.
     pub rivers: Vec<crate::feeds::RiverGauge>,

@@ -303,37 +303,52 @@ pub async fn daily(lat: f64, lon: f64) -> Result<(Option<f32>, Vec<Day16>)> {
     Ok((Some(mtd), days))
 }
 
-/// Daily highs and precipitation from GFS, ECMWF and ICON for a week.
+/// Daily highs and precipitation from GFS, ECMWF and ICON for a week, read from each model's maker
+/// through the app's model grids (NOAA GFS, ECMWF open data, DWD ICON) (CWXB-80: replaces the
+/// Open-Meteo model request). A model that fails is left out; all three failing is an error.
 pub async fn models(lat: f64, lon: f64) -> Result<Vec<ModelRun>> {
-    let names: [(&'static str, &str); 3] = [("GFS", "gfs_seamless"), ("ECMWF", "ecmwf_ifs025"), ("ICON", "icon_seamless")];
-    let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&daily=temperature_2m_max,precipitation_sum&models={}&forecast_days=7&temperature_unit=fahrenheit&precipitation_unit=inch&timezone=auto",
-        names.iter().map(|(_, k)| *k).collect::<Vec<_>>().join(",")
-    );
-    let v = crate::net::get_json(&url).await?;
-    let d = v.get("daily").ok_or_else(|| anyhow!("models: no daily data"))?;
-    let times: Vec<NaiveDate> = d
-        .get("time")
-        .and_then(|a| a.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|t| NaiveDate::parse_from_str(t.as_str()?, "%Y-%m-%d").ok())
-        .collect();
-    Ok(names
-        .iter()
-        .map(|(label, key)| {
-            let col = |k: &str| d.get(format!("{k}_{key}")).and_then(|a| a.as_array()).cloned().unwrap_or_default();
-            let (hi, pr) = (col("temperature_2m_max"), col("precipitation_sum"));
-            ModelRun {
-                name: label,
-                days: times
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, t)| Some((*t, hi.get(i)?.as_f64()? as f32, pr.get(i).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32)))
-                    .collect(),
+    use crate::grid::{GridModel, Var};
+    let bounds = (lat + 0.6, lat - 0.6, lon - 0.8, lon + 0.8);
+    let list = [("GFS", GridModel::Gfs), ("ECMWF", GridModel::Ecmwf), ("ICON", GridModel::Icon)];
+    let results = futures_util::future::join_all(list.map(|(name, model)| async move { (name, crate::grid::fetch_box(bounds, 3, 3, model, 168).await) })).await;
+    let today = chrono::Local::now().date_naive();
+    let mut out = Vec::new();
+    let mut first_error = None;
+    for (name, grid) in results {
+        let grid = match grid {
+            Ok(g) => g,
+            Err(e) => {
+                log::warn!("model comparison: {name}: {e:#}");
+                first_error.get_or_insert(e);
+                continue;
             }
-        })
-        .collect())
+        };
+        let mut by_day: std::collections::BTreeMap<NaiveDate, (f32, f32)> = std::collections::BTreeMap::new();
+        for k in 0..grid.hours() {
+            let t = grid.times[k];
+            let Some(date) = chrono::DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&chrono::Local).date_naive()) else { continue };
+            if date < today {
+                continue;
+            }
+            // Hours this step covers (grids can be 1-, 3- or 6-hourly).
+            let step = grid.times.get(k + 1).map_or(1.0, |n| ((n - t) as f32 / 3600.0).max(0.0));
+            let temp = grid.sample(Var::Temp, k as f32, lat, lon).filter(|v| v.is_finite());
+            let rate = grid.sample(Var::Precip, k as f32, lat, lon).filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
+            let e = by_day.entry(date).or_insert((f32::MIN, 0.0));
+            if let Some(temp) = temp {
+                e.0 = e.0.max(temp);
+            }
+            e.1 += rate * step;
+        }
+        let days: Vec<(NaiveDate, f32, f32)> = by_day.into_iter().filter(|(_, (hi, _))| *hi > -200.0).take(7).map(|(d, (hi, pr))| (d, hi, (pr * 100.0).round() / 100.0)).collect();
+        if !days.is_empty() {
+            out.push(ModelRun { name, days });
+        }
+    }
+    if out.is_empty() {
+        return Err(first_error.unwrap_or_else(|| anyhow!("models: no model data")));
+    }
+    Ok(out)
 }
 
 /// Highest predicted Kp in the coming three days (NOAA SWPC).
@@ -448,3 +463,18 @@ pub const US_ECLIPSES: &[(i32, u32, u32, &str, &str)] = &[
     (2044, 8, 23, "Total solar eclipse", "Montana and North Dakota"),
     (2045, 8, 12, "Total solar eclipse", "Coast to coast, California to Florida"),
 ];
+
+#[cfg(test)]
+mod models_tests {
+    /// Live check (network): GFS / ECMWF / ICON daily highs at home from the model grids.
+    #[test]
+    #[ignore]
+    fn models_from_grids_live() {
+        let runs = crate::net::runtime().block_on(super::models(38.39, -86.93)).unwrap();
+        for r in &runs {
+            println!("{}: {:?}", r.name, r.days.iter().map(|d| (d.0.format("%a").to_string(), d.1.round(), d.2)).collect::<Vec<_>>());
+            assert!(r.days.iter().all(|d| (-40.0..120.0).contains(&d.1)));
+        }
+        assert!(!runs.is_empty());
+    }
+}

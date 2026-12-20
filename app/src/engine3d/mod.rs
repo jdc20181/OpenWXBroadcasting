@@ -13,8 +13,10 @@
 
 pub mod anim;
 pub mod camera;
+pub mod clouds;
 pub mod gltf_load;
 pub mod math;
+pub mod objects;
 pub mod raster;
 pub mod scene;
 pub mod tilt;

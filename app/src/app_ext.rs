@@ -31,6 +31,13 @@ pub struct Ext {
     buses_loading: bool,
     started: bool,
     session_saved: Instant,
+    /// The last session, offered on the start screen instead of restored silently.
+    pub resume: Option<ops::Session>,
+    /// The start screen is up (since when). While it is, the saved session isn't overwritten.
+    pub start_open: Option<Instant>,
+    /// The last run ended without a clean exit (Resume is the highlighted choice, and it is
+    /// taken by itself after a minute so an unattended station comes back on its own).
+    pub resume_after_crash: bool,
     mem_checked: Instant,
     /// Last memory breakdown written to the dev log.
     mem_report_at: Option<Instant>,
@@ -142,6 +149,9 @@ impl Ext {
             buses_loading: false,
             started: false,
             session_saved: now,
+            resume: None,
+            start_open: None,
+            resume_after_crash: false,
             mem_checked: now,
             mem_report_at: None,
             mem_warned: false,
@@ -230,9 +240,20 @@ impl AppState {
             self.ext.started = true;
             self.ext_start();
         }
-        self.poll_ops(cx);
+        { let _s = crate::perf::step("tick: poll_ops"); self.poll_ops(cx); }
 
-        if self.ext.session_saved.elapsed() >= Duration::from_secs(30) {
+        // While the start screen is up the last session stays on disk untouched, so Resume still
+        // works after another crash. After a crash nobody answered for a minute: resume.
+        // Leaving the Weather Desk for any other tab is a fresh start.
+        if self.ext.start_open.is_some() && self.workspace != crate::app::Workspace::Desk {
+            self.start_fresh();
+        }
+        if let Some(opened) = self.ext.start_open {
+            if self.ext.resume_after_crash && opened.elapsed() >= Duration::from_secs(60) {
+                log::info!("start screen unanswered for a minute after a crash; resuming the last session");
+                self.resume_session();
+            }
+        } else if self.ext.session_saved.elapsed() >= Duration::from_secs(30) {
             self.ext.session_saved = Instant::now();
             self.save_session();
         }
@@ -244,31 +265,31 @@ impl AppState {
             self.ext.output_checked = Instant::now();
             self.check_output();
         }
-        self.maybe_fetch_hydro(cx);
-        self.maybe_fetch_climate(cx);
-        self.maybe_fetch_home_hourly(cx);
-        self.maybe_fetch_coverage(cx);
+        { let _s = crate::perf::step("tick: maybe_fetch_hydro"); self.maybe_fetch_hydro(cx); }
+        { let _s = crate::perf::step("tick: maybe_fetch_climate"); self.maybe_fetch_climate(cx); }
+        { let _s = crate::perf::step("tick: maybe_fetch_home_hourly"); self.maybe_fetch_home_hourly(cx); }
+        { let _s = crate::perf::step("tick: maybe_fetch_coverage"); self.maybe_fetch_coverage(cx); }
         // Mobile app bridge: newest YouTube uploads for /public/shows.json.
         if crate::shows::due(&self.settings.youtube_channel_id) {
             let _ = crate::net::spawn(crate::shows::refresh(self.settings.youtube_channel_id.clone()));
         }
-        self.export_record_tick();
-        self.maybe_fetch_metars(cx);
-        self.warning_end_check(cx);
-        self.camera_tick();
-        self.rotate_sponsor();
-        self.channel_tick();
-        self.hold_map_tick();
+        { let _s = crate::perf::step("tick: export_record_tick"); self.export_record_tick(); }
+        { let _s = crate::perf::step("tick: maybe_fetch_metars"); self.maybe_fetch_metars(cx); }
+        { let _s = crate::perf::step("tick: warning_end_check"); self.warning_end_check(cx); }
+        { let _s = crate::perf::step("tick: camera_tick"); self.camera_tick(); }
+        { let _s = crate::perf::step("tick: rotate_sponsor"); self.rotate_sponsor(); }
+        { let _s = crate::perf::step("tick: channel_tick"); self.channel_tick(); }
+        { let _s = crate::perf::step("tick: hold_map_tick"); self.hold_map_tick(); }
         if !self.ext.standby_checked {
             self.ext.standby_checked = true;
             if self.settings.standby_on_start && self.golive.is_none() {
                 self.take_standby();
             }
         }
-        crate::town_pop::fetch_wanted();
-        crate::isolation::client::supervise(&self.compositor);
-        crate::isolation::client::start_mirror(self.compositor.clone());
-        self.onair_window_events();
+        { let _s = crate::perf::step("tick: town_pop"); crate::town_pop::fetch_wanted(); }
+        { let _s = crate::perf::step("tick: isolation supervise"); crate::isolation::client::supervise(&self.compositor); }
+        { let _s = crate::perf::step("tick: isolation mirror"); crate::isolation::client::start_mirror(self.compositor.clone()); }
+        { let _s = crate::perf::step("tick: onair_window_events"); self.onair_window_events(); }
         // A studio restart picks up a stream still running in the on-air process.
         if !self.ext.onair_adopt_checked {
             self.ext.onair_adopt_checked = true;
@@ -280,7 +301,7 @@ impl AppState {
                 }
             }
         }
-        crate::camera::ensure(self.settings.webcam_on, &self.settings.webcam_device);
+        { let _s = crate::perf::step("tick: camera"); crate::camera::ensure(self.settings.webcam_on, &self.settings.webcam_device); }
         crate::crawl_sponsor::configure(
             self.settings.crawl_sponsor,
             self.settings.crawl_sponsor_every_minutes,
@@ -288,19 +309,20 @@ impl AppState {
             self.current_sponsor().map(|s| (s.name, s.logo_media)),
         );
         if self.live.show_conditions {
+            let _s = crate::perf::step("tick: conditions box");
             crate::conditions_box::refresh(&self.settings);
         }
-        self.count_impressions();
-        self.run_scheduled_exports();
-        self.rehearsal_tick();
-        self.autocast_tick(cx);
-        self.ops2_tick(cx);
+        { let _s = crate::perf::step("tick: count_impressions"); self.count_impressions(); }
+        { let _s = crate::perf::step("tick: run_scheduled_exports"); self.run_scheduled_exports(); }
+        { let _s = crate::perf::step("tick: rehearsal_tick"); self.rehearsal_tick(); }
+        { let _s = crate::perf::step("tick: autocast_tick"); self.autocast_tick(cx); }
+        { let _s = crate::perf::step("tick: ops2_tick"); self.ops2_tick(cx); }
         if self.ext.channels_synced.elapsed() >= Duration::from_secs(2) {
             self.ext.channels_synced = Instant::now();
             crate::channels::update_data(self.data.clone(), std::sync::Arc::new(self.settings.clone()));
             crate::gfx::model::set_registry(&self.graphics);
         }
-        self.failover_tick();
+        { let _s = crate::perf::step("tick: failover_tick"); self.failover_tick(); }
         // Publishing: scheduled / conditional publishing, then work the queue off the UI thread.
         if self.ext.publish_at.elapsed() >= Duration::from_secs(5) {
             self.ext.publish_at = Instant::now();
@@ -322,9 +344,9 @@ impl AppState {
                 *p = Some(crate::publish::Public { data: self.data.clone(), settings: std::sync::Arc::new(self.settings.clone()), graphics: std::sync::Arc::new(self.graphics.clone()), radar_jpg, version });
             }
         }
-        self.adaptive_tick();
-        self.maybe_fetch_hazards(cx);
-        self.maybe_fetch_quakes(cx);
+        { let _s = crate::perf::step("tick: adaptive_tick"); self.adaptive_tick(); }
+        { let _s = crate::perf::step("tick: maybe_fetch_hazards"); self.maybe_fetch_hazards(cx); }
+        { let _s = crate::perf::step("tick: maybe_fetch_quakes"); self.maybe_fetch_quakes(cx); }
         if self.ext.flood_checked.elapsed() >= Duration::from_secs(300) {
             self.ext.flood_checked = Instant::now();
             self.flood_watch();
@@ -364,7 +386,7 @@ impl AppState {
         // Power outages every 10 minutes while utilities are configured.
         if !self.settings.outage_sources.is_empty() && self.ext.outages_at.map(|t| t.elapsed() >= Duration::from_secs(600)).unwrap_or(true) {
             self.ext.outages_at = Some(Instant::now());
-            crate::outages::set_state_filter(&self.settings.outage_state);
+            crate::outages::set_state_filter(&self.settings.outage_state, (self.settings.home.lat, self.settings.home.lon));
             let sources = self.settings.outage_sources.clone();
             let prev = self.data.outages.facilities.clone();
             let home = self.settings.home;
@@ -560,30 +582,32 @@ impl AppState {
     fn ext_start(&mut self) {
         crate::gfx::look::set_default(&self.settings.graphics_look);
         crate::gfx::theme::set_active(&self.settings.graphics_theme, self.settings.theme_fonts, &self.settings.graphics_look);
-        // Restore the last live map; say so only after an unexpected close.
-        if let Some(session) = ops::load_session() {
-            if let Some(live) = session.live.clone() {
-                let view = live.view;
-                self.live = live;
-                self.set_view(view);
-                self.sync_map();
-            }
-            if let Some(id) = &session.show_id {
-                if let Some(show) = self.shows.iter().find(|s| &s.id == id).cloned() {
-                    self.show = show;
-                    self.relink_show_graphics();
-                    self.show_pos = session.show_pos.filter(|p| *p < self.show.scenes.len());
-                }
-            }
-            if !session.clean_exit && session.saved > 0 {
-                let when = chrono::DateTime::from_timestamp(session.saved, 0)
-                    .map(|t| t.with_timezone(&chrono::Local).format("%-I:%M %p").to_string())
-                    .unwrap_or_default();
-                log::warn!("previous session did not close cleanly; restored the map and show from {when}");
-                self.toast(ToastKind::Info, format!("OpenWX closed unexpectedly. Your map and show from {when} are restored"));
-            }
+        // Start fresh (live radar at home) with a start screen that offers the last session,
+        // instead of restoring it silently (an old forecast map came back every launch and
+        // loaded its model data before anything else).
+        let session = ops::load_session().filter(|s| s.live.is_some() || s.show_id.is_some());
+        self.ext.resume_after_crash = session.as_ref().is_some_and(|s| !s.clean_exit && s.saved > 0);
+        if self.ext.resume_after_crash {
+            log::warn!("previous session did not close cleanly; offering it on the start screen");
         }
-        self.save_session();
+        self.ext.resume = session;
+        if self.settings.start_screen || self.ext.resume_after_crash {
+            self.ext.start_open = Some(Instant::now());
+            self.workspace = crate::app::Workspace::Desk;
+        } else if self.ext.resume.is_some() {
+            // Start screen switched off: keep the old behaviour (restore silently).
+            self.resume_session();
+        }
+        if self.ext.start_open.is_none() {
+            self.save_session();
+        }
+        // CWXB-244: the studio closed twice in a row right after opening the same workspace.
+        // Start on the Weather Desk (no live map) and say so, instead of a silent loop.
+        if let Some(ws) = crate::isolation::guard::check_at_start() {
+            self.workspace = crate::app::Workspace::Desk;
+            log::warn!("the studio closed twice in a row within a minute of opening {ws}");
+            self.toast(ToastKind::Error, format!("OpenWX closed twice in a row soon after {ws} was opened, so it started on the Weather Desk. The log file has the details; please send a bug report before opening {ws} again"));
+        }
 
         if self.settings.control_server {
             let port = if self.settings.control_port == 0 { ops::DEFAULT_PORT } else { self.settings.control_port };
@@ -608,6 +632,60 @@ impl AppState {
         crate::jobs::submit(crate::jobs::Priority::Low, "trim tile cache", move || {
             ops::trim_tile_cache(cap);
         });
+    }
+
+    /// Start screen > Resume: bring back the last live map and show, then close the screen.
+    pub fn resume_session(&mut self) {
+        let crashed = self.ext.resume_after_crash;
+        self.ext.start_open = None;
+        self.ext.resume_after_crash = false;
+        let Some(session) = self.ext.resume.take() else {
+            self.save_session();
+            return;
+        };
+        if let Some(live) = session.live.clone() {
+            let view = live.view;
+            self.live = live;
+            self.set_view(view);
+            self.sync_map();
+        }
+        if let Some(id) = &session.show_id {
+            if let Some(show) = self.shows.iter().find(|s| &s.id == id).cloned() {
+                self.show = show;
+                self.relink_show_graphics();
+                self.show_pos = session.show_pos.filter(|p| *p < self.show.scenes.len());
+            }
+        }
+        if self.workspace == crate::app::Workspace::Desk {
+            self.workspace = crate::app::Workspace::Map;
+        }
+        if crashed {
+            let when = chrono::DateTime::from_timestamp(session.saved, 0)
+                .map(|t| t.with_timezone(&chrono::Local).format("%-I:%M %p").to_string())
+                .unwrap_or_default();
+            self.toast(ToastKind::Info, format!("Your map and show from {when} are restored"));
+        }
+        self.ext.session_saved = Instant::now();
+        self.save_session();
+    }
+
+    /// Start screen > any fresh start: close the screen and begin saving this session.
+    pub fn start_fresh(&mut self) {
+        self.ext.start_open = None;
+        self.ext.resume_after_crash = false;
+        self.ext.session_saved = Instant::now();
+        self.save_session();
+    }
+
+    /// What the last session had, for the start screen: (map title, show name, saved at).
+    pub fn resume_summary(&self) -> Option<(String, Option<String>, String)> {
+        let s = self.ext.resume.as_ref()?;
+        let map = s.live.as_ref().map(|m| m.title.clone()).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Live map".into());
+        let show = s.show_id.as_ref().and_then(|id| self.shows.iter().find(|x| &x.id == id)).filter(|x| !x.scenes.is_empty()).map(|x| x.name.clone());
+        let when = chrono::DateTime::from_timestamp(s.saved, 0)
+            .map(|t| t.with_timezone(&chrono::Local).format("%a %-I:%M %p").to_string())
+            .unwrap_or_default();
+        Some((map, show, when))
     }
 
     pub fn save_session(&self) {
@@ -1058,35 +1136,47 @@ impl AppState {
     /// so websites and OBS image sources always find the latest).
     pub fn export_scheduled_now(&mut self) {
         let dir = crate::config::LibraryPaths::get().exports.join("Scheduled");
-        let _ = std::fs::create_dir_all(&dir);
-        let mut done = 0;
-        for id in self.settings.scheduled_exports.clone() {
-            let Some(doc) = self.graphics.iter().find(|g| g.id == id).cloned() else { continue };
+        let mut docs = Vec::new();
+        for id in &self.settings.scheduled_exports {
+            let Some(doc) = self.graphics.iter().find(|g| &g.id == id).cloned() else { continue };
             if let Some(src) = crate::sources::blocked_source(&self.settings, &doc) {
                 log::warn!("scheduled export skipped \"{}\": uses {src}, which is not cleared for redistribution", doc.name);
                 continue;
             }
-            let pm = crate::program::render_graphic_shared(&doc, &self.settings, &self.data, 30.0, crate::config::FRAME_W, crate::config::FRAME_H);
-            if let Some(png) = ops::pixmap_png(&pm) {
-                let safe: String = doc.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
-                if std::fs::write(dir.join(format!("{}.png", safe.trim())), png).is_ok() {
-                    done += 1;
+            docs.push(doc);
+        }
+        let map = self.compositor.onair_map_frame().filter(|_| self.settings.scheduled_map_snapshot);
+        let settings = self.settings.clone();
+        let data = self.data.clone();
+        // CWXB-253: drawing and PNG-encoding every scheduled graphic took seconds on the UI
+        // thread (the app froze while it ran); it runs in the background now.
+        std::thread::spawn(move || {
+            let _ = std::fs::create_dir_all(&dir);
+            let mut done = 0;
+            for doc in docs {
+                let doc = doc.default_view().unwrap_or(doc);
+                let pm = crate::program::render_graphic_shared(&doc, &settings, &data, 30.0, crate::config::FRAME_W, crate::config::FRAME_H);
+                if let Some(png) = ops::pixmap_png(&pm) {
+                    let safe: String = doc.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
+                    if std::fs::write(dir.join(format!("{}.png", safe.trim())), png).is_ok() {
+                        done += 1;
+                    }
                 }
             }
-        }
-        // The map too, as Map.png.
-        if let Some(frame) = self.compositor.onair_map_frame().filter(|_| self.settings.scheduled_map_snapshot) {
-            let mut rgba = frame.bgra.as_ref().clone();
-            for px in rgba.chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
-            if let Some(img) = image::RgbaImage::from_raw(frame.width, frame.height, rgba) {
-                if img.save(dir.join("Map.png")).is_ok() {
-                    done += 1;
+            // The map too, as Map.png.
+            if let Some(frame) = map {
+                let mut rgba = frame.bgra.as_ref().clone();
+                for px in rgba.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+                if let Some(img) = image::RgbaImage::from_raw(frame.width, frame.height, rgba) {
+                    if img.save(dir.join("Map.png")).is_ok() {
+                        done += 1;
+                    }
                 }
             }
-        }
-        log::info!("scheduled export: {done} image(s) written to {}", dir.display());
+            log::info!("scheduled export: {done} image(s) written to {}", dir.display());
+        });
     }
 
     // ---- Forecast editor ---------------------------------------------------------------------

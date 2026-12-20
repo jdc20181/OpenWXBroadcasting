@@ -147,6 +147,9 @@ fn size_for(format: &str) -> (u32, u32) {
 /// Render a graphic in a target's format (laid out for the canvas, not stretched).
 pub fn render(doc: &GraphicDoc, settings: &Settings, data: &WxSnapshot, target: &Target) -> Result<Vec<u8>> {
     let (w, h) = size_for(&target.format);
+    // A graphic with states posts its first state, not every state on top of each other.
+    let viewed = doc.default_view();
+    let doc = viewed.as_ref().unwrap_or(doc);
     let laid = if (doc.width, doc.height) == (w, h) { doc.clone() } else { doc.laid_out(w, h) };
     let mut bg = tiny_skia::Pixmap::new(w, h).ok_or_else(|| anyhow!("pixmap"))?;
     if target.encoding == "jpg" {

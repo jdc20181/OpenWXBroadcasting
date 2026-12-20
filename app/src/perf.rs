@@ -34,6 +34,28 @@ pub fn stall(what: &str, start: Instant) {
     }
 }
 
+/// CWXB-253: one step of the app tick. While it runs the watchdog names it (instead of the last
+/// workspace drawn); when it ends after 150 ms or more it is logged with its time, so a freeze
+/// report says which step held the UI thread.
+pub struct Step {
+    what: &'static str,
+    start: Instant,
+}
+
+pub fn step(what: &'static str) -> Step {
+    doing(what);
+    Step { what, start: Instant::now() }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        let ms = self.start.elapsed().as_millis();
+        if ms >= 150 {
+            log::warn!("slow app tick step: {} took {ms} ms", self.what);
+        }
+    }
+}
+
 /// Note what the UI thread is about to do.
 pub fn doing(what: &'static str) {
     if let Ok(mut d) = DOING.lock() {

@@ -4,9 +4,20 @@ use crate::gfx::{parse_color, parse_hex};
 use tiny_skia::Color;
 
 #[test]
-fn six_starter_themes_in_order() {
+fn built_in_themes_in_order() {
     let ids: Vec<String> = builtin().into_iter().map(|t| t.id).collect();
-    assert_eq!(ids, ["classic", "modern", "light", "high_contrast", "winter", "severe"]);
+    assert_eq!(ids, ["classic", "modern", "light", "high_contrast", "winter", "severe", "minimal", "glass", "spring", "summer", "fall", "tropical"]);
+}
+
+#[test]
+fn a_glass_theme_uses_its_own_panel_colour() {
+    let brand = Brand::default();
+    let panel = Fill::linear(crate::gfx::look::MODERN_PANEL_FROM, crate::gfx::look::MODERN_PANEL_TO, 90.0);
+    for id in ["winter", "glass", "spring", "tropical"] {
+        let theme = builtin().into_iter().find(|t| t.id == id).unwrap();
+        assert!(theme.panel_override(&panel, "modern", &theme.brand(&brand, false)).is_some(), "{id} kept the stock navy panels");
+    }
+    assert!(Theme::default().panel_override(&panel, "modern", &brand).is_none(), "Modern keeps its own panels");
 }
 
 #[test]
@@ -162,7 +173,7 @@ fn built_in_templates_readable_in_every_starter_theme() {
     assert!(failures.is_empty(), "{} unreadable text layers:\n{}", failures.len(), failures.join("\n"));
 }
 
-/// Contact sheet: one built-in graphic in all six starter themes (THEME_CONTACT_OUT = png path).
+/// Contact sheet: one built-in graphic in every built-in theme (THEME_CONTACT_OUT = png path).
 #[test]
 #[ignore]
 fn theme_contact_sheet() {
@@ -171,7 +182,7 @@ fn theme_contact_sheet() {
     let settings = crate::config::Settings::default();
     let data = crate::data::WxSnapshot::default();
     let (tw, th) = (640u32, 360u32);
-    let mut sheet = tiny_skia::Pixmap::new(tw * 3, th * 2).unwrap();
+    let mut sheet = tiny_skia::Pixmap::new(tw * 3, th * (builtin().len() as u32).div_ceil(3)).unwrap();
     for (i, theme) in builtin().into_iter().enumerate() {
         let _g = scoped(theme.clone(), false);
         let doc = crate::gfx::templates::build_in(&key, &theme.frame).unwrap();

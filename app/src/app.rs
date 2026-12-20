@@ -26,6 +26,8 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Workspace {
+    /// Weather Desk: the page the app opens on. Severe and Winter are its inner tabs (CWXB-262).
+    Desk,
     Map,
     Severe,
     Winter,
@@ -33,19 +35,18 @@ pub enum Workspace {
     Show,
     /// Going live: destinations, output, music, webcam, 24/7, OBS (CWXB-219 plan, Phase 2).
     Live,
-    Data,
     Media,
 }
 
 impl Workspace {
     pub const ALL: [Workspace; 8] = [
+        Workspace::Desk,
         Workspace::Map,
         Workspace::Severe,
         Workspace::Winter,
         Workspace::Graphics,
         Workspace::Show,
         Workspace::Live,
-        Workspace::Data,
         Workspace::Media,
     ];
 
@@ -57,7 +58,7 @@ impl Workspace {
             Workspace::Graphics => "Graphics",
             Workspace::Show => "Show",
             Workspace::Live => "Live",
-            Workspace::Data => "Data Discovery",
+            Workspace::Desk => "Weather Desk",
             Workspace::Media => "Media",
         }
     }
@@ -71,7 +72,7 @@ impl Workspace {
             Workspace::Graphics => "Graphics",
             Workspace::Show => "Show",
             Workspace::Live => "Live",
-            Workspace::Data => "Data",
+            Workspace::Desk => "Desk",
             Workspace::Media => "Media",
         }
     }
@@ -119,6 +120,8 @@ pub enum Modal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenRequest {
     Modal(Modal),
+    /// Map Studio with the Map layers panel open.
+    MapLayers,
     /// Settings on the page with this label ("Audio", "Integrations", …).
     Settings(&'static str),
 }
@@ -228,6 +231,10 @@ pub struct AppState {
     pub show: Show,
     pub show_pos: Option<usize>,
     pub show_running: bool,
+    /// `show_running` at the last tick: a show that just ended stops its music (CWXB-246).
+    show_was_running: bool,
+    /// Closing waits for a video to finish ("Finish it, then close"); everything is silent.
+    pub quit_when_videos_done: bool,
     /// Map Studio's own map from before a show scene took the map (going to a map scene replaces
     /// the live map). It comes back when the user returns to Map Studio with the show stopped.
     pub studio_map_before_show: Option<MapScene>,
@@ -289,10 +296,10 @@ pub struct AppState {
     grid_loading: bool,
     model_loading: bool,
     pub site_replay_loading: bool,
-    model_retry: [Instant; 3],
+    model_retry: [Instant; crate::futurecast::Source::COUNT],
     /// The saved loop from disk was already tried this session (CWXB-109).
-    model_saved_tried: [bool; 3],
-    pub model_error: [Option<String>; 3],
+    model_saved_tried: [bool; crate::futurecast::Source::COUNT],
+    pub model_error: [Option<String>; crate::futurecast::Source::COUNT],
     /// Model prefetch: the first data refresh is done, so models can load in the background.
     prefetch_ready: bool,
     /// "Reload model data" was asked for at this Unix time: anything fetched earlier is refetched.
@@ -491,6 +498,8 @@ impl AppState {
         );
         let shows = library::list_shows();
         let show = shows.first().cloned().unwrap_or_else(|| Show::new("Evening Weather"));
+        // The app opens on the Weather Desk, so launching draws no live map (CWXB-262).
+        let first = if settings.start_screen { Workspace::Desk } else { Workspace::Map };
 
         let mut app = Self {
             settings,
@@ -525,7 +534,7 @@ impl AppState {
             panel_styles: Vec::new(),
             compositor,
             ui_dirty: true,
-            workspace: Workspace::Map,
+            workspace: first,
             modal: Modal::None,
             bug_capture: None,
             open_request: None,
@@ -536,8 +545,10 @@ impl AppState {
             show,
             show_pos: None,
             show_running: false,
+            show_was_running: false,
+            quit_when_videos_done: false,
             studio_map_before_show: None,
-            last_workspace: Workspace::Map,
+            last_workspace: first,
             scene_started: Instant::now(),
             scene_paused: None,
             paused_anim: None,
@@ -576,11 +587,11 @@ impl AppState {
             grid_loading: false,
             model_loading: false,
             site_replay_loading: false,
-            model_retry: [Instant::now(); 3],
-            model_saved_tried: [false; 3],
+            model_retry: [Instant::now(); crate::futurecast::Source::COUNT],
+            model_saved_tried: [false; crate::futurecast::Source::COUNT],
             prefetch_ready: false,
             prefetch_forced_at: 0,
-            model_error: [None, None, None],
+            model_error: Default::default(),
             grid_view_changed: Instant::now(),
             lightning_loading: false,
             lightning_at: Instant::now() - Duration::from_secs(600),
@@ -1367,12 +1378,25 @@ impl AppState {
         }
     }
 
+    /// Winter Studio's model beside the map (CWXB-247): load a Futurecast loop around home when
+    /// there is none, instead of asking the user to open it in Map Studio first.
+    pub fn ensure_model_loop(&mut self, source: crate::futurecast::Source, cx: &mut Context<Self>) {
+        if self.model_loading || self.data.model(source).is_some() {
+            return;
+        }
+        let Ok(region) = crate::futurecast::Region::for_view(self.settings.home) else { return };
+        if region.validate(source).is_err() {
+            return;
+        }
+        self.start_model_fetch(cx, source, region, 48, None, true);
+    }
+
     /// "Reload model data": refetch the model grid and every Futurecast loop now, whatever their
     /// age (the background prefetch does it one at a time).
     pub fn reload_model_data(&mut self, cx: &mut Context<Self>) {
         self.prefetch_forced_at = chrono::Utc::now().timestamp();
         self.prefetch_ready = true;
-        self.model_retry = [Instant::now(); 3];
+        self.model_retry = [Instant::now(); crate::futurecast::Source::COUNT];
         self.health.grid.at = None;
         for e in self.model_error.iter_mut() {
             *e = None;
@@ -2110,6 +2134,12 @@ impl AppState {
     /// Only on the way in, so a show that ends while Map Studio is open doesn't change air.
     fn restore_studio_map(&mut self) {
         let entered = self.workspace == Workspace::Map && self.last_workspace != Workspace::Map;
+        if self.workspace != self.last_workspace {
+            // CWXB-244: remember the workspace for a minute, so two closes in a row right after
+            // opening it are noticed at the next start.
+            crate::isolation::guard::opened(self.workspace.label());
+        }
+        crate::isolation::guard::tick();
         self.last_workspace = self.workspace;
         if !entered || self.show_running || self.scene_paused.is_some() || self.exporting_show {
             return;
@@ -2222,7 +2252,12 @@ impl AppState {
         if wanted == self.show_bed {
             return;
         }
-        crate::audio::stop(crate::audio::Bus::Show);
+        // The show ended: its bed fades out instead of cutting (CWXB-246).
+        if wanted.is_none() {
+            crate::audio::fade_out(crate::audio::Bus::Show, SHOW_END_FADE_MS);
+        } else {
+            crate::audio::stop(crate::audio::Bus::Show);
+        }
         self.show_bed = None;
         if let Some((path, volume)) = wanted {
             if path.is_file() {
@@ -2235,10 +2270,58 @@ impl AppState {
         }
     }
 
+    /// CWXB-246: what still has to finish before the app can close: a show being exported, a
+    /// recording being saved, or a video being made. `None` when nothing is running.
+    pub fn videos_in_progress(&self) -> Option<String> {
+        let mut what = Vec::new();
+        if self.exporting_show {
+            what.push(format!("the show \"{}\" is being exported to video", self.show.name));
+        } else if self.recording.is_some() {
+            what.push("a recording is running".to_string());
+        }
+        if !self.finishing_recordings.is_empty() {
+            what.push("a recording is being saved".to_string());
+        }
+        let exports = crate::isolation::export_worker::running();
+        if exports > 0 {
+            what.push(if exports == 1 { "a video is being made".to_string() } else { format!("{exports} videos are being made") });
+        }
+        (!what.is_empty()).then(|| what.join(", "))
+    }
+
+    /// Closing: everything the app started ends. Sound stops now, the on-air process is told to
+    /// stop (a normal close is not a crash, so it doesn't hold the stream), and helper processes
+    /// still running are ended (CWXB-246).
+    pub fn shutdown_everything(&mut self) {
+        crate::audio::silence_all();
+        crate::winter::flush();
+        crate::isolation::client::shutdown();
+        crate::isolation::data_worker::end_all();
+    }
+
+    /// "Cancel it and close": the show export stops, its recording is saved as far as it got.
+    pub fn cancel_videos(&mut self) {
+        if self.exporting_show {
+            self.exporting_show = false;
+            self.show_running = false;
+            self.export_record_pending = false;
+            if self.recording.is_some() {
+                self.toggle_recording();
+            }
+        }
+        crate::isolation::data_worker::end_all();
+    }
+
     pub fn tick(&mut self) -> bool {
         let on_air: &str = match &self.on_air { OnAir::LiveMap => "Live map", OnAir::Graphic(name) => name };
         self.as_run.note(on_air, self.black);
         self.sync_show_bed();
+        // CWXB-246: a show that ended (played through, stopped, or a show export finished) takes
+        // its music with it: the last scene's own soundtrack fades out too.
+        if show_music_should_end(self.show_was_running, self.show_running) {
+            crate::audio::fade_out(crate::audio::Bus::Graphic, SHOW_END_FADE_MS);
+        }
+        self.show_was_running = self.show_running;
         self.restore_studio_map();
         self.sync_show_bed();
         // Pause the map engine and compositor while nothing on screen uses them.
@@ -2911,9 +2994,9 @@ impl AppState {
         net::set_api_base(&self.settings.api_base);
         crate::stream_music::apply_settings(&self.settings);
         if api_changed {
-            self.model_retry = [Instant::now(); 3];
-            self.model_error = [None, None, None];
-            Arc::make_mut(&mut self.data).models = [None, None, None];
+            self.model_retry = [Instant::now(); crate::futurecast::Source::COUNT];
+            self.model_error = Default::default();
+            Arc::make_mut(&mut self.data).models = Default::default();
             self.compositor.update(|p| p.data = self.data.clone());
         }
         if let Err(e) = self.settings.save() {
@@ -3384,16 +3467,26 @@ pub fn init(cx: &mut App) {
         cx.background_executor().timer(Duration::from_secs_f64(1.0 / fps)).await;
         let tick_start = std::time::Instant::now();
         let Ok(compositor) = weak_state.update(cx, |s, cx| {
-            s.maybe_fetch_futurecast(cx);
-            s.maybe_fetch_grid(cx);
-            s.prefetch_models(cx);
-            s.maybe_fetch_lightning(cx);
+            { let _s = crate::perf::step("tick: maybe_fetch_futurecast"); s.maybe_fetch_futurecast(cx); }
+            { let _s = crate::perf::step("tick: maybe_fetch_grid"); s.maybe_fetch_grid(cx); }
+            { let _s = crate::perf::step("tick: prefetch_models"); s.prefetch_models(cx); }
+            { let _s = crate::perf::step("tick: maybe_fetch_lightning"); s.maybe_fetch_lightning(cx); }
             if let Some(mode) = s.pending_mode.take() {
+                let _s = crate::perf::step("tick: set_severe_mode");
                 s.set_severe_mode(mode, cx);
             }
             s.ext_tick(cx);
-            if s.tick() {
+            let changed = { let _s = crate::perf::step("tick: map, loops and clock"); s.tick() };
+            if changed {
                 cx.notify();
+            }
+            // CWXB-246 "Finish it, then close": the video is done, so the app ends now.
+            if s.quit_when_videos_done && s.videos_in_progress().is_none() {
+                log::info!("closing: the video finished");
+                s.shutdown_everything();
+                crate::ops::mark_clean_exit();
+                crate::isolation::guard::clean_close();
+                cx.quit();
             }
             s.compositor.clone()
         }) else {
@@ -4526,4 +4619,13 @@ mod track_expiry_tests {
         assert!(track_expired(&cone("", 0), &[], true, NOW), "a cone from before tracks were timed");
         assert!(!track_expired(&cone("", NOW - 3600), &[], true, NOW), "a storm-cell cone an hour old stays");
     }
+}
+
+/// How long a show's music takes to fade out when the show ends (CWXB-246).
+pub const SHOW_END_FADE_MS: u64 = 1500;
+
+/// A show that was running last tick and isn't now has ended (played through, stopped, or a show
+/// export finished): its music ends with it.
+pub fn show_music_should_end(was_running: bool, running: bool) -> bool {
+    was_running && !running
 }

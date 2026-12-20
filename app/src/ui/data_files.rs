@@ -125,7 +125,7 @@ impl DataFilesView {
         let (n, s, w, e) = crate::grid::view_bounds(self.app.read(cx).settings.home, 0.);
         self.busy = true;
         self.status = "Decoding and regridding…".into();
-        let work = cx.background_executor().spawn(async move {
+        let work = cx.background_executor().spawn(async move { crate::isolation::guard::draw_result("the data file", move || {
             let points = formats::decode(&path, index, Some((s, w, n, e)))?;
             anyhow::ensure!(
                 !points.values.is_empty(),
@@ -144,7 +144,7 @@ impl DataFilesView {
             layer.name = name;
             layer.field = "value".into();
             Ok::<_, anyhow::Error>((layer, provenance))
-        });
+        }) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {

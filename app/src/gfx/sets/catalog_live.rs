@@ -126,6 +126,8 @@ enum Fam {
     TornadoConfirmed,
     AirQuality,
     Ndfd,
+    /// CWXB-248: several NOAA model grids compared (snow range, best / worst case).
+    ModelSnow,
 }
 
 fn family(s: Spec) -> Option<Fam> {
@@ -154,7 +156,7 @@ fn family_of(s: Spec) -> Option<Fam> {
         ("Advisory vs warning side-by-side maps", K::Compare) => Fam::AdvWarn,
         ("Radar-estimated rain", K::Imagery) => Fam::Mrms,
         ("Snow day predictor", K::Map) => Fam::SnowDay,
-        ("Winter weather probabilities" | "Probability of 1 / 4 / 6 / 8 inches", K::Map) => Fam::WinterProb,
+        ("Winter weather probabilities" | "Winter storm potential" | "Probability of 1 / 4 / 6 / 8 inches", K::Map) => Fam::WinterProb,
         ("Winter Storm Severity Index", K::Map) => Fam::Wssi,
         ("Strongest tornadoes on record" | "Tornadoes by county map" | "Year-to-date tornado tally map" | "Tornado alley vs Dixie alley" | "Tornado count vs average", K::Map) => Fam::TornadoHistory,
         ("Tornado anniversary card", K::Cards) => Fam::TornadoHistory,
@@ -166,6 +168,11 @@ fn family_of(s: Spec) -> Option<Fam> {
         ("7-day forecast" | "Tonight / tomorrow" | "Weekend planner" | "Workweek planner" | "Rain chances by day" | "Spanish 3-day" | "Temperature vs normal by day" | "Best day of the week" | "Day planner (one day)", K::Table) => Fam::DayTable,
         ("Hour by hour" | "Commute forecast" | "Bus stop forecast" | "Outdoor planner" | "Nowcast" | "Impacts by time of day", K::Table) => Fam::Hourly,
         ("Feels-like timeline" | "Cloud cover timeline" | "Pressure trend" | "Arctic outbreak timeline", K::Line) => Fam::HourLine,
+        // CWXB-248: snow ranges and comparisons from every NOAA model grid on hand.
+        ("Model snow comparison" | "Best / likely / worst case snow", K::Map) => Fam::ModelSnow,
+        ("Snow range (low / likely / high)", K::Table) => Fam::ModelSnow,
+        // CWXB-248: the snow-and-ice map has its own kind (ice hatching) but the same grid feed.
+        ("Snow and ice combined map", K::SnowIceMap) => Fam::GridMap,
         ("Highs map" | "Highs and lows map (combined)" | "Futurecast temperatures" | "Peak gust forecast map" | "Wind flow map" | "Snow totals forecast map" | "Rain totals forecast" | "Ice accumulation map" | "Snow and ice combined map" | "Freezing line now" | "Rain / snow line now" | "Rain arrival times by town" | "Snow vs rain line map", K::Map) => Fam::GridMap,
         ("CPC temperature outlook" | "CPC precipitation outlook" | "Season outlook" | "Winter outlook", K::Map) => Fam::Cpc,
         ("Drought outlook", K::Map) => Fam::DroughtOutlook,
@@ -237,6 +244,7 @@ fn ready(f: Fam, c: &LiveCtx) -> bool {
         Fam::Hourly => !d.home_hourly.is_empty(),
         Fam::HourLine => !d.home_hourly.is_empty() || d.grid.is_some(),
         Fam::GridMap => d.grid.is_some(),
+        Fam::ModelSnow => true,
         Fam::Reports | Fam::ReportTable => d.updated_at.is_some(),
         Fam::Spc => !d.spc.is_empty() || !d.spc_day48.is_empty(),
         Fam::Ero => d.updated_at.is_some(),
@@ -277,6 +285,7 @@ fn fam_source(f: Fam) -> &'static str {
         Fam::Hourly => "NWS hourly forecast",
         Fam::HourLine => "NWS hourly forecast / NOAA model grid",
         Fam::GridMap => "NOAA model grid",
+        Fam::ModelSnow => "NOAA model grids (GFS, NBM, HRRR, GEM, ECMWF)",
         Fam::Reports | Fam::ReportTable => "NWS Local Storm Reports",
         Fam::Spc => "NOAA Storm Prediction Center",
         Fam::Ero => "NOAA Weather Prediction Center",
@@ -466,6 +475,7 @@ fn produce(s: Spec, page: usize, c: &LiveCtx) -> Option<Input> {
         Fam::Hourly => hourly(s, page, c),
         Fam::HourLine => hour_line(s, c),
         Fam::GridMap => grid_map(s, c),
+        Fam::ModelSnow => model_snow(s, c),
         Fam::Reports => reports_map(s, c),
         Fam::ReportTable => reports_table(s, c),
         Fam::Spc => spc(s, c),
@@ -1099,6 +1109,9 @@ fn period_window(period: &str, now: chrono::DateTime<chrono::Local>) -> Option<(
         (midnight(today + chrono::Duration::days(2))?, midnight(today + chrono::Duration::days(3))?, "Day 3".into())
     } else if p == "now" {
         (n, n + 60, "Now".into())
+    } else if p == "storm total" {
+        // CWXB-248: a forecast storm total is the next 72 hours of the model run (labelled so).
+        (n, n + 72 * 3600, "Storm total (next 72 hours)".into())
     } else {
         return None;
     })
@@ -1232,17 +1245,162 @@ fn grid_map(s: Spec, c: &LiveCtx) -> Option<Input> {
         summary.push((v, name, text));
     }
     summary.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if m == M::SnowIce {
+        // Ice of 0.10 in or more is hatched over the snow bands (the graphic's contract).
+        let mut hatch = Vec::new();
+        for county in &counties {
+            let (lon, lat) = board::centre(county);
+            if let Some((_, Some(ice))) = value(lat, lon) {
+                if ice >= 0.10 && fill.contains_key(&county.fips) {
+                    hatch.push(county.fips.clone());
+                }
+            }
+        }
+        sc.palette = board::Palette::Category;
+        sc.legend.push(board::Band { label: "Pink / hatch: ice >=0.10 in".into(), color: "#F49AC8".into() });
+        sc.panels[0].ice_hatch_counties = Some(hatch);
+    }
+    // CWXB-248: nothing forecast is said plainly, not left as an empty map.
+    if matches!(m, M::Snow | M::SnowIce | M::Ice) && fill.is_empty() {
+        sc.panels[0].detail = match m {
+            M::Ice => "No ice expected in this period".into(),
+            M::SnowIce => "No snow or ice expected in this period".into(),
+            _ => "No snow expected in this period".into(),
+        };
+    }
     sc.panels[0].counties = Some(fill);
     sc.panels[0].points = Some(points);
     sc.panels[0].summary_title = "Towns".into();
     sc.panels[0].summary = Some(summary.into_iter().take(7).map(|(_, n, v)| (cut(n, 98), cut(v, 38))).collect());
-    let mut f = frame(name, &valid, format!("Model forecast (NOAA {model}) • Not an official NWS forecast"), if matches!(m, M::Snow | M::Rain) { "in" } else if matches!(m, M::Gust | M::Wind) { "mph" } else { "°F" });
+    let mut f = frame(name, &valid, format!("Model forecast (NOAA {model}) • Not an official NWS forecast"), if matches!(m, M::Snow | M::Rain | M::Ice | M::SnowIce) { "in" } else if matches!(m, M::Gust | M::Wind) { "mph" } else { "°F" });
     f.scene = Some(sc);
     input(s, format!("NOAA {model} model"), format!("Run of {}", when(local(g.fetched_at))), vec![f])
 }
 
+/// CWXB-248: snow over a period from every NOAA model grid on hand: a town table of low / likely /
+/// high, or a county map of the likely amount (median) with each town's range or each model's
+/// amount. Needs at least two models; the grids are fetched in the background on first use.
+fn model_snow(s: Spec, c: &LiveCtx) -> Option<Input> {
+    super::catalog_model_graphics::request_snow_models();
+    let (start, end, label) = period_window(s.period, c.now)?;
+    let grids: Vec<_> = super::catalog_model_graphics::model_grids(c.data.grid.as_ref())
+        .into_iter()
+        .filter(|g| g.times.last().is_some_and(|last| *last >= end - 3 * 3600))
+        .collect();
+    if grids.len() < 2 {
+        return None;
+    }
+    let amount = |g: &crate::grid::WxGrid, lat: f64, lon: f64| -> Option<f32> {
+        if lon < g.west || lon > g.east || lat < g.south || lat > g.north {
+            return None;
+        }
+        let (t0, t1) = (grid_tf(g, start)?, grid_tf(g, end.min(*g.times.last()?))?);
+        let a = g.sample(crate::grid::Var::SnowAcc, t0, lat, lon)?;
+        let b = g.sample(crate::grid::Var::SnowAcc, t1, lat, lon)?;
+        let v = (b - a).max(0.);
+        v.is_finite().then_some(v)
+    };
+    // (model, amount) for every model that covers the point, sorted by amount.
+    let at = |lat: f64, lon: f64| -> Vec<(&'static str, f32)> {
+        let mut v: Vec<_> = grids.iter().filter_map(|g| amount(g, lat, lon).map(|a| (g.model.label(), a))).collect();
+        v.sort_by(|a, b| a.1.total_cmp(&b.1));
+        v
+    };
+    let median = |v: &[(&str, f32)]| -> f32 {
+        let n = v.len();
+        if n % 2 == 1 { v[n / 2].1 } else { (v[n / 2 - 1].1 + v[n / 2].1) / 2. }
+    };
+    let names: Vec<&str> = grids.iter().map(|g| g.model.label()).collect();
+    let models = names.join(", ");
+    let valid = format!("{label} • {} to {}", local(start).format("%a %-I %p"), local(end).format("%a %-I %p"));
+    let note = format!("Range of NOAA models ({models}) • Not an official NWS forecast");
+    let issued = format!("Runs of {}", when(local(grids.iter().map(|g| g.fetched_at).max()?)));
+    let t = base_title(s.title);
+    if s.kind == Kind::Table {
+        let scope = default_scope(s, &c.settings);
+        let mut f = frame("Snow range", &valid, &note, "in");
+        f.columns = ["Town", "Low (in)", "Likely (in)", "High (in)"].map(str::to_string).to_vec();
+        let mut places = towns(&scope, 8);
+        if s.scope == "Point (home)" {
+            places.truncate(0);
+        }
+        let mut rows = Vec::new();
+        if s.scope == "Point (home)" || places.is_empty() {
+            let v = at(c.settings.home.lat, c.settings.home.lon);
+            if v.len() >= 2 {
+                rows.push(vec![cut(c.settings.home_label.clone(), 60), format!("{:.1}", v[0].1), format!("{:.1}", median(&v)), format!("{:.1}", v[v.len() - 1].1)]);
+            }
+        }
+        for town in places {
+            let v = at(town.lat, town.lon);
+            if v.len() >= 2 {
+                rows.push(vec![cut(town.name.clone(), 60), format!("{:.1}", v[0].1), format!("{:.1}", median(&v)), format!("{:.1}", v[v.len() - 1].1)]);
+            }
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        // The range bars' axis: the next round amount above the highest "high".
+        let top = rows.iter().filter_map(|r| r[3].parse::<f32>().ok()).fold(0.0f32, f32::max);
+        f.amount_axis_max = [1., 2., 4., 6., 8., 12., 18., 24., 36., 48., 72.].into_iter().find(|v| *v >= top).unwrap_or(top.ceil().max(1.));
+        f.rows = rows;
+        return input(s, format!("NOAA models: {models}"), issued, vec![f]);
+    }
+    let compare = t == "Model snow comparison";
+    let name = if compare { "Model snow comparison" } else { "Best / likely / worst case snow" };
+    let mut sc = scene(s, c, "Likely snowfall (middle of the models) • inches", &[], name, &valid, &format!("NOAA models ({models}) • County centres fill the map"));
+    sc.legend = crate::grid::SNOW_TOTAL_STOPS.iter().map(|(n, col)| board::Band { label: format!("{n} in"), color: format!("#{:02X}{:02X}{:02X}", col[0], col[1], col[2]) }).collect();
+    let all = crate::map::boundaries::counties_named()?;
+    let counties = board::selected(&all, &sc.scope);
+    let mut fill = std::collections::BTreeMap::new();
+    let mut sampled = 0;
+    for county in &counties {
+        let (lon, lat) = board::centre(county);
+        let v = at(lat, lon);
+        if v.len() >= 2 {
+            sampled += 1;
+            if let Some(b) = crate::grid::SNOW_TOTAL_STOPS.iter().rposition(|(min, _)| median(&v) >= *min) {
+                fill.insert(county.fips.clone(), b);
+            }
+        }
+    }
+    if counties.is_empty() || sampled * 10 < counties.len() * 8 {
+        return None;
+    }
+    let regional = sc.scope.bbox.is_some();
+    let mut points = Vec::new();
+    let mut summary = Vec::new();
+    for town in towns(&sc.scope, if s.scope == "County" { 6 } else { 14 }) {
+        let v = at(town.lat, town.lon);
+        if v.len() < 2 {
+            continue;
+        }
+        let mid = median(&v);
+        let place = if regional && !town.state.is_empty() { format!("{}, {}", town.name, town.state) } else { town.name.clone() };
+        let text = if compare {
+            v.iter().map(|(m, a)| format!("{m} {a:.1}")).collect::<Vec<_>>().join(" • ")
+        } else {
+            format!("{:.1}-{:.1} in, likely {mid:.1}", v[0].1, v[v.len() - 1].1)
+        };
+        points.push(board::ReportPoint { id: format!("town:{}:{}", town.name, town.lon.to_bits()), lon: town.lon, lat: town.lat, label: cut(format!("{place} {text}"), 88), category: 0, value: Some(mid.max(0.)) });
+        summary.push((mid, place, text));
+    }
+    summary.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if fill.is_empty() {
+        sc.panels[0].detail = "No snow expected in this period by any of the models".into();
+    }
+    sc.panels[0].counties = Some(fill);
+    sc.panels[0].points = Some(points);
+    sc.panels[0].summary_title = "Towns".into();
+    sc.panels[0].summary = Some(summary.into_iter().take(7).map(|(_, n, v)| (cut(n, 98), cut(v, 38))).collect());
+    let mut f = frame(name, &valid, &note, "in");
+    f.scene = Some(sc);
+    input(s, format!("NOAA models: {models}"), issued, vec![f])
+}
+
 fn report_hours(period: &str) -> Option<i64> {
-    match period { "Past 24 hours" => Some(24), "Past 48 hours" => Some(48), "Past 72 hours" => Some(72), "Past 7 days" => Some(168), _ => None }
+    // CWXB-248: "Storm total" reports = the past 72 hours (said so on the graphic).
+    match period { "Past 24 hours" => Some(24), "Past 48 hours" => Some(48), "Past 72 hours" | "Storm total" => Some(72), "Past 7 days" => Some(168), _ => None }
 }
 
 fn report_kind(t: &str) -> (&'static [&'static str], &'static str) {
@@ -1261,6 +1419,7 @@ fn report_kind(t: &str) -> (&'static [&'static str], &'static str) {
 fn report_window(period: &str, now: chrono::DateTime<chrono::Local>) -> Option<(i64, String)> {
     use chrono::Datelike;
     if let Some(h) = report_hours(period) {
+        let period = if period == "Storm total" { "Storm total (past 72 hours)" } else { period };
         return Some((now.timestamp() - h * 3600, format!("{period} to {}", when(now))));
     }
     let (y, m) = match period { "Month to date" => (now.year(), now.month()), "Year to date" => (now.year(), 1), _ => return None };

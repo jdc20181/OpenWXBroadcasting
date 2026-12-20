@@ -11,6 +11,10 @@ use tiny_skia::{
 static LAYER_FAULTS: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 const LAYER_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Tests only: a layer named this faults when drawn (CWXB-244 proof).
+#[cfg(test)]
+pub const TEST_FAULT_LAYER: &str = "__deliberate_fault__";
+
 fn layer_faulted(key: &str) -> bool {
     LAYER_FAULTS.lock().is_ok_and(|l| l.iter().any(|(k, at)| k == key && at.elapsed() < LAYER_RETRY))
 }
@@ -58,6 +62,87 @@ pub struct GraphicsRenderer {
     media: HashMap<String, Option<Arc<Pixmap>>>,
     /// Camera images (cam-*.jpg) are re-read when the file changes.
     live_media: HashMap<String, (Option<std::time::SystemTime>, Option<Arc<Pixmap>>)>,
+    /// CWXB-114: gradient fills are filled pixel by pixel in tiny-skia's slow float pipeline, and
+    /// they are the same every frame. Panels with a gradient or sheen are drawn once into a
+    /// sprite at device size and copied after that; the full-frame background likewise.
+    sprites: HashMap<String, Arc<Pixmap>>,
+    /// The full-frame background sprite, its key, and whether it is fully opaque.
+    background: Option<(String, Arc<Pixmap>, bool)>,
+}
+
+/// Draws a cached sprite (made at device scale `k`) through the layer transform. A plain
+/// whole-pixel move copies the pixels exactly; anything else (rotate, zoom, half pixels) filters.
+fn draw_sprite(pm: &mut Pixmap, sprite: &Pixmap, local: Transform, k: f32, pad: f32, opacity: f32, mask: Option<&Mask>) {
+    let ts = local.pre_scale(1.0 / k, 1.0 / k).pre_translate(-pad, -pad);
+    let whole = |v: f32| (v - v.round()).abs() < 0.01;
+    let exact = (ts.sx - 1.0).abs() < 1e-4 && (ts.sy - 1.0).abs() < 1e-4 && ts.kx.abs() < 1e-6 && ts.ky.abs() < 1e-6 && whole(ts.tx) && whole(ts.ty);
+    let paint = PixmapPaint { opacity, quality: if exact { FilterQuality::Nearest } else { FilterQuality::Bilinear }, ..PixmapPaint::default() };
+    if exact && mask.is_none() {
+        blit(pm, sprite, ts.tx.round() as i32, ts.ty.round() as i32, opacity);
+    } else if exact {
+        pm.draw_pixmap(ts.tx.round() as i32, ts.ty.round() as i32, sprite.as_ref(), &paint, Transform::identity(), mask);
+    } else {
+        pm.draw_pixmap(0, 0, sprite.as_ref(), &paint, ts, mask);
+    }
+}
+
+/// Source-over copy of premultiplied pixels at a whole-pixel position (clipped to `pm`), scaled
+/// by `opacity`. tiny-skia sends even a 1:1 pixmap draw through its float pipeline, which cost
+/// as much as filling the gradient again (CWXB-114).
+pub fn blit(pm: &mut Pixmap, sprite: &Pixmap, x: i32, y: i32, opacity: f32) {
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let (sw, sh) = (sprite.width() as i32, sprite.height() as i32);
+    let (x0, y0, x1, y1) = (x.max(0), y.max(0), (x + sw).min(pw), (y + sh).min(ph));
+    if x0 >= x1 || y0 >= y1 || opacity <= 0.0 {
+        return;
+    }
+    let op = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let src = sprite.data();
+    let dst = pm.data_mut();
+    let n = (x1 - x0) as usize * 4;
+    for row in y0..y1 {
+        let s = (((row - y) * sw + (x0 - x)) * 4) as usize;
+        let d = ((row * pw + x0) * 4) as usize;
+        let (s, d) = (&src[s..s + n], &mut dst[d..d + n]);
+        // A fully opaque row (backgrounds, solid panels) is a straight copy.
+        if op == 255 && s.chunks_exact(4).all(|p| p[3] == 255) {
+            d.copy_from_slice(s);
+            continue;
+        }
+        for (sp, dp) in s.chunks_exact(4).zip(d.chunks_exact_mut(4)) {
+            let mut sv = u32::from_le_bytes([sp[0], sp[1], sp[2], sp[3]]);
+            if op != 255 {
+                sv = scale_px(sv, op);
+            }
+            let sa = sv >> 24;
+            if sa == 255 {
+                dp.copy_from_slice(&sv.to_le_bytes());
+            } else if sv != 0 {
+                let dv = u32::from_le_bytes([dp[0], dp[1], dp[2], dp[3]]);
+                // Premultiplied source-over: src + dst * (255 - src alpha) / 255.
+                dp.copy_from_slice(&sv.wrapping_add(scale_px(dv, 255 - sa)).to_le_bytes());
+            }
+        }
+    }
+}
+
+/// All four 8-bit channels of a pixel times `k`/255 (rounded), two channels per multiply.
+#[inline]
+fn scale_px(px: u32, k: u32) -> u32 {
+    let mut rb = (px & 0x00FF_00FF) * k;
+    rb = ((rb + 0x0080_0080 + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let mut ag = ((px >> 8) & 0x00FF_00FF) * k;
+    ag = (ag + 0x0080_0080 + ((ag >> 8) & 0x00FF_00FF)) & 0xFF00_FF00;
+    rb | ag
+}
+
+/// The fill with theme and brand colours resolved, as a cache key part.
+fn fill_key(fill: &Fill, brand: &Brand) -> String {
+    match fill {
+        Fill::Theme => fill_key(&crate::gfx::theme::active().theme.background_fill(), brand),
+        Fill::Solid { color } => format!("s{:?}", parse_color(color, brand)),
+        Fill::Linear { from, to, angle } => format!("l{:?}{:?}{angle}", parse_color(from, brand), parse_color(to, brand)),
+    }
 }
 
 struct AnimState {
@@ -392,13 +477,29 @@ impl GraphicsRenderer {
                 if let Some(out_t) = ctx.out_time {
                     opacity = 1.0 - (out_t / 0.4).clamp(0.0, 1.0);
                 }
-                let paint = fill_paint(
-                    background,
-                    ctx.brand,
-                    (0.0, 0.0, doc.width as f32, doc.height as f32),
-                    opacity,
-                );
-                pm.fill_rect(rect, &paint, base, None);
+                if matches!(background, Fill::Solid { .. }) {
+                    let paint = fill_paint(background, ctx.brand, (0.0, 0.0, doc.width as f32, doc.height as f32), opacity);
+                    pm.fill_rect(rect, &paint, base, None);
+                } else {
+                    // CWXB-114: the gradient is filled once per size and copied after that.
+                    let key = format!("{}|{}x{}|{}x{}", fill_key(background, ctx.brand), doc.width, doc.height, pm.width(), pm.height());
+                    let cached = self.background.as_ref().filter(|(k, _, _)| *k == key).map(|(_, p, o)| (p.clone(), *o));
+                    let sprite = cached.or_else(|| {
+                        let mut sprite = Pixmap::new(pm.width(), pm.height())?;
+                        let paint = fill_paint(background, ctx.brand, (0.0, 0.0, doc.width as f32, doc.height as f32), 1.0);
+                        sprite.fill_rect(rect, &paint, base, None);
+                        let opaque = sprite.pixels().iter().all(|p| p.alpha() == 255);
+                        let sprite = Arc::new(sprite);
+                        self.background = Some((key, sprite.clone(), opaque));
+                        Some((sprite, opaque))
+                    });
+                    match sprite {
+                        // An opaque background covers everything under it: one straight copy.
+                        Some((sprite, true)) if opacity >= 1.0 => pm.data_mut().copy_from_slice(sprite.data()),
+                        Some((sprite, _)) => blit(pm, &sprite, 0, 0, opacity),
+                        None => {}
+                    }
+                }
             }
         }
 
@@ -439,6 +540,11 @@ impl GraphicsRenderer {
         base: Transform,
         k: f32,
     ) {
+        // CWXB-244 proof: a layer with this name faults on purpose, in tests only.
+        #[cfg(test)]
+        if layer.name == TEST_FAULT_LAYER {
+            panic!("deliberate test fault");
+        }
         let state = anim_state(layer, doc, ctx);
         let opacity = (layer.opacity * state.opacity).clamp(0.0, 1.0);
         if opacity <= 0.002 || state.wipe <= 0.0 || layer.w <= 0.0 || layer.h <= 0.0 {
@@ -502,6 +608,39 @@ impl GraphicsRenderer {
                     None => (fill, stroke.as_ref(), *radius),
                 };
                 let path = if skew.abs() > 0.001 { plate_path(w, h, *skew) } else { rounded_rect(0.0, 0.0, w, h, radius) };
+                // CWXB-114: gradient and sheen panels come from a sprite drawn once per look.
+                if !matches!(fill, Fill::Solid { .. }) || *sheen {
+                    let stroke_key = stroke.map(|s| format!("{:?}{}", parse_color(&s.color, ctx.brand), s.width)).unwrap_or_default();
+                    let key = format!("{}|{stroke_key}|{w}x{h}|{radius}|{skew}|{sheen}|{k}", fill_key(fill, ctx.brand));
+                    // Room around the shape for the outline and the soft edge.
+                    let pad = (stroke.map_or(0.0, |s| s.width) * k / 2.0).ceil() + 2.0;
+                    let sprite = match self.sprites.get(&key) {
+                        Some(hit) => Some(hit.clone()),
+                        None => (|| {
+                            let path = path.as_ref()?;
+                            let mut sprite = Pixmap::new((w * k + pad * 2.0).ceil().max(1.0) as u32, (h * k + pad * 2.0).ceil().max(1.0) as u32)?;
+                            let ts = Transform::from_translate(pad, pad).pre_scale(k, k);
+                            sprite.fill_path(path, &fill_paint(fill, ctx.brand, (0.0, 0.0, w, h), 1.0), FillRule::Winding, ts, None);
+                            if *sheen {
+                                draw_sheen(&mut sprite, path, h, 1.0, ts, None);
+                            }
+                            if let Some(stroke) = stroke {
+                                let paint = solid_paint(parse_color(&stroke.color, ctx.brand));
+                                sprite.stroke_path(path, &paint, &Stroke { width: stroke.width, ..Stroke::default() }, ts, None);
+                            }
+                            if self.sprites.len() >= 96 {
+                                self.sprites.clear();
+                            }
+                            let sprite = Arc::new(sprite);
+                            self.sprites.insert(key, sprite.clone());
+                            Some(sprite)
+                        })(),
+                    };
+                    if let Some(sprite) = sprite {
+                        draw_sprite(pm, &sprite, local, k, pad, opacity, mask);
+                        return;
+                    }
+                }
                 if let Some(path) = path {
                     let paint = fill_paint(fill, ctx.brand, (0.0, 0.0, w, h), opacity);
                     pm.fill_path(&path, &paint, FillRule::Winding, local, mask);
@@ -610,6 +749,32 @@ impl GraphicsRenderer {
                     }
                 }
             }
+            LayerKind::Icon { condition, daypart } => {
+                // CWXB-114: a weather icon depends only on its condition, day or night, look and
+                // size, so it is drawn once at device size and copied after that (resampling the
+                // artwork every frame cost about 4 ms an icon at 4K).
+                let modern = crate::gfx::look::of(doc) == "modern";
+                let key = format!("icon|{}|{}|{modern}|{w}x{h}|{k}", ctx.bindings.apply(condition), ctx.bindings.apply(daypart));
+                let sprite = match self.sprites.get(&key) {
+                    Some(hit) => Some(hit.clone()),
+                    None => {
+                        let sw = (w * k).ceil().max(1.0) as u32 + 2;
+                        let sh = (h * k).ceil().max(1.0) as u32 + 2;
+                        Pixmap::new(sw, sh).map(|mut scratch| {
+                            self.render_scratch(&mut scratch, layer, ctx, k, modern);
+                            if self.sprites.len() >= 96 {
+                                self.sprites.clear();
+                            }
+                            let sprite = Arc::new(scratch);
+                            self.sprites.insert(key, sprite.clone());
+                            sprite
+                        })
+                    }
+                };
+                if let Some(sprite) = sprite {
+                    draw_sprite(pm, &sprite, local, k, 0.0, opacity, mask);
+                }
+            }
             _ => {
                 // Text-like layers render into a scratch layer at device resolution, then go
                 // through the same transform (so they rotate/scale/wipe like shapes).
@@ -619,12 +784,9 @@ impl GraphicsRenderer {
                     return;
                 };
                 self.render_scratch(&mut scratch, layer, ctx, k, crate::gfx::look::of(doc) == "modern");
-                let paint = PixmapPaint {
-                    opacity,
-                    quality: FilterQuality::Bilinear,
-                    ..PixmapPaint::default()
-                };
-                pm.draw_pixmap(0, 0, scratch.as_ref(), &paint, local.pre_scale(1.0 / k, 1.0 / k), mask);
+                // A settled layer at a whole-pixel spot is copied 1:1; moving, turning or
+                // zooming ones are filtered as before (CWXB-114).
+                draw_sprite(pm, &scratch, local, k, 0.0, opacity, mask);
             }
         }
     }
@@ -732,6 +894,8 @@ impl GraphicsRenderer {
                 match icon {
                     Some(icon) => {
                         let s = size / icon.width() as f32;
+                        // Drawn once per size and cached as a sprite (render_layer), so the
+                        // sharper bicubic filter costs nothing per frame (CWXB-114).
                         let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..PixmapPaint::default() };
                         scratch.draw_pixmap(0, 0, (*icon).as_ref(), &paint, Transform::from_row(s, 0.0, 0.0, s, (w - size) / 2.0, (h - size) / 2.0), None);
                     }
@@ -1181,5 +1345,32 @@ fn draw_particles(pm: &mut Pixmap, local: Transform, mask: Option<&Mask>, w: f32
     if let Some(path) = lines.finish() {
         let st = Stroke { width: if effect == "rain" { 2.0 } else { 1.6 }, line_cap: tiny_skia::LineCap::Round, ..Stroke::default() };
         pm.stroke_path(&path, &paint, &st, local, mask);
+    }
+}
+
+#[cfg(test)]
+mod blit_tests {
+    use super::*;
+
+    /// CWXB-114: the integer blit gives the same pixels as tiny-skia's own 1:1 draw (within 1 per
+    /// channel), at full and part opacity, clipped at the edges.
+    #[test]
+    fn blit_matches_tiny_skia() {
+        let mut sprite = Pixmap::new(37, 23).unwrap();
+        let paint = fill_paint(&Fill::Linear { from: "rgba(10,22,40,0.85)".into(), to: "rgba(200,120,30,0.35)".into(), angle: 30.0 }, &Brand::default(), (0.0, 0.0, 37.0, 23.0), 1.0);
+        sprite.fill_path(&rounded_rect(1.0, 1.0, 35.0, 21.0, 6.0).unwrap(), &paint, FillRule::Winding, Transform::identity(), None);
+        for opacity in [1.0f32, 0.6, 0.2] {
+            for (x, y) in [(5, 7), (-9, -4), (40, 30)] {
+                let mut base = Pixmap::new(48, 40).unwrap();
+                base.fill(Color::from_rgba8(30, 90, 160, 255));
+                base.fill_rect(Rect::from_xywh(0.0, 0.0, 20.0, 40.0).unwrap(), &solid_paint(Color::from_rgba8(255, 255, 255, 120)), Transform::identity(), None);
+                let mut ours = base.clone();
+                let mut theirs = base.clone();
+                blit(&mut ours, &sprite, x, y, opacity);
+                theirs.draw_pixmap(x, y, sprite.as_ref(), &PixmapPaint { opacity, quality: FilterQuality::Nearest, ..PixmapPaint::default() }, Transform::identity(), None);
+                let worst = ours.data().iter().zip(theirs.data()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+                assert!(worst <= 1, "opacity {opacity} at ({x}, {y}): off by {worst}");
+            }
+        }
     }
 }
